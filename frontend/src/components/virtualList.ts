@@ -377,9 +377,12 @@ export class CueVirtualList {
     const i = slot.cueIdx;
     const seg = S.doc.segments[i];
     const d = this.cb.doubtOf(seg);
+    const isFixed = !!(S.doc?.fixes || []).some((f: any) =>
+      f.by === 'ai' && (f.t != null ? Math.abs(f.t - seg.start) < 0.02 : f.after === seg.text));
     const cue = document.createElement('div');
     cue.className = 'cue'
       + (d ? ' doubt' : '')
+      + (isFixed ? ' fixed' : '')
       + (i === S.active ? ' active' : '')
       + (S.hits.includes(i) ? ' hit' : '')
       + (S.hitPos >= 0 && S.hits[S.hitPos] === i ? ' current' : '');

@@ -20,7 +20,7 @@ export interface AppState {
   path: string | null;
   doc: any;
   info: any;
-  mode: 'course' | 'book';
+  mode: 'media' | 'book';
   view: 'course' | 'book' | 'mentor';
   rev: number;
   docStale: boolean;
@@ -90,7 +90,7 @@ export const S: AppState = {
   path: null,
   doc: null,
   info: null,
-  mode: 'course',
+  mode: 'media',
   view: 'course',
   rev: 0,
   docStale: false,

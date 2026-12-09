@@ -1,5 +1,6 @@
 import { $, $$, esc } from '../core/dom';
 import { cueToolsHTML } from './subtitles';
+import { sumToolsHTML } from './summary';
 
 const HELP_FACE: Record<string, string> = {
   btnDoubts: '存疑 N',
@@ -12,24 +13,15 @@ const HELP_TIP: Record<string, string> = {
   btnSave: '保存（Ctrl+S；改了会自动保存）',
 };
 
-function sumToolsHTML(tpl: string): string {
-  if (tpl === 'sum-head') {
-    return `<button data-st="edit" title="修改这一条">编辑</button>
-      <button data-st="up" title="上移">↑</button><button data-st="down" title="下移">↓</button>
-      <button data-st="merge" title="合并到上一条">合并</button>
-      <button data-st="del" title="删除">✕</button>`;
-  }
-  return `<button data-st="edit" title="修改这一条">编辑</button>
-    <button data-st="up" title="上移">↑</button><button data-st="down" title="下移">↓</button>
-    <button data-st="merge" title="合并到上一条">合并</button>
-    <button data-st="del" title="删除">✕</button>`;
+function helpSumToolsHTML(tpl: string): string {
+  return sumToolsHTML(tpl === 'sum-head' ? 'head' : 'item');
 }
 
 function fillHelpBtns(box: HTMLElement): void {
   let els: HTMLElement[];
   if (box.dataset.tpl) {
     const tmp = document.createElement('div');
-    tmp.innerHTML = box.dataset.tpl === 'cue' ? cueToolsHTML() : sumToolsHTML(box.dataset.tpl);
+    tmp.innerHTML = box.dataset.tpl === 'cue' ? cueToolsHTML() : helpSumToolsHTML(box.dataset.tpl);
     els = [...tmp.children] as HTMLElement[];
   } else {
     const row = $(box.dataset.from!);
@@ -79,7 +71,10 @@ export function bindHelp(): void {
     if (b) showHelp(b.dataset.h!);
   });
   $('#dlgHelp')?.addEventListener('click', e => {
-    const go = (e.target as HTMLElement).closest<HTMLElement>('[data-help-go]');
-    if (go) showHelp(go.dataset.helpGo!);
+    const go = (e.target as HTMLElement).closest<HTMLElement>('[data-go]');
+    if (go) {
+      $('#dlgHelp')?.classList.remove('help-focus');
+      showHelp(go.dataset.go!);
+    }
   });
 }

@@ -125,7 +125,19 @@ export async function sendChat(q?: string): Promise<void> {
 
 export function stepResult(res: any, name: string): any {
   const st = stageOf(res.task, name);
-  if (st.status === 'failed') { fail(new Error(st.error || '出错了')); return null; }
+  if (st.status === 'failed' || res.task?.status === 'failed') {
+    const err = st.error || res.task?.error;
+    if (err && typeof err === 'object') {
+      if (err.error_code === 'busy') {
+        toast((err.message || '这节课正在被另一个任务整理') + '，请等那边整理完再试', { error: true, ms: 7000 });
+        return null;
+      }
+      fail(new Error(err.message || res.task?.message || '出错了'));
+      return null;
+    }
+    fail(new Error(err || res.task?.message || '出错了'));
+    return null;
+  }
   if (st.status === 'skipped') return { skipped: st.reason || '已跳过' };
   if (st.status === 'completed') return st.result || {};
   return null;
@@ -194,6 +206,7 @@ export async function startTranscribe(lang: string, provider: string, dbModel?: 
 
 export async function startCorrect(silent = false): Promise<boolean> {
   if (!S.doc.segments.length) return false;
+  (window as any).pushCueUndo?.();
   const before = S.doc.segments.map((s: any) => s.text);
   let res: any;
   try {
@@ -224,11 +237,15 @@ export async function startCorrect(silent = false): Promise<boolean> {
   return true;
 }
 
-export async function startTranslate(mode: 'missing' | 'all'): Promise<boolean> {
+export async function startTranslate(mode: 'missing' | 'all' | boolean = 'missing'): Promise<boolean> {
   if (!S.doc.segments.length) return false;
+  const all = mode === 'all' || mode === true;
   let res: any;
   try {
-    res = await runSteps(['translate'], '正在翻译成中文…', { redo: mode === 'all' ? ['translate'] : undefined });
+    res = await runSteps(['translate'], '正在翻译成中文…', {
+      redo: all ? ['translate'] : undefined,
+      opts: all ? { any_lang: true, translate_all: true } : { any_lang: true },
+    });
   } catch (e) { fail(e); return false; }
   if (res.status === 'detached') return false;
   bridge?.renderDoc();
@@ -309,12 +326,12 @@ export async function findNewTerms(silent = false): Promise<void> {
 function termRow(kind: string, x: any, i: number): string {
   if (kind === 'term') {
     return `<div class="tm-row" data-kind="term" data-i="${i}"><input type="checkbox" checked>
-      <input class="tm-val" data-f="term" value="${esc(x.term)}">
+      <input class="tm-val tm-in" data-f="term" value="${esc(x.term)}">
       <span class="tm-meta">${x.time ? `<span class="tslink">[${esc(x.time)}]</span> ` : ''}${esc(x.quote || x.note || '')}</span></div>`;
   }
   return `<div class="tm-row" data-kind="error" data-i="${i}"><input type="checkbox" checked>
-    <input class="tm-val" data-f="wrong" value="${esc(x.wrong)}"><span class="muted">→</span>
-    <input class="tm-val" data-f="right" value="${esc(x.right)}">
+    <input class="tm-val tm-in" data-f="wrong" value="${esc(x.wrong)}"><span class="muted">→</span>
+    <input class="tm-val tm-in" data-f="right" value="${esc(x.right)}">
     <span class="tm-meta">${x.time ? `<span class="tslink">[${esc(x.time)}]</span> ` : ''}${esc(x.quote || '')}</span></div>`;
 }
 
@@ -326,10 +343,14 @@ export function openTerms(): Promise<void> {
   }
   const dlg = $<HTMLDialogElement>('#dlgTerms')!;
   const t = bridge?.teacherById(S.doc.teacher);
-  $('#tmNewBox')!.hidden = !!t;
-  $('#tmDesc')!.textContent = t
+  $('#tmTitle')!.textContent = t ? '这节课的新术语' : '建立这位老师的术语表';
+  $('#tmAdd')!.textContent = t ? '加入术语表' : '建立术语表';
+  $('#tmNew')!.hidden = !!t;
+  $('#tmInfo')!.textContent = t
     ? `下面是从这节课找出的新术语和识别错误，勾选后加进「${t.name}」的术语表（写了关联文件的话会直接写进 Obsidian）：`
     : '这节课还没有选老师。下面找出了这节课的专用术语：填上老师或课程体系的名字，会新建术语表（有 Obsidian 库时自动写在里面）：';
+  const known = new Set(String(t?.terms || '').split(/[\n,，、;；]+/).map(x => x.trim()).filter(Boolean));
+  const termEntries = (pend.terms || []).map((x: any, i: number) => ({ x, i })).filter(({ x }: any) => !known.has(String(x.term || '').trim()));
   if (!t) {
     $('#tmNames')!.innerHTML = S.teachers.map((x: any) => `<option value="${esc(x.name)}">`).join('');
     $<HTMLInputElement>('#tmName')!.value = '';
@@ -344,7 +365,7 @@ export function openTerms(): Promise<void> {
     walk(S.lib, 0);
     $('#tmBind')!.innerHTML = '<option value="">只给这节课用</option>' + dirs.map(([p, n]) => `<option value="${esc(p)}" ${dirs.length === 1 || p === dirs[dirs.length - 1][0] ? 'selected' : ''}>${esc(n)}</option>`).join('');
   }
-  $('#tmList')!.innerHTML = (pend.terms.length ? `<div class="tm-head">新术语</div>` + pend.terms.map((x: any, i: number) => termRow('term', x, i)).join('') : '')
+  $('#tmList')!.innerHTML = (termEntries.length ? `<div class="tm-head">新术语</div>` + termEntries.map(({ x, i }: any) => termRow('term', x, i)).join('') : '')
     + (pend.errors.length ? `<div class="tm-head">识别错误（以后校对时参考）</div>` + pend.errors.map((x: any, i: number) => termRow('error', x, i)).join('') : '');
   $('#tmAdd')!.onclick = e => {
     if (!t && !$<HTMLInputElement>('#tmName')!.value.trim()) {
@@ -388,9 +409,11 @@ async function addTerms(fresh: { name: string; bind: string } | null): Promise<v
       const r = await api('glossary_create', { name: fresh.name, bind: fresh.bind, terms, errors, title: S.doc.title });
       S.teachers = r.teachers;
       S.doc.teacher = r.teacher;
+      S.doc.terms_pending = null;
       markDirty();
-      save();
+      await save();
       if (r.groups) { S.lib = r.groups; (window as any).renderLibrary?.(); }
+      else { await (window as any).loadLibrary?.(); }
       bridge?.renderTeacherSelect();
       toast(`${r.created ? '已建立' : '已加进'}「${r.name}」的术语表：新术语 ${r.terms} 条`, { ms: 8000 });
     } catch (e) { fail(e); }
@@ -420,11 +443,22 @@ export function openTranscribe(): void {
     const l = $<HTMLInputElement>('input[name=lang]:checked', dlg)!.value;
     trProv.value = asrDefault(l);
   };
-  const syncDb = () => { $('#trDbField')!.hidden = trProv.value !== 'doubao'; };
+  const syncDb = () => {
+    const p = trProv.value;
+    $('#trDbField')!.hidden = p !== 'doubao';
+    const hint = $('#trProviderHint');
+    if (hint) {
+      hint.textContent = p === 'local'
+        ? '用这台电脑的显卡/CPU 识别，不花钱；识别完建议点「AI 按术语表校对」'
+        : '';
+    }
+  };
   const syncAuto = () => {
+    const ac = $<HTMLInputElement>('#trAutoCorrect');
+    if (!ac) return;
     const hasT = !!$<HTMLSelectElement>('#trTeacher')!.value;
-    $<HTMLInputElement>('#trAutoCorrect')!.disabled = !hasT;
-    $<HTMLInputElement>('#trAutoCorrect')!.checked = hasT && S.settings.auto_correct;
+    ac.disabled = !hasT;
+    ac.checked = hasT && S.settings.auto_correct;
   };
   syncProv();
   syncDb();
@@ -462,19 +496,26 @@ export function openPipeline(): void {
     const tl = $<HTMLInputElement>('#plTranslate')!;
     tl.disabled = l === 'zh';
     if (l === 'zh') tl.checked = false;
-    $('#plAsrField')!.hidden = !$<HTMLInputElement>('#plAsr')!.checked;
-    $('#plDbField')!.hidden = !$<HTMLInputElement>('#plAsr')!.checked || plProv.value !== 'doubao';
+    const plProvField = $('#plProvField');
+    if (plProvField) plProvField.hidden = !$<HTMLInputElement>('#plAsr')!.checked;
+    const plDbField = $('#plDbField');
+    if (plDbField) plDbField.hidden = !$<HTMLInputElement>('#plAsr')!.checked || plProv.value !== 'doubao';
   };
   $<HTMLInputElement>('#plAsr')!.checked = !S.doc.segments.length;
   $<HTMLInputElement>('#plCorrect')!.checked = true;
   $<HTMLInputElement>('#plTranslate')!.checked = lang === 'en';
   $<HTMLInputElement>('#plSummary')!.checked = !S.noSummary;
+  const sumTextEl = $('#plSummaryText');
+  if (sumTextEl) sumTextEl.textContent = S.noSummary ? '生成课程重点（这个文件夹设了不写，需要再勾）' : '生成课程重点';
   $<HTMLInputElement>('#plTerms')!.checked = false;
   $<HTMLInputElement>('#plClip')!.checked = !!(S.settings.obsidian && S.settings.obsidian.vault);
   sync();
   $$<HTMLInputElement>('input[name=plLang]', dlg).forEach(r => { r.onchange = sync; });
   $<HTMLInputElement>('#plAsr')!.onchange = sync;
-  plProv.onchange = () => { $('#plDbField')!.hidden = !$<HTMLInputElement>('#plAsr')!.checked || plProv.value !== 'doubao'; };
+  plProv.onchange = () => {
+    const plDbField = $('#plDbField');
+    if (plDbField) plDbField.hidden = !$<HTMLInputElement>('#plAsr')!.checked || plProv.value !== 'doubao';
+  };
   dlg.returnValue = '';
   dlg.showModal();
   dlg.onclose = () => { if (dlg.returnValue === 'ok') runPipeline(); };

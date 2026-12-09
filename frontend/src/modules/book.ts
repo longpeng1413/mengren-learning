@@ -24,7 +24,7 @@ export interface BookBridge {
 
 let bridge: BookBridge | null = null;
 const BOOK_LAYOUT_KEY = 'book-layout';
-let bookLayout: any = { src: 0, toc: 300, hide: {}, prev: null };
+export let bookLayout: any = { src: 0, toc: 300, hide: {}, prev: null };
 try { Object.assign(bookLayout, JSON.parse(localStorage.getItem(BOOK_LAYOUT_KEY) || '{}')); } catch (_) {}
 
 let bookEditing = false;
@@ -33,12 +33,12 @@ let bkChatScope = 'chapter';
 let srcSeq = 0;
 let figWatch: IntersectionObserver | null = null;
 
-function saveBookLayout(): void {
+export function saveBookLayout(): void {
   try { localStorage.setItem(BOOK_LAYOUT_KEY, JSON.stringify(bookLayout)); } catch (_) {}
 }
 
 export function setMode(mode: 'media' | 'book'): void {
-  S.mode = mode === 'book' ? 'book' : 'course';
+  S.mode = mode;
   document.body.classList.toggle('mode-book', mode === 'book');
   $('#bookMain')!.hidden = mode !== 'book';
   if (mode === 'book') {
@@ -309,7 +309,7 @@ function bookChatWhere(): { scope: string; key: string; i: number; c: any } {
   return bkChatScope === 'book' || !c ? { scope: 'book', key: 'book', i: -1, c: null } : { scope: 'chapter', key: `ch:${c.start}-${c.end}`, i, c };
 }
 
-function setNoteMode(chat: boolean): void {
+export function setNoteMode(chat: boolean): void {
   bkChatMode = !!chat;
   if (bkChatMode && bookEditing) toggleBookEdit(false);
   if (bkChatMode) bridge?.stopTts();
@@ -387,13 +387,18 @@ async function sendBookChat(q: string): Promise<void> {
   }
 }
 
+export function bookSrcSource() {
+  const i = S.bookSel ? S.bookSel.i : -1;
+  return { root: $('#bkSrcText'), pane: 'booksrc:' + i, name: '原文', anchor: $('#bookLeft .bk-col-head'), onClose: () => { if (S.srcAuto) setSrcMode(false); } };
+}
+
 function bookGo(n: number): void {
   if ((bookLayout.hide || {}).src) setBookCol('src', false);
   if (S.srcRead) setSrcMode(false);
   bookJump(n);
 }
 
-async function syncBookFromDisk(): Promise<void> {
+export async function syncBookFromDisk(): Promise<void> {
   const idle = () => S.mode === 'book' && S.doc && !S.job && !S.dirty && !bookEditing && !S.chatAbort && !$('#bkChapters')?.contains(document.activeElement);
   if (!idle()) return;
   const path = S.path;
@@ -409,7 +414,18 @@ async function syncBookFromDisk(): Promise<void> {
   } catch (_) {}
 }
 
-function bookLive(items: any[]): void {
+export function keepNotes(old: any[], chs: any[]): { chapters: any[]; kept: number } {
+  let kept = 0;
+  const chapters = chs.map(c => {
+    const o = old.find(x => +x.start === +c.start && +x.end === +c.end && (x.md || '').trim());
+    if (!o) return { ...c, md: '' };
+    kept++;
+    return { ...c, md: o.md, ...(o.updated ? { updated: o.updated } : {}), ...(o.note ? { note: o.note } : {}) };
+  });
+  return { chapters, kept };
+}
+
+export function bookLive(items: any[]): void {
   for (const x of items) {
     const c = x.kind === 'chapter' && S.doc && (S.doc.chapters || [])[x.i];
     if (!c || c.title !== x.title || +c.start !== +x.start || +c.end !== +x.end) continue;
@@ -421,7 +437,7 @@ function bookLive(items: any[]): void {
   }
 }
 
-async function bookOrganize(indexes: number[]): Promise<boolean> {
+export async function bookOrganize(indexes: number[]): Promise<boolean> {
   if (!indexes.length) { toast('没有要整理的章节', { error: true }); return false; }
   try {
     const res = await runSteps(['organize'], '正在整理…', { opts: { chapters: indexes }, onItems: bookLive });
@@ -436,14 +452,15 @@ async function bookOrganize(indexes: number[]): Promise<boolean> {
   } catch (e) { fail(e); return false; }
 }
 
-async function bookOverview(): Promise<void> {
+export async function bookOverview(): Promise<void> {
   if (!(S.doc.chapters || []).some((c: any) => (c.md || '').trim())) { toast('还没有整理好的章节', { error: true }); return; }
   try {
-    const res = await runSteps(['overview'], 'AI 正在写全书总览…', { redo: ['overview'] });
+    const res = await runSteps(['overview'], 'AI 正在写全书总览…', { opts: { allow_partial: true } });
     if (res.status === 'detached') return;
-    S.bookSel.i = -2;
+    const out = stepResult(res, 'overview');
+    if (out && out.skipped === undefined) S.bookSel.i = -2;
     bridge?.renderDoc();
-    toast('全书总览写好了');
+    if (out) toast(out.skipped !== undefined ? out.skipped : '全书总览写好了');
   } catch (e) { fail(e); }
 }
 
@@ -472,7 +489,7 @@ async function bookAiToc(): Promise<void> {
     if (!ok) return;
   }
   try {
-    const r = await api('book_toc', { path: S.path });
+    const r = await api('book_chapters', { path: S.path, ai: true, shift: bookShift() });
     await bridge?.runJob(r.job, 'AI 正在读目录…', {
       onDone: (job: any) => {
         const chs = job.result.chapters || [];
@@ -640,7 +657,7 @@ export function bindBook(b: BookBridge): void {
     else { const s = bookShift(); bookGo(+(a.dataset.p || 0) + (s === null ? 0 : s)); }
   });
   $('#bkSrcMode')!.addEventListener('click', e => { const b = (e.target as HTMLElement).closest<HTMLElement>('[data-m]'); if (b && S.doc) setSrcMode(b.dataset.m === 'read'); });
-  $('#bkSrcTts')!.onclick = () => { if (S.doc) { setSrcMode(true, true).then(ok => { if (ok) (window as any).ttsStart?.($('#bkSrcText')); }); } };
+  $('#bkSrcTts')!.onclick = () => { if (S.doc) { setSrcMode(true, true).then(ok => { if (ok) (window as any).TTS?.button(bookSrcSource()); }); } };
   $('#bkSrcText')!.addEventListener('click', e => {
     const target = e.target as HTMLElement;
     const img = target.closest<HTMLImageElement>('.bfig-img');

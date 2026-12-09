@@ -178,14 +178,10 @@ export function renderPlainMarkdown(src: string): string {
  */
 export function bookMd(src: unknown): string {
   const linkPages = (s: string) =>
-    s
-      .replace(/（(?:第\s*\d+|P\s*\d+)[^）]{0,18}）|\((?:第\s*\d+|P\s*\d+)[^)]{0,18}\)/g, all =>
-        all.replace(/(\d+)(?:\s*[–\-~—]\s*\d+)?/g, (m, p) => `<a class="pglink" data-p="${p}">${m}</a>`)
-      )
-      .replace(/(^|[\s（(，、：:])(P\s*(\d+)(?:\s*[–\-~—]\s*P?\d+)?|第\s*(\d+)(?:\s*[–\-~—]\s*\d+)?\s*页)/g, (m, pre, body, p1, p2) => {
-        const p = p1 || p2;
-        return pre + `<a class="pglink" data-p="${p}">${body}</a>`;
-      });
+    s.replace(/(^|[\s（(，、：:])(PDF\s*第\s*(\d+)(?:\s*[–\-~—]\s*\d+)?\s*页?|第\s*(\d+)(?:\s*[–\-~—]\s*\d+)?\s*页|P\s*(\d+)(?:\s*[–\-~—]\s*P?\d+)?)/g, (m, pre, body, p1, p2, p3) => {
+      const p = p1 || p2 || p3;
+      return pre + `<a class="pglink" data-p="${p}">${body}</a>`;
+    });
 
   const html = md(src)
     .replace(/<code>[\s\S]*?<\/code>|<pre[\s\S]*?<\/pre>|<[^>]+>|[^<]+/g, seg =>

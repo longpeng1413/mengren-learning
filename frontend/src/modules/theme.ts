@@ -1,6 +1,7 @@
 import { S, LAYOUT_KEYS } from '../core/state';
 import { $, $$, clamp, esc } from '../core/dom';
 import { api } from '../core/api';
+import { toast } from '../components/toast';
 
 export const THEMES = [
   { id: 'dark', name: '墨黑', bg: '#0e0e10', fg: '#ebe8e1' },
@@ -32,7 +33,7 @@ export const TEXT_AREAS: Record<string, [string, string]> = {
   book_chat: ['书籍 AI 对话', '#bkChatBox, #bkChatInput'],
   mentor: ['老师内容（对话、圆桌、主题）', '#mentorMsgs, #mentorInput, #mentorDistill'],
   distill: ['老师蒸馏设置', '#dlgDistill > form, #dlgMulti > form'],
-  prompts: ['AI 提示词', '#promptsList'],
+  prompts: ['AI 提示词', '#prList'],
 };
 
 const AREA_DEFAULTS = { font_size: 17, line_height: 1.6, gap: 9, width: 0, font_family: 'yahei' };
@@ -99,15 +100,15 @@ export function bindAreaText(): void {
   menu.id = 'areaTextMenu';
   menu.className = 'menu text-menu area-text-menu';
   menu.innerHTML = `<div class="tm-title"><b id="atTitle"></b></div>
-    <div class="tm-row"><span>字号</span><button type="button" data-at="font_size:-1">－</button><output id="atSize"></output><button type="button" data-at="font_size:1">＋</button></div>
-    <div class="tm-row"><span>行距</span><button type="button" data-at="line_height:-0.1">－</button><output id="atLine"></output><button type="button" data-at="line_height:0.1">＋</button></div>
-    <div class="tm-row"><span>间距</span><button type="button" data-at="gap:-2">－</button><output id="atGap"></output><button type="button" data-at="gap:2">＋</button></div>
-    <div class="tm-row"><span>宽度</span><button type="button" data-at="width:-60">→←</button><output id="atWidth"></output><button type="button" data-at="width:60">←→</button></div>
+    <div class="tm-row"><span>字号</span><button type="button" data-area-step="font_size:-1">－</button><output id="atSize"></output><button type="button" data-area-step="font_size:1">＋</button></div>
+    <div class="tm-row"><span>行距</span><button type="button" data-area-step="line_height:-0.1">－</button><output id="atLine"></output><button type="button" data-area-step="line_height:0.1">＋</button></div>
+    <div class="tm-row"><span>间距</span><button type="button" data-area-step="gap:-2">－</button><output id="atGap"></output><button type="button" data-area-step="gap:2">＋</button></div>
+    <div class="tm-row"><span>宽度</span><button type="button" data-area-step="width:-60">→←</button><output id="atWidth"></output><button type="button" data-area-step="width:60">←→</button></div>
     <div class="tm-row"><span>字体</span><select id="atFont" data-area-value="font_family">
       <option value="yahei">微软雅黑</option><option value="hei">黑体</option><option value="deng">等线</option>
       <option value="song">宋体</option><option value="kai">楷体</option><option value="fang">仿宋</option></select></div>
     <div class="tm-row"><span>主题</span><select id="atTheme" data-area-value="theme">${THEMES.map(t => `<option value="${t.id}">${t.name}</option>`).join('')}</select></div>
-    <div class="tm-row"><button type="button" class="btn small" id="atFollowCues" style="width:100%">采用当前字幕设置</button></div>
+    <div class="tm-row"><button type="button" class="btn small" id="atFollowCues" data-area-reset="1" style="width:100%">采用当前字幕设置</button></div>
     <p class="hint">字号、行距、间距、宽度、字体只影响这个区域，主题全软件共用。</p>`;
   document.body.appendChild(menu);
 
@@ -154,22 +155,29 @@ export function bindAreaText(): void {
   });
 
   menu.addEventListener('click', e => e.stopPropagation());
-  $$('[data-at]', menu).forEach(b => (b as HTMLElement).onclick = () => {
+  $$('[data-area-step]', menu).forEach(b => (b as HTMLElement).onclick = () => {
     if (!curArea) return;
-    const [k, d] = b.dataset.at!.split(':');
+    const [k, d] = b.dataset.areaStep!.split(':');
     const st = areaTextStyle(curArea);
     let next = st[k] + Number(d);
-    if (k === 'width' && d === '60' && st.width === 0) next = 640;
-    if (k === 'width' && next < 320) next = 0;
+    if (k === 'width') {
+      if (!st.width) {
+        const boxEl = $(TEXT_AREAS[curArea]?.[1] || '#summaryBox');
+        const cw = boxEl?.clientWidth || 720;
+        next = Number(d) < 0 ? Math.max(320, Math.min(720, Math.floor((cw - 60) / 20) * 20)) : 720;
+      } else if (next < 320 || next > 1400) {
+        next = 0;
+      }
+    }
     setAreaText(curArea, { [k]: next });
     sync();
-    savePrefs();
+    savePrefs({ text_styles: S.settings.text_styles });
   });
   $<HTMLSelectElement>('#atFont', menu)!.onchange = e => {
     if (!curArea) return;
     setAreaText(curArea, { font_family: (e.target as HTMLSelectElement).value });
     sync();
-    savePrefs();
+    savePrefs({ text_styles: S.settings.text_styles });
   };
   $<HTMLSelectElement>('#atTheme', menu)!.onchange = e => {
     S.settings.theme = (e.target as HTMLSelectElement).value;
@@ -207,6 +215,7 @@ export function applyLook(): void {
   }
   const txTheme = $<HTMLSelectElement>('#txTheme');
   if (txTheme) txTheme.value = s.theme || 'dark';
+  applyLayout();
 }
 
 export function taskAi(task: string): { provider: string; model: string; effort: string } {
@@ -229,14 +238,13 @@ export function applyLayout(): void {
   r.style.setProperty('--cue-width', s.cue_width ? s.cue_width + 'px' : 'none');
   r.style.setProperty('--cue-font', FONTS[s.font_family] || FONTS.yahei);
 
-  const stageMain = $('#stageMain');
-  if (stageMain) stageMain.dataset.cueTools = s.cue_tools || 'row';
+  r.dataset.cueTools = s.cue_tools || 'row';
 
   const lib = $('#library');
   const libSplit = $('#libSplit');
   const btnLib = $('#btnLibrary');
   if (lib) {
-    lib.style.width = s.lib_w + 'px';
+    lib.style.width = (s.lib_w || 270) + 'px';
     lib.hidden = !s.sidebar;
   }
   if (libSplit) libSplit.hidden = !s.sidebar;
@@ -273,35 +281,44 @@ export function applyLayout(): void {
   if (cues) cues.classList.toggle('hide-tr', !s.show_tr);
   if (overlay) overlay.hidden = !s.overlay;
 
+  const main = $('#stageMain');
   const panel = $('#aiPanel');
-  const dock = s.ai_dock === 'side' ? 'side' : 'bottom';
-  if (panel && stageMain) {
-    if (dock === 'side' && panel.parentElement !== $('#aiDockSide')) $('#aiDockSide')?.appendChild(panel);
-    if (dock === 'bottom' && panel.parentElement !== $('#aiDockBottom')) $('#aiDockBottom')?.appendChild(panel);
-    stageMain.dataset.ai = s.ai_hidden ? 'hidden' : dock;
-    stageMain.classList.toggle('video-hidden', !!s.video_hidden);
-    stageMain.classList.toggle('subs-hidden', !!s.subs_hidden);
-    $('#btnAiDock')?.classList.toggle('active', dock === 'side');
+  const left = $('#left');
+  if (main && panel && left) {
+    const side = s.ai_dock === 'side';
+    const hide = { video: !!s.video_hidden, subs: !!s.subs_hidden, ai: !!s.ai_hidden };
+    const leftRail = hide.video && (side || hide.ai);
+    main.classList.toggle('ai-side', side);
+    main.classList.toggle('ai-collapsed', hide.ai);
+    main.classList.toggle('video-hidden', hide.video);
+    main.classList.toggle('subs-hidden', hide.subs);
+    main.classList.toggle('left-rail', leftRail);
 
-    const w = Math.max(600, $('#stage')?.clientWidth || 1000);
-    const left = $('#left');
-    if (left) {
-      if (s.subs_hidden && !s.ai_hidden && dock === 'side') {
-        left.style.flex = '0 0 ' + Math.round(w * clamp(s.split || 0.5, 0.2, 0.8)) + 'px';
-        const aiSide = $('#aiDockSide');
-        if (aiSide) aiSide.style.width = '';
-      } else {
-        left.style.flex = s.subs_hidden ? '1 1 auto' : '0 0 ' + Math.round(w * (s.split || 0.5)) + 'px';
-        const aiSide = $('#aiDockSide');
-        if (aiSide) aiSide.style.width = (s.ai_w || 440) + 'px';
-      }
-    }
-    const leftH = Math.max(400, left?.clientHeight || 600);
+    const target = side ? $('#aiDockSide') : $('#aiDockBottom');
+    if (target && panel.parentElement !== target) target.appendChild(panel);
+    panel.classList.add('docked');
+    $('#playerArea')?.classList.toggle('pane-collapsed', hide.video);
+    right?.classList.toggle('pane-collapsed', hide.subs);
+    panel.classList.toggle('pane-collapsed', hide.ai);
+    $('#btnAiDock')?.classList.toggle('active', side);
+
+    const stageW = $('#stage')?.getBoundingClientRect().width || 1200;
+    const aiW = clamp(s.ai_w || 440, 280, Math.max(300, stageW * 0.65));
+    const aiSide = $('#aiDockSide');
+    if (aiSide) aiSide.style.width = aiW + 'px';
+    left.style.flex = '';
+    left.style.width = (side && !hide.ai)
+      ? `calc((100% - ${Math.round(aiW + 20)}px) * ${(s.split || 0.5).toFixed(3)})`
+      : Math.round((s.split || 0.5) * 100) + '%';
     const pa = $('#playerArea');
     if (pa) {
-      pa.style.flex = (dock === 'bottom' && !s.ai_hidden && !s.video_hidden)
-        ? `0 0 ${Math.round(leftH * clamp(s.video_h || 0.55, 0.2, 0.85))}px`
+      pa.style.flex = (!side && !hide.ai && !hide.video && !$('#playerWrap')?.classList.contains('audio'))
+        ? `0 0 ${Math.round((s.video_h || 0.55) * 100)}%`
         : '';
+    }
+    const ttsActive = (window as any).TTS?.active?.();
+    if (ttsActive && ttsActive.root && ttsActive.root.closest('.pane-collapsed')) {
+      (window as any).ttsStop?.();
     }
   }
 
@@ -318,28 +335,36 @@ export function applyLayout(): void {
   applyAreaText();
 }
 
+const PANE_KEY: Record<string, string> = { video: 'video_hidden', subs: 'subs_hidden', ai: 'ai_hidden' };
+
 export function setPane(pane: string, hide: boolean): void {
-  if (!S.settings) return;
-  if (pane === 'ai') {
-    S.settings.ai_hidden = hide;
-    if (hide) $('#stageMain')?.classList.remove('ai-max');
-  } else if (pane === 'video') {
-    S.settings.video_hidden = hide;
-  } else if (pane === 'subs') {
-    S.settings.subs_hidden = hide;
+  const s = S.settings;
+  if (!s) return;
+  if (hide && Object.entries(PANE_KEY).every(([x, key]) => x === pane || s[key])) {
+    toast('至少要留一块，不能全部隐藏');
+    return;
   }
-  applyLayout();
-  savePrefs();
+  if (pane === 'ai' && hide) $('#stageMain')?.classList.remove('ai-max');
+  savePrefs({ [PANE_KEY[pane] || `${pane}_hidden`]: hide });
 }
 
 let prefTimer: any = null;
-export function savePrefs(): void {
+let prefPatch: Record<string, any> = {};
+export function savePrefs(patch?: Record<string, any>): void {
+  if (patch && S.settings) {
+    Object.assign(S.settings, patch);
+    Object.assign(prefPatch, patch);
+    applyLook();
+  }
   clearTimeout(prefTimer);
   prefTimer = setTimeout(() => {
-    const patch: Record<string, any> = {};
-    for (const k of LAYOUT_KEYS) patch[k] = S.settings[k];
-    for (const k of ['follow', 'show_tr', 'overlay', 'print_ts_summary', 'print_ts_subs']) patch[k] = S.settings[k];
-    api('settings', { settings: patch }).catch(() => {});
+    const out: Record<string, any> = Object.keys(prefPatch).length ? { ...prefPatch } : {};
+    prefPatch = {};
+    if (!Object.keys(out).length && S.settings) {
+      for (const k of LAYOUT_KEYS) out[k] = S.settings[k];
+      for (const k of ['follow', 'show_tr', 'overlay', 'print_ts_summary', 'print_ts_subs']) out[k] = S.settings[k];
+    }
+    api('settings', { settings: out }).catch(() => {});
   }, 400);
 }
 
@@ -382,8 +407,8 @@ export function initThemeAndLayoutUi(): void {
     if (k === 'line_height') v = +clamp(v, 1.2, 2.5).toFixed(1);
     if (k === 'cue_gap') v = clamp(v, 0, 28);
     if (k === 'cue_width') {
-      if (d === '60' && S.settings.cue_width === 0) v = 640;
-      else v = v < 320 ? 0 : clamp(v, 320, 1400);
+      if (!S.settings.cue_width) v = Number(d) < 0 ? 520 : 640;
+      else v = (v < 320 || v > 1400) ? 0 : v;
     }
     S.settings[k] = v;
     applyLayout();
@@ -418,8 +443,8 @@ export function initThemeAndLayoutUi(): void {
   };
   const btnAiMax = $('#btnAiMax');
   if (btnAiMax) btnAiMax.onclick = () => {
-    if (S.settings.ai_hidden) setPane('ai', false);
-    $('#stageMain')?.classList.toggle('ai-max');
+    const small = (S.settings.video_h || 0.55) < 0.25;
+    savePrefs({ ai_hidden: false, ai_dock: 'bottom', video_h: small ? 0.55 : 0.15 });
   };
   $$('[data-pane-hide]').forEach(b => (b as HTMLElement).onclick = () => setPane(b.dataset.paneHide!, true));
   $$('[data-pane-show]').forEach(b => (b as HTMLElement).onclick = () => setPane(b.dataset.paneShow!, false));

@@ -7,6 +7,28 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
     api('log', { level: 'info', message: '自测 ' + line }).catch(() => {});  // 程序中途退出时，日志里能看到测到哪一步
   };
   const wait = ms => new Promise(r => setTimeout(r, ms));
+  let nativeDialogCalls = 0;
+  const _origConfirm = window.confirm, _origPrompt = window.prompt;
+  window.confirm = (...args) => { nativeDialogCalls++; return _origConfirm.apply(window, args); };
+  window.prompt = (...args) => { nativeDialogCalls++; return _origPrompt.apply(window, args); };
+  const answerModal = async (answer, timeout = 3000) => {
+    if (!(await until(() => $('#dlgModal')?.open, timeout))) return null;
+    const msg = $('#modalMsg')?.textContent || '';
+    const wrap = $('#modalInputWrap');
+    if (wrap && !wrap.hidden && typeof answer === 'string') {
+      $('#modalInput').value = answer;
+    }
+    if (answer === false || answer === null) $('#modalCancel').click();
+    else $('#modalOk').click();
+    await until(() => !$('#dlgModal')?.open, 2000);
+    return msg;
+  };
+  const withModal = async (answer, triggerFn, timeout = 3000) => {
+    const p = Promise.resolve().then(() => triggerFn());
+    const msg = await answerModal(answer, timeout);
+    const res = await p;
+    return { msg, res };
+  };
   const withFakeShotExports = async fn => {
     const realApi = api, requests = [];
     api = async (name, body = {}) => {
@@ -223,9 +245,7 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
     ok('再打开编辑：裁剪框、画的东西都是上次的，可以接着改', near(SE.crop, subX.crop) && SE.items.length === subX.marks.items.length);
     $('#seReset').click(); $('#seOk').click(); await until(() => !$('#dlgShotEdit').open); await wait(50);
     ok('「恢复原图」：去掉裁剪和标注', !subX.crop && !subX.marks, subX);
-    const keepConfirm = window.confirm; window.confirm = () => true;
-    document.querySelector('#cues .sub-shot [data-ss="del"]').click();
-    window.confirm = keepConfirm;
+    await withModal(true, () => document.querySelector('#cues .sub-shot [data-ss="del"]').click());
     ok('删除截图', !(S.doc.sub_shots || []).length && !document.querySelector('#cues .sub-shot'));
 
     // 老师与术语表
@@ -261,19 +281,17 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
 
     // 后台的 Agent 自动整理改过这节课：界面保存时不直接覆盖，先问
     ok('打开时记下字幕文件的版本号', S.rev > 0 && S.rev === reread.doc.rev, [S.rev, reread.doc.rev]);
-    const origConfirm = window.confirm;
     const bg1 = (await api('open', { path: S.path })).doc;
     bg1.summary = '后台整理的课程重点'; await api('save', { path: S.path, doc: bg1 });  // 模拟 Agent 写入（不带版本号）
-    window.confirm = () => true;  // 选「重新打开，看自动整理的结果」
-    S.doc.segments[2].text = '界面里改的第三句'; markDirty(); await save();
+    S.doc.segments[2].text = '界面里改的第三句'; markDirty();
+    await withModal(true, () => save());  // 选「重新打开，看自动整理的结果」
     ok('后台改过：选「重新打开」就看到后台的结果，不覆盖', await until(() => S.doc.summary === '后台整理的课程重点' && !S.dirty) && S.doc.segments[2].text !== '界面里改的第三句', S.doc.summary);
     const bg2 = (await api('open', { path: S.path })).doc;
     bg2.summary = '后台又改了一次'; await api('save', { path: S.path, doc: bg2 });
-    window.confirm = () => false;  // 选「保留我的版本」
-    S.doc.segments[2].text = '界面里改的第三句'; markDirty(); await save();
+    S.doc.segments[2].text = '界面里改的第三句'; markDirty();
+    await withModal(false, () => save());  // 选「保留我的版本」
     const kept = (await api('open', { path: S.path })).doc;
     ok('后台改过：选「保留我的」就用界面的版本覆盖', kept.segments[2].text === '界面里改的第三句' && kept.summary === '后台整理的课程重点' && !S.dirty, kept.summary);
-    window.confirm = origConfirm;
     S.doc.summary = ''; markDirty(); await save();
 
     // 工具按钮：正在编辑的一行，下排的「合并」按钮超出这一行时，也要点得到它自己（不能被下一句盖住）
@@ -638,14 +656,13 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
     ok('Markdown 表格显示成表格', tb.includes('<table>') && tb.includes('<td>金字塔</td>') && tb.includes('tslink') && tb.includes('<p>后文</p>'), tb);
 
     // 字幕历史版本、清空、恢复
-    window.confirm = () => true;
     const before = S.doc.segments.length;
-    useVersion('clear');
+    await withModal(true, () => useVersion('clear'));
     ok('清空字幕', S.doc.segments.length === 0 && document.querySelector('.cues-empty'));
     ok('清空前自动存了历史版本', S.doc.versions.length === 1 && S.doc.versions[0].count === before);
     document.querySelector('#btnVersions').click();
     ok('历史版本菜单', document.querySelectorAll('#menuVersions [data-ver]').length === 2, document.querySelector('#menuVersions').innerText);
-    document.querySelector('#menuVersions [data-ver="0"]').click();
+    await withModal(true, () => document.querySelector('#menuVersions [data-ver="0"]').click());
     ok('恢复历史版本', S.doc.segments.length === before && document.querySelectorAll('.cue').length === before);
     await until(() => !S.dirty && !S.saving, 5000);
     const v2 = await api('open', { path: base + '演示视频.mp4' });
@@ -854,9 +871,7 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
     $('#btnSumShot').click();
     ok('编辑时插在光标那一行后面', S.doc.summary.includes('- 要点甲 [00:03]\n\n![[画面 00:33]]\n\n- 要点乙') && sed.value === S.doc.summary, S.doc.summary);
     toggleSummaryEdit(false);
-    const keepConfirm2 = window.confirm; window.confirm = () => true;
-    $('#summaryBox .fig-tools [data-sf="del"]').click();
-    window.confirm = keepConfirm2;
+    await withModal(true, () => $('#summaryBox .fig-tools [data-sf="del"]').click());
     ok('删除课程重点里的截图', !S.doc.summary.includes('00:33]]') && S.doc.sum_shots.join() === '25' && document.querySelectorAll('#summaryBox .shot-fig').length === 1, S.doc.summary);
     // 打印（2026-11-02）：打开打印预览（window.print，测试里换成假的 systemPrint，记下那时要印的内容）
     delete S.doc.fig_edits['25'].w;
@@ -1014,8 +1029,7 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
     ctrlZ();
     ok('Ctrl+Z 恢复删除的行后，当前阅读位置不跳', await until(() => restoredAnchor()
       && Math.abs(restoredAnchor().getBoundingClientRect().top - scrollAnchorTop) < 5), scrollAnchorText);
-    const keepConfirmSum = window.confirm; window.confirm = () => true;
-    moveSumShot(0, 'del'); window.confirm = keepConfirmSum;
+    await withModal(true, () => moveSumShot(0, 'del'));
     ok('删除图片后，当前阅读位置不跳', !S.doc.summary.includes('画面 00:05') && !S.doc.sum_shots.includes(5)
       && await until(() => restoredAnchor() && Math.abs(restoredAnchor().getBoundingClientRect().top - scrollAnchorTop) < 5), scrollAnchorText);
     ctrlZ();
@@ -1555,17 +1569,14 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
     await libReorder({ el: elOf('预告.avi'), path: elOf('预告.avi').dataset.drag, parent: top.path }, list);
     ok('拖动没序号的：放到哪里就排在哪里；这一层看不见的书（「资料」）不丢', await until(() => sib().join('|') === '预告.avi|1、第一讲')
       && libNode(top.path).children.some(c => c.name === '资料'), [sib(), libNode(top.path).children.map(c => c.name)]);
-    const origPrompt = window.prompt;
-    window.prompt = () => null;  // 提示改名时不改
     const inner = top.path + '\\1、第一讲';
     const elsIn = () => siblings0(inner);
     list = elsIn().slice().reverse();
-    await libReorder({ el: list[0], path: list[0].dataset.drag, parent: inner }, list);
+    await withModal(null, () => libReorder({ el: list[0], path: list[0].dataset.drag, parent: inner }, list));  // 提示改名时不改
     ok('拖动带序号的打乱序号：提示改名，不改名就不动', toasts().some(t => t.includes('按序号排列')) && elsIn().map(el => el.dataset.fname).join('|') === '1、甲.avi|2、乙.avi');
-    window.prompt = () => '预告（改过名）';
-    ok('改名：电脑上的文件和媒体库一起改', await renameNode(libNode(top.path + '\\预告.avi')) && !!libNode(top.path + '\\预告（改过名）.avi')
+    const renameOk = (await withModal('预告（改过名）', () => renameNode(libNode(top.path + '\\预告.avi')))).res;
+    ok('改名：电脑上的文件和媒体库一起改', renameOk && !!libNode(top.path + '\\预告（改过名）.avi')
       && !libNode(top.path + '\\预告.avi'));
-    window.prompt = origPrompt;
     const isShut = name => headOf(name).parentElement.classList.contains('collapsed');
     const topName = top.name;
     switchView('book');
@@ -1597,20 +1608,16 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
     // 软件内更新（2026-11-03）：「下载并更新」→ 显示下载进度、能停 → 问一句再换（界面自测里假装下载、假装换好，不退出）
     ok('软件内更新：有新版本时显示「下载并更新」', !$('#btnUpdateNow').hidden && $('#btnUpdateNow').title);
     {
-      const keepC = window.confirm; let asked = '';
-      window.confirm = m => { asked = m; return true; };
       $('#btnUpdateNow').click();
       const sawProgress = await until(() => /正在下载新版本 .* MB/.test($('#updateInfo').textContent) && !$('#btnUpdateStop').hidden, 4000);
+      const asked = (await answerModal(true, 6000)) || '';
       const done = await until(() => $('#updateInfo').textContent.includes('假装换好了'), 8000);
-      window.confirm = keepC;
       ok('软件内更新：下载时显示进度和「停止」，下载好后先问一句再换', sawProgress && done && asked.includes('先保存、退出') && $('#btnUpdateStop').hidden, [$('#updateInfo').textContent, asked]);
-      window.confirm = () => true;
       $('#btnUpdateNow').hidden = false;
       $('#btnUpdateNow').click();
       await until(() => !$('#btnUpdateStop').hidden, 3000);
       $('#btnUpdateStop').click();
       ok('软件内更新：点「停止」停下下载', await until(() => $('#updateInfo').textContent.includes('已停止下载'), 5000) && !$('#btnUpdateNow').hidden, $('#updateInfo').textContent);
-      window.confirm = keepC;
     }
     ok('设置：ChatGPT 账号登录',document.querySelector('#codexBox').textContent.includes('用 ChatGPT 账号登录'));
     ok('设置：ChatGPT 官方登录在上面（推荐），旧登录方式在下面（备用）', document.querySelector('#chatgptBox').textContent.includes('用 ChatGPT 账号登录')
@@ -2061,6 +2068,143 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       const abortIntact = S.chatAbort === fakeNewAbort;
       window.api = origApiDet; S.path = detKeepPath; S.doc = detKeepDoc; S.undo = detKeepUndo; S.chatAbort = null; S.detached.delete('fake-det-job');
       ok('runJob detach：后台完成后不抹掉新课 S.undo 栈、不误清 S.chatAbort', detRet === false && undoIntact && abortIntact, { detRet, undoIntact, abortIntact });
+    }
+
+    // 里程碑 3 前端回归：Gemini 方案 A + Combobox + 虚拟滚动 + 查找替换 + Undo/Redo + Ctrl+K + __mrEmit + 双Canvas + 零原生弹窗
+    {
+      // 1. 设置页：Gemini 一键套用方案 A、持久化、思考强度解锁、可搜索模型 Combobox
+      openSettings('tasks');
+      await until(() => document.querySelectorAll('#aiTaskTable .ai-task[data-task]').length === 10);
+      const savedSnap = JSON.parse(JSON.stringify(S.settings.ai_tasks || {}));
+      const { msg: planMsg } = await withModal(true, () => $('#btnApplyGeminiPlanA').click());
+      const rows = [...document.querySelectorAll('#aiTaskTable .ai-task[data-task]')];
+      const formOk = planMsg !== null
+        && rows.find(r => r.dataset.task === 'correct')?.querySelector('.at-prov')?.value === 'gemini'
+        && rows.find(r => r.dataset.task === 'correct')?.querySelector('.at-model')?.value === 'gemini-4-hydrogen'
+        && rows.find(r => r.dataset.task === 'correct')?.querySelector('.at-effort')?.value === 'low'
+        && rows.find(r => r.dataset.task === 'translate')?.querySelector('.at-model')?.value === 'gemini-3.8-flash'
+        && rows.find(r => r.dataset.task === 'chat')?.querySelector('.at-model')?.value === 'gemini-4-neon'
+        && rows.find(r => r.dataset.task === 'chat')?.querySelector('.at-effort')?.value === 'high';
+      const carbonRow = rows.find(r => r.dataset.task === 'summary');
+      const carbonEffortEnabled = !carbonRow?.querySelector('.at-effort')?.disabled;
+      const neonRow = rows.find(r => r.dataset.task === 'chat');
+      const carbonXHighHint = !!carbonRow?.querySelector('.at-effort option[value="xhigh"]')?.textContent?.includes('自动按高');
+      const neonXHighClean = !neonRow?.querySelector('.at-effort option[value="xhigh"]')?.textContent?.includes('自动按高');
+      await saveSettings(false);
+      await until(() => !$('#dlgSettings').open, 4000);
+      const reloadedSettings = await api('settings', {});
+      const persistedOk = reloadedSettings.settings?.ai_tasks?.correct?.model === 'gemini-4-hydrogen'
+        && reloadedSettings.settings?.ai_tasks?.translate?.model === 'gemini-3.8-flash'
+        && reloadedSettings.settings?.ai_tasks?.distill?.effort === 'high';
+      ok('Gemini 方案 A：一键套用 10 项配置并保存持久化，思考强度按模型正确解锁', formOk && carbonEffortEnabled && carbonXHighHint && neonXHighClean && persistedOk, { formOk, carbonEffortEnabled, carbonXHighHint, neonXHighClean, persistedOk });
+
+      // Combobox：已有文本点开仍显示全部候选、键入关键词可筛选、可手动输入自定义模型
+      openSettings('gemini');
+      await until(() => $('#dlgSettings').open);
+      const gemInput = document.querySelector('#dlgSettings [data-k="providers.gemini.chat_model"]');
+      const prevGemVal = gemInput.value;
+      gemInput.value = 'gemini-4-carbon';
+      gemInput.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      await wait(40);
+      const pop = document.querySelector('.cb-dropdown');
+      const allOptsCount = pop ? pop.querySelectorAll('.cb-opt').length : 0;
+      gemInput.value = 'neon';
+      gemInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await wait(40);
+      const pop2 = document.querySelector('.cb-dropdown');
+      const filteredOpts = pop2 ? [...pop2.querySelectorAll('.cb-opt .cb-id')].map(el => el.textContent) : [];
+      gemInput.value = 'my-custom-gemini-4-test';
+      gemInput.dispatchEvent(new Event('input', { bubbles: true }));
+      gemInput.dispatchEvent(new Event('change', { bubbles: true }));
+      const customKept = gemInput.value === 'my-custom-gemini-4-test';
+      gemInput.value = prevGemVal;
+      $('#dlgSettings').close();
+      // 恢复测试前 ai_tasks
+      await api('settings', { settings: { ai_tasks: savedSnap } });
+      S.settings.ai_tasks = savedSnap;
+      ok('可搜索模型 Combobox：已有值点开仍展示全部候选、打字筛选、支持自定义模型 ID', allOptsCount > 1 && filteredOpts.some(v => v.includes('neon')) && customKept, { allOptsCount, filteredOpts, customKept });
+
+      // 2. 长字幕 3000 句虚拟滚动、O(1) cueEl(2500) 与 .sub-shot 兼容
+      const vKeepDoc = JSON.parse(JSON.stringify(S.doc));
+      S.doc.segments = Array.from({ length: 3000 }, (_, i) => ({ start: i * 2, end: i * 2 + 1.8, text: `虚拟第${i}句 测试词alpha`, tr: '' }));
+      S.doc.sub_shots = [{ t: 5000, at: 5000 }];
+      renderCues();
+      await wait(60);
+      const domCueCount = document.querySelectorAll('#cues .cue').length;
+      const target2500 = ensureCueRendered(2500);
+      await wait(40);
+      const el2500Visible = !!target2500 && target2500.textContent.includes('虚拟第2500句') && cueEl(2500) === target2500;
+      const hasShotInRange = !!document.querySelector('#cues .sub-shot');
+      ok('长字幕 3000 句虚拟滚动：DOM 节点数 < 150 且 O(1) cueEl(2500) 精确定位与插图兼容', domCueCount > 0 && domCueCount < 150 && el2500Visible && hasShotInRange, { domCueCount, el2500Visible, hasShotInRange });
+
+      // 3. 字幕词级查找与批量替换（记入 fixes）+ 多步 Undo / Redo
+      const searchIn = $('#search');
+      searchIn.value = '测试词alpha';
+      searchIn.dispatchEvent(new Event('input', { bubbles: true }));
+      await wait(60);
+      const hasMarkHit = !!document.querySelector('#cues mark');
+      if ($('#subReplaceBar').hidden) $('#btnToggleReplace').click();
+      $('#replaceInput').value = '替换词beta';
+      $('#btnReplaceAll').click();
+      await wait(60);
+      const replacedOk = S.doc.segments[0].text.includes('替换词beta') && (S.doc.fixes || []).some(f => f.after.includes('替换词beta'));
+      searchIn.value = ''; searchIn.dispatchEvent(new Event('input', { bubbles: true }));
+      ok('字幕词级查找 <mark> 与全部替换并记入 fixes', hasMarkHit && replacedOk, { hasMarkHit, replacedOk });
+
+      // 多步 Undo/Redo
+      S.doc = JSON.parse(JSON.stringify(vKeepDoc));
+      renderCues();
+      const origT0 = S.doc.segments[0].text;
+      pushCueUndo();
+      S.doc.segments[0].text = '多步撤销一';
+      pushCueUndo();
+      S.doc.segments[0].text = '多步撤销二';
+      renderCues();
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true }));
+      const afterUndo1 = S.doc.segments[0].text === '多步撤销一';
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', ctrlKey: true, bubbles: true }));
+      const afterRedo1 = S.doc.segments[0].text === '多步撤销二';
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true }));
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true }));
+      ok('统一多步 Undo / Redo 快捷键有效', afterUndo1 && afterRedo1 && S.doc.segments[0].text === origT0, { afterUndo1, afterRedo1, cur: S.doc.segments[0].text });
+
+      // 4. 全局命令面板 Ctrl+K
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+      await until(() => $('#dlgCmdPalette')?.open, 2000);
+      const cmdOpen = !!$('#dlgCmdPalette')?.open && document.querySelectorAll('#cmdList .cmd-item').length > 0;
+      $('#cmdSearchInput').value = '设置';
+      $('#cmdSearchInput').dispatchEvent(new Event('input', { bubbles: true }));
+      const cmdFiltered = document.querySelectorAll('#cmdList .cmd-item').length >= 1;
+      $('#dlgCmdPalette').close();
+      ok('全局命令面板 Ctrl+K 打开并支持搜索', cmdOpen && cmdFiltered, { cmdOpen, cmdFiltered });
+
+      // 5. __mrEmit 实时推送驱动任务中心与后台暂停/继续
+      if (typeof window.__mrEmit === 'function') {
+        window.__mrEmit({ topic: 'bgqueue.changed', data: { paused: true, items: [{ id: 't-emit-1', path: 'D:\\测试\\推送.mp4', title: '推送测试课', status: 'waiting', step: '等待中' }] }, ts: Date.now() });
+        await wait(60);
+        const bgText = $('#bgbar')?.textContent || '';
+        const badgeText = $('#taskCenterBadge')?.textContent || '';
+        $('#btnTaskCenter')?.click();
+        await wait(40);
+        const drawerVisible = $('#taskDrawer') && !$('#taskDrawer').hidden && $('#taskDrawer').textContent.includes('推送测试课');
+        $('#tdClose')?.click();
+        window.__mrEmit({ topic: 'bgqueue.changed', data: { paused: false, items: [] }, ts: Date.now() });
+        ok('__mrEmit 实时推送驱动 #bgbar 与任务中心抽屉更新', bgText.includes('已暂停') && badgeText.includes('1') && drawerVisible, { bgText, badgeText, drawerVisible });
+      }
+
+      // 6. 双 Canvas 截图编辑器关闭释放显存
+      S.doc.sub_shots = [{ t: 1 }]; placeSubShots();
+      document.querySelector('#cues .sub-shot [data-ss="edit"]')?.click();
+      await until(() => $('#dlgShotEdit').open && SE.img, 4000);
+      const dualSized = ($('#seBaseCanvas')?.width || 0) > 0 && ($('#seCanvas')?.width || 0) > 0;
+      $('#seCancel').click();
+      await until(() => !$('#dlgShotEdit').open, 2000);
+      const released = ($('#seBaseCanvas')?.width || 0) === 0 && ($('#seCanvas')?.width || 0) === 0;
+      S.doc.sub_shots = []; placeSubShots();
+      ok('双 Canvas 截图编辑器关闭后释放显存', dualSized && released, { dualSized, released });
+
+      // 7. 零原生 confirm/prompt 调用
+      ok('零原生 window.confirm / window.prompt 调用', nativeDialogCalls === 0, nativeDialogCalls);
     }
 
     // 改完马上关窗（--selftest-close 时会接着走关闭流程，检查这句有没有存下来）

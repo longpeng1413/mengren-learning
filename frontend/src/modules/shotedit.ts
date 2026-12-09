@@ -125,6 +125,7 @@ function applyStageTransform(): void {
 export function openShotEdit(t: number, edit: any): Promise<{ crop: number[] | null; marks: any } | null> {
   return new Promise(resolve => {
     const dlg = $<HTMLDialogElement>('#dlgShotEdit')!;
+    spaceDown = false;
     sePrefs(false);
     const marks = edit && edit.marks;
     Object.assign(SE, {
@@ -205,6 +206,7 @@ export async function seClose(ok: boolean): Promise<void> {
   SE.resolve = null;
   SE.img = null;
   SE.draw = null;
+  spaceDown = false;
 
   // 立即释放所有 Canvas 显存
   const base = $<HTMLCanvasElement>('#seBaseCanvas');
@@ -318,6 +320,7 @@ function seDrawText(ctx: CanvasRenderingContext2D, it: any): void {
 }
 
 export function seTextBox(it: any): [number, number, number, number] {
+  if (!it || typeof it.t !== 'string') return [0, 0, 0, 0];
   const ctx = $<HTMLCanvasElement>('#seCanvas')!.getContext('2d')!;
   const lines = it.t.split('\n');
   ctx.save();
@@ -688,6 +691,7 @@ function sePop(btn: HTMLElement, kind: string): void {
 }
 
 function seSetTool(t: string): void {
+  spaceDown = false;
   seFinishText(true);
   SE.tool = SE.tool === t ? '' : t;
   $('#sePop')!.hidden = true;
@@ -761,7 +765,7 @@ export function bindShotEditor(): void {
 
   stage.addEventListener('pointerdown', (e: PointerEvent) => {
     if (!SE.img || e.target === ta) return;
-    if (e.button === 1 || (e.button === 0 && spaceDown)) {
+    if (e.button === 1 || (e.button === 0 && spaceDown && SE.zoom > 1)) {
       e.preventDefault();
       try { stage.setPointerCapture(e.pointerId); } catch (_) {}
       SE.draw = { kind: 'pan', x0: e.clientX, y0: e.clientY, panX0: SE.panX, panY0: SE.panY };
@@ -948,6 +952,7 @@ export function bindShotEditor(): void {
     }
   });
   dlg.addEventListener('keyup', e => { if (e.key === ' ') spaceDown = false; });
+  window.addEventListener('blur', () => { spaceDown = false; });
 
   dlg.addEventListener('cancel', e => {
     e.preventDefault();

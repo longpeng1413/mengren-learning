@@ -5,7 +5,7 @@ __pycache__/
 
 # 打包产物
 build/
-dist/
+/dist/
 dist-next/
 *.spec
 
@@ -42,5 +42,5 @@ test-media/*.doc
 test-media/*.ppt
 test-media/*.pptx
 
-# 前端构建依赖（产物 app/web/dist/ 提交到仓库）
+# 前端构建依赖（产物 app/web//dist/ 提交到仓库）
 frontend/node_modules/

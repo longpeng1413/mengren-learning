@@ -4,18 +4,23 @@ import { api, bridgeReady, logToFile } from './core/api';
 import { installEventBridge } from './core/events';
 import { bookMd, md } from './core/markdown';
 import { showConfirm, showPrompt } from './components/modal';
+import { pushCueUndo } from './core/undo';
 import { fail, toast } from './components/toast';
 import { initCommandPalette, openCommandPalette } from './components/commandPalette';
 import { initTaskCenter, openTaskCenter } from './components/taskCenter';
-import { TEXT_AREAS, applyLayout, applyLook, areaTextStyle, initThemeAndLayoutUi, setPane, taskAi } from './modules/theme';
-import { applyBg, bgAdd, initJobs, pollBg, renderBgBar, runJob, runSteps, stageOf } from './modules/jobs';
+import { TEXT_AREAS, applyLayout, applyLook, areaTextStyle, initThemeAndLayoutUi, savePrefs, setPane, taskAi } from './modules/theme';
+import { applyBg, bgAdd, bgMenu, initJobs, pollBg, renderBgBar, runJob, runSteps, stageOf } from './modules/jobs';
 import { SE, bindShotEditor, marksKey, openShotEdit, seClose, seTextBox } from './modules/shotedit';
 import { TTS, ttsInit, ttsStart, ttsStop } from './modules/tts';
 import {
   bindSubtitles,
+  cueAction,
   cueEl,
   ensureCueRendered,
+  findIndex,
   flushSave,
+  frameUrl,
+  isEditing,
   markDirty,
   placeSubShots,
   recordFix,
@@ -42,20 +47,28 @@ import {
 import {
   BOOK_FILE_RE,
   bindLibrary,
+  folderMenu,
   insideDir,
+  itemHTML,
   kindOf,
   libFiles,
+  libNode,
+  libReorder,
   loadLibrary,
   patchLibDomOnly,
+  renameNode,
   renderLibrary,
   revealInLibrary,
+  siblings0,
   syncLibFromDoc,
 } from './modules/library';
 import {
+  askPdfPath,
   bindSummary,
   doClip,
   isSummaryEditing,
   moveSumShot,
+  openSizeMenu,
   openSumEditor,
   printDoc,
   printSubs,
@@ -63,38 +76,72 @@ import {
   renderSummary,
   renderSummaryStale,
   showLightbox,
+  sizeAllShots,
   stripTs,
+  sumDelete,
   sumUndo,
+  systemPrint,
   toggleSummaryEdit,
 } from './modules/summary';
 import {
   bindChatAndActions,
   doSummary,
+  findNewTerms,
   liveView,
   openPipeline,
   openTerms,
+  openTranscribe,
   renderChat,
   reviewToast,
+  runReview,
   startCorrect,
+  startTranscribe,
+  startTranslate,
   stepResult,
 } from './modules/chat';
-import { bindBook, bookClip, openBook, renderBook, setMode } from './modules/book';
-import { M, bindMentor, loadMentors, openDistill, openMentor, switchView } from './modules/mentor';
-import { R, bindRound, loadRounds, openMulti, openRound, roundAsk, roundListHTML, renderRoundHead, renderRoundMsgs } from './modules/round';
+import {
+  applyBookLayout,
+  bindBook,
+  bookClip,
+  bookLayout,
+  bookLive,
+  bookOrganize,
+  bookOverview,
+  bookSrcSource,
+  keepNotes,
+  openBook,
+  renderBook,
+  saveBookLayout,
+  setMode,
+  setNoteMode,
+  syncBookFromDisk,
+} from './modules/book';
+import { M, answerHTML, bindMentor, loadMentors, markLabels, mentorAsk, openDistill, openMentor, renderMentorMsgs, switchView } from './modules/mentor';
+import { R, bindRound, loadRounds, openMulti, openRound, roundAction, roundAsk, roundListHTML, roundNames, renderRoundHead, renderRoundMsgs } from './modules/round';
 import {
   bindSettings,
   checkUpdate,
+  collectSettings,
+  dbAccts,
   fillDbPickers,
+  getEditingTeacher,
   loadSettings,
   openSettings,
+  openTermsFile,
   refreshSettingsOnly,
   renderAiTasks,
   renderDoubaoAccounts,
   renderTeacherSelect,
   saveSettings,
+  saveTeacher,
+  setDocTeacher,
+  setEditingTeacher,
+  setTermsFile,
   showSection,
   teacherById,
+  teacherFormDirty,
   teacherOptions,
+  viewTermsFile,
 } from './modules/settings';
 import { bindHelp } from './modules/help';
 
@@ -147,10 +194,17 @@ function updateButtons(): void {
   subShot.disabled = !has || busy;
   $<HTMLButtonElement>('#btnSubPrint')!.disabled = $<HTMLButtonElement>('#btnSubPdf')!.disabled = !has;
   $<HTMLButtonElement>('#btnReview')!.disabled = !has || busy || !(S.doc && (S.doc.summary || '').trim()) || !!S.chatAbort;
+  const isSumTab = !!$('.ai-tabs .tab[data-tab="summary"]')?.classList.contains('active');
   const sumShot = $<HTMLButtonElement>('#btnSumShot')!;
-  sumShot.hidden = !vid || !$('.ai-tabs .tab[data-tab="summary"]')?.classList.contains('active');
+  sumShot.hidden = !vid || !isSumTab;
   sumShot.disabled = !(S.doc && (S.doc.summary || '').trim()) || busy || !!S.chatAbort;
-  $<HTMLButtonElement>('#btnPrint')!.disabled = $<HTMLButtonElement>('#btnPdf')!.disabled = !(S.doc && (S.doc.summary || '').trim()) || !!S.chatAbort;
+  const btnPrint = $<HTMLButtonElement>('#btnPrint')!;
+  const btnPdf = $<HTMLButtonElement>('#btnPdf')!;
+  btnPrint.hidden = !isSumTab;
+  btnPdf.hidden = !isSumTab;
+  const printTsWrap = $('#optPrintTsSumWrap');
+  if (printTsWrap) printTsWrap.hidden = !isSumTab;
+  btnPrint.disabled = btnPdf.disabled = !(S.doc && (S.doc.summary || '').trim()) || !!S.chatAbort;
   const btnTerms = $<HTMLButtonElement>('#btnTerms')!;
   btnTerms.disabled = !has || busy;
   const pend = S.doc && S.doc.terms_pending;
@@ -258,7 +312,7 @@ function bindGlobal(): void {
     const target = e.target as HTMLElement;
     const recentItem = target.closest<HTMLElement>('#recentList [data-open]');
     if (recentItem) { closeMenus(); openPath(recentItem.dataset.open!); return; }
-    if (!target.closest('.menu') && !target.closest('#ctxMenu')) closeMenus();
+    if (!target.closest('.menu, #ctxMenu, [data-area-text], #areaTextMenu')) closeMenus();
   });
 
   // 拖放打开
@@ -430,6 +484,10 @@ bindSummary({
   stageOf,
   reviewToast,
   liveView,
+  ttsPauseSummaryEdit: box => TTS.pauseSummaryEdit(box),
+  ttsResumeSummaryEdit: () => TTS.resumeSummaryEdit(),
+  ttsBeforeSummaryRender: box => TTS.beforeSummaryRender(box),
+  ttsAfterSummaryRender: pb => TTS.afterSummaryRender(pb),
 });
 
 bindChatAndActions({
@@ -519,6 +577,8 @@ window.addEventListener('beforeunload', () => { if (S.dirty) save(); });
 
 // 暴露测试与外部契约到 window
 Object.assign(window as any, {
+  $,
+  $$,
   S,
   M,
   R,
@@ -535,13 +595,26 @@ Object.assign(window as any, {
   openPath,
   reloadDoc,
   flushSave,
+  save,
   markDirty,
   updateButtons,
   renderCues,
+  cueEl,
+  ensureCueRendered,
+  pushCueUndo,
+  placeSubShots,
   renderSummary,
+  toggleSummaryEdit,
+  sumDelete,
+  sumUndo,
   renderAiTasks,
   renderDoubaoAccounts,
+  renderTeacherSelect,
   renderLibrary,
+  libNode,
+  libReorder,
+  siblings0,
+  renameNode,
   applyLayout,
   loadSettings,
   saveSettings,
@@ -553,11 +626,24 @@ Object.assign(window as any, {
   openSumEditor,
   startCorrect,
   doClip,
+  bookClip,
+  bookSrcSource,
+  doSummary,
+  runReview,
+  findNewTerms,
+  openTerms,
+  openTranscribe,
+  openPipeline,
   liveView,
   openShotEdit,
   seClose,
   seTextBox,
   marksKey,
+  frameUrl,
+  systemPrint,
+  askPdfPath,
+  openSizeMenu,
+  sizeAllShots,
   applyBg,
   bgAdd,
   renderBgBar,
@@ -580,6 +666,57 @@ Object.assign(window as any, {
   printSubs,
   loadLibrary,
   insideDir,
+  sleep,
+  closeMenus,
+  savePrefs,
+  cueAction,
+  undo,
+  findIndex,
+  followCue,
+  bgMenu,
+  stepResult,
+  startTranscribe,
+  startTranslate,
+  folderMenu,
+  applyBookLayout,
+  bookLayout,
+  saveBookLayout,
+  renderBook,
+  bookLive,
+  bookOrganize,
+  bookOverview,
+  syncBookFromDisk,
+  setNoteMode,
+  keepNotes,
+  renderMentorMsgs,
+  mentorAsk,
+  answerHTML,
+  markLabels,
+  roundAction,
+  roundAsk,
+  roundNames,
+  collectSettings,
+  dbAccts,
+  fillDbPickers,
+  saveTeacher,
+  teacherById,
+  teacherFormDirty,
+  setTermsFile,
+  viewTermsFile,
+  openTermsFile,
+  setDocTeacher,
+  findTerms: findNewTerms,
+  isEditing,
+  itemHTML,
+});
+Object.defineProperty(window, 'editingTeacher', {
+  get: getEditingTeacher,
+  set: setEditingTeacher,
+  configurable: true,
+});
+Object.defineProperty(window, 'summaryEditing', {
+  get: isSummaryEditing,
+  configurable: true,
 });
 
 // 应用启动

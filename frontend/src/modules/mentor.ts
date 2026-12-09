@@ -345,14 +345,20 @@ function favToast(msg: string, r: any): void {
 }
 
 async function importMentor(): Promise<void> {
+  let folder: string | undefined;
+  try { folder = (await api('mentor_pick', {})).folder; } catch (e) { fail(e); return; }
+  if (!folder) return;
+  const btn = $<HTMLButtonElement>('#mentorAdd')!;
+  btn.disabled = true;
+  const waitToast = toast('正在查找课程笔记…', { ms: 120000 });
   try {
-    const r = await api('mentor_import');
-    if (!r.mentor) return;
-    await loadMentors();
+    const r = await api('mentor_add', { folder });
+    M.list = r.mentors;
+    const miss = r.mentor.sources.filter((s: any) => !s.found).length;
+    toast(`已导入「${r.mentor.name}」：${r.mentor.sources.length} 节课` + (miss ? `，其中 ${miss} 节找不到视频` : ''), { ms: 8000 });
+    M.cur = null;
     await openMentor(r.mentor.id);
-    const miss = (r.mentor.sources || []).filter((s: any) => !s.found).length;
-    toast(`已导入「${r.mentor.name}」（${r.mentor.sources.length} 节课${miss ? `，${miss} 节没找到视频` : ''}）`, { ms: 8000 });
-  } catch (e) { fail(e); }
+  } catch (e) { fail(e); } finally { waitToast.remove(); btn.disabled = false; }
 }
 
 function libFolders(): Array<{ path: string; name: string; depth: number; items: any[] }> {
@@ -368,12 +374,14 @@ function libFolders(): Array<{ path: string; name: string; depth: number; items:
   return out;
 }
 
+const DISTILL_BOOK_EXT = new Set(['pdf', 'docx', 'doc', 'txt', 'md', 'epub', 'mobi', 'azw3', 'azw', 'pptx', 'ppt']);
+
 function lessonsUnder(folderPath: string): any[] {
   const out: any[] = [];
   const walk = (nodes: any[]) => {
     for (const n of nodes || []) {
       if (n.type === 'folder') walk(n.children);
-      else if (n.subs) out.push(n);
+      else if (!n.book && !DISTILL_BOOK_EXT.has(String(n.ext || '').toLowerCase())) out.push(n);
     }
   };
   const find = (nodes: any[]): any => {
@@ -388,8 +396,12 @@ function lessonsUnder(folderPath: string): any[] {
 }
 
 export async function openDistill(preset: any = {}): Promise<void> {
-  if (S.settings && S.settings.obsidian && !S.settings.obsidian.vault) {
-    toast('先在「设置 → Obsidian」里选好你的 Obsidian 库', { error: true });
+  if (!S.settings?.obsidian?.vault) {
+    try { const r = await api('settings', {}); if (r?.settings) S.settings = r.settings; } catch (_) {}
+  }
+  const folders = libFolders();
+  if (!folders.length) {
+    toast('媒体库里还没有文件夹。先切到「课程」，添加课程所在的文件夹', { error: true });
     return;
   }
   const dlg = $<HTMLDialogElement>('#dlgDistill')!;
@@ -397,32 +409,50 @@ export async function openDistill(preset: any = {}): Promise<void> {
   $('#dsTitle')!.textContent = add ? `为「${add.name}」加课` : '从媒体库蒸馏一位老师';
   $<HTMLInputElement>('#dsName')!.value = add ? add.name : (preset.name || '');
   $<HTMLInputElement>('#dsName')!.disabled = !!add;
-  $('#dsNote')!.hidden = !!add;
-  const folders = libFolders();
+  const dsNote = $('#dsNote');
+  if (dsNote) dsNote.hidden = !!add;
+  const syncTarget = () => {
+    const v = (S.settings?.obsidian?.vault || '').replace(/[\\/]+$/, '');
+    const nm = ($<HTMLInputElement>('#dsName')?.value || '').trim() || '<老师名>';
+    const el = $('#dsTarget');
+    if (el) el.textContent = v ? `${v}\\04、外部知识转化库\\01、老师分身蒸馏资料\\${nm}` : '';
+  };
+  $<HTMLInputElement>('#dsName')!.oninput = syncTarget;
+  syncTarget();
   const dsFolder = $<HTMLSelectElement>('#dsFolder')!;
   dsFolder.innerHTML = folders.map(f => `<option value="${esc(f.path)}">${'　'.repeat(f.depth)}${esc(f.name)}</option>`).join('');
-  if (preset.folder && folders.some(f => f.path === preset.folder)) dsFolder.value = preset.folder;
+  if (preset.folder && folders.some(f => f.path === preset.folder)) {
+    dsFolder.value = preset.folder;
+  } else {
+    const withLessons = folders.find(f => lessonsUnder(f.path).some(n => (n.subs || 0) > 0)) || folders.find(f => lessonsUnder(f.path).length);
+    if (withLessons) dsFolder.value = withLessons.path;
+  }
   const have = new Set(add ? add.sources.map((s: any) => s.path.toLowerCase()) : []);
   const chosen = new Set<string>();
   const drawList = () => {
     const ls = lessonsUnder(dsFolder.value).filter(n => !have.has(n.path.toLowerCase()));
     $('#dsList')!.innerHTML = ls.length
-      ? ls.map(n => `<label class="ds-item"><input type="checkbox" data-p="${esc(n.path)}" ${chosen.has(n.path) || !add ? 'checked' : ''}><span class="ds-name">${esc(n.name)}</span><small class="muted">${n.subs} 句</small></label>`).join('')
+      ? ls.map(n => {
+        const hasSubs = (n.subs || 0) > 0;
+        const why = hasSubs ? (n.summary ? '有字幕和课程重点' : '有字幕（还没有课程重点）') : '还没有字幕，先生成字幕';
+        return `<label class="ds-item${hasSubs ? '' : ' off'}"><input type="checkbox" data-p="${esc(n.path)}" data-path="${esc(n.path)}" ${hasSubs && (chosen.has(n.path) || !add) ? 'checked' : ''} ${hasSubs ? '' : 'disabled'}><span class="ds-name">${esc(n.name)}</span><small class="muted">${why}</small></label>`;
+      }).join('')
       : '<div class="muted">这个文件夹里没有可用的课</div>';
-    if (!add) ls.forEach(n => chosen.add(n.path));
+    if (!add) ls.forEach(n => { if ((n.subs || 0) > 0) chosen.add(n.path); });
     count();
   };
   const count = () => {
     const n = $$('#dsList input:checked').length;
     $('#dsCount')!.textContent = `已选 ${n} 节`;
-    $('#dsCost')!.textContent = n ? `大约会调用 AI ${n + 3} 次（每节课 1 次 + 合并 + 写画像）。` : '';
+    const dsCost = $('#dsCost');
+    if (dsCost) dsCost.textContent = n ? `大约会调用 AI ${n + 3} 次（每节课 1 次 + 合并 + 写画像）。` : '';
   };
   dsFolder.onchange = () => { chosen.clear(); drawList(); };
   $('#dsList')!.onchange = e => {
     const p = (e.target as HTMLElement).dataset.p;
     if (p) { if ((e.target as HTMLInputElement).checked) chosen.add(p); else chosen.delete(p); count(); }
   };
-  $('#dsAll')!.onclick = () => { $$<HTMLInputElement>('#dsList input').forEach(b => { b.checked = true; chosen.add(b.dataset.p!); }); count(); };
+  $('#dsAll')!.onclick = () => { $$<HTMLInputElement>('#dsList input').forEach(b => { if (!b.disabled) { b.checked = true; chosen.add(b.dataset.p!); } }); count(); };
   $('#dsNone')!.onclick = () => { $$<HTMLInputElement>('#dsList input').forEach(b => { b.checked = false; chosen.delete(b.dataset.p!); }); count(); };
   drawList();
   $('#dsOk')!.textContent = add ? '加进去并继续蒸馏' : '开始蒸馏';
@@ -436,24 +466,25 @@ export async function openDistill(preset: any = {}): Promise<void> {
     if (dlg.returnValue !== 'ok') return;
     const paths = $$('#dsList input:checked').map(b => b.dataset.p!);
     try {
-      const r = await api('distill_start', { id: add ? add.id : null, name: $<HTMLInputElement>('#dsName')!.value.trim(), lessons: paths });
+      const r = await api(add ? 'distill_add' : 'distill_create', add ? { id: add.id, paths } : { name: $<HTMLInputElement>('#dsName')!.value.trim(), paths });
+      const mid = add ? add.id : r.mentor.id;
       await refreshMentorList();
-      await openMentor(r.mentor.id);
-      await startDistill(r.mentor.id);
+      await openMentor(mid);
+      await startDistill(mid);
     } catch (err) { fail(err); }
   };
 }
 
 async function startDistill(mid: string): Promise<void> {
   try {
-    let r = await api('distill_run', { id: mid });
+    let r = await api('distill_start', { id: mid });
     if (r.conflict) {
       const ok = await showConfirm(
         `这几份文件在上次蒸馏之后，在 Obsidian 里改过：\n\n${r.conflict.join('\n')}\n\n继续蒸馏会覆盖它们（覆盖前备份）。继续吗？`,
         { title: 'Obsidian 文件被修改过', okText: '继续蒸馏' }
       );
       if (!ok) return;
-      r = await api('distill_run', { id: mid, force: true });
+      r = await api('distill_start', { id: mid, force: true });
     }
     M.distill[mid] = { job: r.job, progress: 0, message: '准备…' };
     renderMentorHead();
@@ -617,8 +648,8 @@ export function bindMentor(b: MentorBridge): void {
           const name = (await showPrompt('对话改名：', now, { title: '对话改名' }) || '').trim();
           if (!name) return;
           try {
-            const r = await api('mentor_rename', { id: c.dataset.mid, cid: c.dataset.cid, title: name });
-            if (M.chat && M.chat.id === r.chat.id) { M.chat = r.chat; renderMentorHead(); }
+            await api('mentor_chat_rename', { id: c.dataset.mid, cid: c.dataset.cid, title: name });
+            if (M.chat && M.chat.id === c.dataset.cid) { M.chat.title = name; renderMentorHead(); }
             refreshMentorList();
           } catch (err) { fail(err); }
         };
@@ -626,7 +657,7 @@ export function bindMentor(b: MentorBridge): void {
           m.hidden = true;
           if (!(await showConfirm('删除这个对话？删除后找不回来。', { okText: '删除', danger: true }))) return;
           try {
-            await api('mentor_delete_chat', { id: c.dataset.mid, cid: c.dataset.cid });
+            await api('mentor_chat_delete', { id: c.dataset.mid, cid: c.dataset.cid });
             if (M.chat && M.chat.id === c.dataset.cid) { M.chat = null; renderMentorHead(); renderMentorMsgs(); }
             refreshMentorList();
           } catch (err) { fail(err); }
@@ -645,13 +676,13 @@ export function bindMentor(b: MentorBridge): void {
       if (up) up.onclick = () => { m.hidden = true; if (me.distill_done) openDistill({ mid: t!.dataset.mid }); else startDistill(t!.dataset.mid!); };
       $('[data-a=rescan]', m)!.onclick = async () => {
         m.hidden = true;
-        try { const r = await api('mentor_rescan', { id: t!.dataset.mid }); if (M.cur && M.cur.mentor.id === t!.dataset.mid) M.cur = null; await loadMentors(); toast(`找到 ${r.found}/${r.total} 节课程视频`); } catch (err) { fail(err); }
+        try { const r = await api('mentor_refresh', { id: t!.dataset.mid }); if (M.cur && M.cur.mentor.id === t!.dataset.mid) M.cur = r; await refreshMentorList(); renderMentorMsgs(); toast(`找到 ${r.mentor.sources.filter((s: any) => s.found).length}/${r.mentor.sources.length} 节课程视频`); } catch (err) { fail(err); }
       };
-      $('[data-a=reveal]', m)!.onclick = () => { m.hidden = true; if (me) api('reveal', { target: me.dir }); };
+      $('[data-a=reveal]', m)!.onclick = () => { m.hidden = true; if (me) api('reveal', { target: me.folder }); };
       $('[data-a=clear]', m)!.onclick = async () => {
         m.hidden = true;
         if (!(await showConfirm(`清空和「${name}」的全部对话？`, { okText: '清空', danger: true }))) return;
-        try { await api('mentor_clear', { id: t!.dataset.mid }); if (M.cur && M.cur.mentor.id === t!.dataset.mid) { M.chat = null; renderMentorHead(); renderMentorMsgs(); } refreshMentorList(); } catch (err) { fail(err); }
+        try { await api('mentor_chat_delete', { id: t!.dataset.mid, all: true }); if (M.cur && M.cur.mentor.id === t!.dataset.mid) { M.chat = null; renderMentorHead(); renderMentorMsgs(); } refreshMentorList(); } catch (err) { fail(err); }
       };
       $('[data-a=remove]', m)!.onclick = async () => {
         m.hidden = true;
@@ -662,21 +693,40 @@ export function bindMentor(b: MentorBridge): void {
   });
 
   let searchTimer: any = null;
+  let searchSeq = 0;
   $('#mentorSearch')!.addEventListener('input', e => {
     clearTimeout(searchTimer);
+    const seq = ++searchSeq;
     const q = (e.target as HTMLInputElement).value.trim();
     if (!q) { M.searchHits = null; renderMentorList(); return; }
     searchTimer = setTimeout(async () => {
-      try { M.searchHits = (await api('mentor_search', { query: q })).hits; renderMentorList(); } catch (_) {}
-    }, 180);
+      const hits: Record<string, any[]> = {};
+      for (const m of M.list) {
+        try { hits[m.id] = (await api('mentor_chats', { id: m.id, q })).chats; } catch (_) { hits[m.id] = []; }
+        if (seq !== searchSeq) return;
+      }
+      if (seq !== searchSeq) return;
+      M.searchHits = hits;
+      renderMentorList();
+    }, 250);
   });
 
   $('#mentorFav')!.onclick = async () => {
     if (!M.cur) return;
-    try { const r = await api('mentor_open_fav', { id: M.cur.mentor.id }); api('reveal', { target: r.uri || r.file }); } catch (e) { fail(e); }
+    try {
+      const info = await api('mentor_favorites', { id: M.cur.mentor.id });
+      if (info.uri) api('reveal', { target: info.uri });
+      else if (info.exists) api('reveal', { target: info.file });
+      else toast('还没有收藏过。觉得好的回答点它下面的「☆ 收藏」');
+    } catch (e) { fail(e); }
   };
   $('#mentorSaveAll')!.onclick = async () => {
     if (!M.cur || !M.chat) return;
-    try { const r = await api('mentor_save', { id: M.cur.mentor.id, cid: M.chat.id, all: true }); M.chat = r.chat; renderMentorMsgs(); renderMentorHead(); favToast(`已收藏 ${r.added} 条回答到 Obsidian`, r); } catch (e) { fail(e); }
+    try {
+      const r = await api('mentor_save_all', { id: M.cur.mentor.id, cid: M.chat.id });
+      M.chat = r.chat; renderMentorMsgs(); renderMentorHead();
+      if (r.count) favToast(`收藏了 ${r.count} 条回答到 Obsidian 的「对话精选」`, r);
+      else toast('这个对话里的回答都已经收藏过了');
+    } catch (e) { fail(e); }
   };
 }

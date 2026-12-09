@@ -232,7 +232,7 @@ export async function runSteps(
   return res;
 }
 
-export const bgOf = (path: string) => S.bg.find(x => BG_ACTIVE.has(x.status) && x.path.toLowerCase() === (path || '').toLowerCase());
+export const bgOf = (path: string) => S.bg.find(x => BG_ACTIVE.has(x.status) && (x.path || '').toLowerCase() === (path || '').toLowerCase());
 export const bgPct = (x: any) => Math.round((x.progress || 0) * 100);
 
 export function bgTag(it: any): string {
@@ -283,7 +283,7 @@ export function applyBg(items: any[], paused?: boolean): void {
     (window as any).renderLibrary?.();
   } else {
     S.bg.filter(x => x.status === 'running').forEach(x => {
-      const el = $$('#libBody .lib-item').find(e => (e.dataset.open || '').toLowerCase() === x.path.toLowerCase());
+      const el = $$('#libBody .lib-item').find(e => (e.dataset.open || '').toLowerCase() === (x.path || '').toLowerCase());
       const tag = el && $('[data-bg-pct]', el);
       if (tag) tag.textContent = `整理中 ${bgPct(x)}%`;
     });
@@ -361,7 +361,7 @@ export function bgMenu(x: number, y: number): void {
 async function bgFinished(b: any): Promise<void> {
   const want = S.bgWant[b.id] || {};
   delete S.bgWant[b.id];
-  const open = S.path && S.path.toLowerCase() === b.path.toLowerCase();
+  const open = S.path && S.path.toLowerCase() === (b.path || '').toLowerCase();
   if (open && !S.job) {
     try {
       await bridge?.reloadDoc();
@@ -377,7 +377,7 @@ async function bgFinished(b: any): Promise<void> {
       if (open && !S.job) {
         await bridge?.doClip();
       } else {
-        toast(`《${b.title}》后台整理好了，打开再点「剪藏」就行`, {
+        toast(`《${b.title}》后台整理完了，打开再点「剪藏」就行`, {
           ms: 8000,
           action: { label: '打开', run: () => bridge?.openPath(b.path) },
         });
@@ -387,7 +387,7 @@ async function bgFinished(b: any): Promise<void> {
       bridge?.openTerms();
     }
     if (!want.clip) {
-      toast(`《${b.title}》后台整理好了`, {
+      toast(`《${b.title}》后台整理完了`, {
         ms: 6000,
         action: open ? undefined : { label: '打开', run: () => bridge?.openPath(b.path) },
       });

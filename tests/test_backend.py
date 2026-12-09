@@ -2030,7 +2030,7 @@ if os.name == 'nt':
         _target = subprocess.run(['powershell', '-NoProfile', '-Command',
                                   f"[Console]::OutputEncoding=[Text.Encoding]::UTF8; (New-Object -ComObject WScript.Shell).CreateShortcut('{_lnk}').TargetPath"],
                                  capture_output=True, timeout=30).stdout.decode('utf-8', 'replace').strip()
-    check('快捷方式 cmd：路径带中文、空格时在桌面建好快捷方式，指向软件', _target == str(SC / f'{_app}.exe') and '已经在桌面建好快捷方式' in _out, (_target, _out))
+    check('快捷方式 cmd：路径带中文、空格时在桌面建好快捷方式，指向软件', bool(_target) and Path(_target).resolve() == (SC / f'{_app}.exe').resolve() and '已经在桌面建好快捷方式' in _out, (_target, _out))
     _out = _run_shortcut(TMP / '快捷 方式测试' / '别的文件夹', SC.parent / 'desk2')
     check('快捷方式 cmd：文件夹里没有软件时说清楚、不建快捷方式', f'没找到 {_app}.exe' in _out and not (SC.parent / 'desk2' / f'{_app}.lnk').exists(), _out)
     _out = _run_shortcut(TMP / 'Temp1_mengren-x.zip' / _app, SC.parent / 'desk3')
@@ -3193,7 +3193,8 @@ try:
             'providers': {'gemini': {'key': 'AIza-test-key', 'chat_model': model}},
             'ai_tasks': {'chat': {'provider': 'gemini', 'model': model, 'effort': effort}},
         })
-        scoped = llm.for_task(s_case, 'chat')
+        s_case['_usage'] = []
+        scoped, _ = llm.for_task(s_case, 'chat')
         out = ''.join(llm.stream(scoped, 'gemini', [{'role': 'user', 'content': 'hi'}], json_mode=json_mode))
         return _gem_stream_Bodies[-1][1], out, scoped.get('_usage')
 
@@ -3223,7 +3224,7 @@ try:
           and 'thinkingConfig' not in (_b_old25.get('generationConfig') or {})
           and 'thinkingConfig' not in (_b_gemma.get('generationConfig') or {})
           and _o1 == '正式答案继续'
-          and _u1 and _u1[0].get('input_tokens') == 10,
+          and _u1 and _u1[0].get('input') == 10,
           (_b_neon_x, _b_carb_x, _b_38_m, _b_old25, _o1, _u1))
 finally:
     llm._post_stream = _orig_post_stream_gem

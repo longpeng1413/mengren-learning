@@ -61,7 +61,7 @@ async function ensureOv(mids: string[]): Promise<void> {
   }
 }
 
-function roundNames(): Record<string, string> {
+export function roundNames(): Record<string, string> {
   const o: Record<string, string> = {};
   (R.mode === 'round' && R.round ? R.round.people : R.topic ? R.topic.topic.people : []).forEach((p: any) => { o[p.name] = p.mid; });
   return o;
@@ -221,7 +221,7 @@ export async function roundAsk(q?: string): Promise<void> {
   } catch (e) { fail(e); }
 }
 
-async function roundAction(name: string): Promise<void> {
+export async function roundAction(name: string): Promise<void> {
   if (!R.round || R.job) return;
   try { const r = await api(name, { cid: R.round.id }); await followRound(r.job); } catch (e) { fail(e); }
 }
@@ -367,7 +367,8 @@ async function pollTopics(): Promise<void> {
         if (job.status === 'running') continue;
         delete R.tjobs[tid];
         if (job.status === 'done') {
-          toast(`主题蒸馏「${job.result.topic}」写好了`, { ms: 15000, action: { label: '打开文件', run: () => api('reveal', { target: job.result.file }) } });
+          const tName = job.result?.topic?.topic || job.result?.topic || '';
+          toast(`主题蒸馏「${tName}」写好了`, { ms: 15000, action: { label: '打开文件', run: () => api('reveal', { target: job.result.file }) } });
         } else {
           toast(`主题蒸馏没做完：${job.error || '已停止'}`, { error: true, ms: 12000 });
         }
@@ -453,8 +454,9 @@ export function bindRound(): void {
   $('#tpRedo')!.onclick = () => { if (R.topic) redoTopic(R.topic.topic); };
   $('#mentorPrompts')!.onclick = async () => {
     try {
-      const { prompts } = await api('round_prompts');
-      $('#promptsList')!.innerHTML = prompts.map(([name, text]: [string, string], i: number) => `<details ${i < 2 ? 'open' : ''}><summary>${esc(name)}</summary><pre>${esc(text)}</pre></details>`).join('');
+      const r = await api('prompts');
+      $('#prList')!.innerHTML = r.prompts.map((p: any, k: number) => `<details ${k === 0 ? 'open' : ''}><summary>${k + 1}、${esc(p.title)}</summary>`
+        + `<p class="muted">什么时候用、还附上什么：${esc(p.when)}</p><pre>${esc(p.text)}</pre></details>`).join('');
       $<HTMLDialogElement>('#dlgPrompts')!.showModal();
     } catch (e) { fail(e); }
   };

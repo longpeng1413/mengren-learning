@@ -107,7 +107,7 @@ function itemMatchFilter(it: any): boolean {
   return true;
 }
 
-function itemHTML(it: any, depth = 0, parent = ''): string {
+export function itemHTML(it: any, depth = 0, parent = ''): string {
   const tags: string[] = [];
   if (it.book) tags.push(`<span class="tag ${it.book.done ? 'ok' : ''}">整理 ${it.book.done}/${it.book.total}</span>`);
   if (it.subs) tags.push(`<span class="tag ok" title="这节课的字幕有 ${it.subs} 句">字幕 ${it.subs} 句</span>`);
@@ -595,11 +595,11 @@ function libDrag(): void {
   });
 }
 
-async function libReorder(d: any, list: HTMLElement[]): Promise<void> {
+export async function libReorder(d: any, list: HTMLElement[]): Promise<void> {
   const top = !d.parent;
   if (!top && d.el.dataset.num === '1') {
     const nums = list.filter(x => x.dataset.num === '1').map(x => x.dataset.drag);
-    const now = $$('[data-drag]', $('#libBody')!).filter(el => el.dataset.parent === d.parent && el.dataset.num === '1').map(x => x.dataset.drag);
+    const now = siblings0(d.parent).filter(x => x.dataset.num === '1').map(x => x.dataset.drag);
     if (nums.join('\n') !== now.join('\n')) {
       const n = libNode(d.path);
       toast('带序号的文件按序号排列。要把它排到这里，请改一下序号', { ms: 9000 });
@@ -615,6 +615,8 @@ async function libReorder(d: any, list: HTMLElement[]): Promise<void> {
   }
   try { loadLibrary((await api('library_reorder', { parent: d.parent, names })).groups); } catch (e) { fail(e); }
 }
+
+export const siblings0 = (parent: string) => $$('[data-drag]', $('#libBody')!).filter(el => el.dataset.parent === parent);
 
 export function bindLibrary(b: LibraryBridge): void {
   bridge = b;

@@ -96,6 +96,7 @@ export async function refreshSettingsOnly(): Promise<void> {
   S.settings = d.settings;
   keepLayout(prev);
   S.doubaoModels = d.doubao_models || {};
+  S.doubaoOrder = d.doubao_order || [];
   S.chatProviders = d.chat_providers;
   S.providerNames = d.provider_names;
   S.teachers = d.teachers;
@@ -207,7 +208,7 @@ const dbAcctNow = () => S.settings.providers.doubao.pick_account || 'auto';
 export function fillDbPickers(modelSel: HTMLSelectElement, acctSel: HTMLSelectElement): void {
   const p = S.settings.providers.doubao;
   const def = p.pick && S.doubaoModels[p.pick] ? S.doubaoModels[p.pick].short : '自动换模型';
-  modelSel.innerHTML = `<option value="">按设置（${esc(def)}）</option>`
+  modelSel.innerHTML = `<option value="auto">按设置（${esc(def)}）</option>`
     + Object.keys(S.doubaoModels).map(k => `<option value="${k}">${esc(S.doubaoModels[k].name)}</option>`).join('');
   const accts = dbAccts();
   const field = acctSel.closest('.field');
@@ -252,7 +253,7 @@ async function reviveDoubao(key: string): Promise<void> {
   } catch (e) { fail(e); }
 }
 
-function collectSettings(): Record<string, any> {
+export function collectSettings(): Record<string, any> {
   const dlg = $('#dlgSettings') as any;
   const patch: Record<string, any> = { theme: dlg._draft.theme, accent: dlg._draft.accent };
   $$<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('[data-k]', dlg).forEach(el => {
@@ -475,7 +476,7 @@ function renderCodexBox(): void {
   const acc = (S.settings.providers.codex || {}).account;
   $('#codexBox')!.innerHTML = acc
     ? `<div class="who">✓ 已登录：<b>${esc(acc.email || 'ChatGPT 账号')}</b>${acc.plan ? `（${esc(acc.plan)}）` : ''}</div><button class="btn small" id="codexLogout">退出登录</button>`
-    : `<div class="who muted">还没有登录</div><button class="btn small" id="codexLogin">用旧方式登录</button>`;
+    : `<div class="who muted">还没有登录</div><button class="btn small" id="codexLogin">用 ChatGPT 账号登录</button>`;
   const lo = $('#codexLogout');
   const li = $('#codexLogin');
   if (lo) lo.onclick = async () => { await api('codex_logout'); await refreshSettingsOnly(); renderCodexBox(); renderAiTasks(); toast('已退出登录'); };
@@ -509,27 +510,27 @@ async function renderLocalAsr(): Promise<void> {
   const box = $('#localAsrBox');
   if (!box) return;
   try {
-    const d = await api('local_asr_info');
-    if (d.ready) {
-      box.innerHTML = `<div class="who">✓ 已安装（${esc(d.size)}）<div class="muted small-text">${esc(d.dir)}</div></div>
-        <button class="btn small" id="localAsrTest">测试本机识别</button>
-        <button class="btn small" id="localAsrOpen">打开文件夹</button>
-        <button class="btn small danger" id="localAsrDel">删除模型</button>`;
-      $('#localAsrOpen')!.onclick = () => api('reveal', { target: d.dir }).catch(fail);
+    const st = await api('local_asr_status');
+    if (st.ready) {
+      box.innerHTML = `<div class="who">✓ 模型已就绪：${st.where === 'kuaichuan' ? '用的是猛人快传下好的那份（不重复下载）' : `已下载（${mb(st.own_size)}）`}
+        <div class="hint">${esc(st.path)}</div><div class="hint" id="localAsrMsg"></div></div>
+        <button class="btn small" id="localAsrTest" title="用一段 2 秒的测试音真识别一次">测试本机识别</button>
+        ${st.where === 'own' ? '<button class="btn small" id="localAsrDel">删除模型</button>' : ''}`;
       $('#localAsrTest')!.onclick = async e => {
         const b = e.target as HTMLButtonElement;
         b.disabled = true; b.textContent = '测试中…';
-        try { const r = await api('local_asr_test'); toast(r.message); } catch (err) { fail(err); }
+        try { const r = await api('local_asr_test'); $('#localAsrMsg')!.textContent = `✓ 本机识别能用（识别 2 秒测试音用了 ${r.seconds} 秒）`; } catch (err: any) { $('#localAsrMsg')!.textContent = '✗ ' + (err.message || err); }
         b.disabled = false; b.textContent = '测试本机识别';
       };
-      $('#localAsrDel')!.onclick = async () => {
+      const delBtn = $('#localAsrDel');
+      if (delBtn) delBtn.onclick = async () => {
         if (!(await showConfirm('删除本机识别模型？以后要用时再下载就行。', { okText: '删除', danger: true }))) return;
         await api('local_asr_delete');
         renderLocalAsr();
         toast('已删除本机识别模型');
       };
     } else {
-      box.innerHTML = `<div class="who muted">还没有下载（约 230 MB）</div><button class="btn small primary" id="localAsrDl">下载本机识别模型</button>`;
+      box.innerHTML = `<div class="who muted">还没有模型（约 ${st.download_mb} MB，只下一次）</div><button class="btn small primary" id="localAsrDl">现在下载</button>`;
       $('#localAsrDl')!.onclick = async e => {
         const b = e.target as HTMLButtonElement;
         b.disabled = true; b.textContent = '下载中…';
@@ -588,7 +589,7 @@ function countTerms(): void {
 
 const TERMS_FILE_HINT = '关联后，软件每次都读这个文件的最新内容：以后只在 Obsidian 里改术语表就行。';
 
-async function setTermsFile(path: string, preview?: any): Promise<void> {
+export async function setTermsFile(path: string, preview?: any): Promise<void> {
   const el = $('#tFile')!;
   el.dataset.path = path || '';
   el.textContent = path || '没有关联';
@@ -619,7 +620,7 @@ function teacherForm(): any {
   };
 }
 
-function teacherFormDirty(): boolean {
+export function teacherFormDirty(): boolean {
   if (!$('#tName')) return false;
   const f = teacherForm();
   const t = teacherById(editingTeacher || '');
@@ -628,7 +629,46 @@ function teacherFormDirty(): boolean {
     .some(k => String(f[k] || '').trim() !== String(t[k] || '').trim());
 }
 
-async function saveTeacher(): Promise<boolean> {
+export async function viewTermsFile(path: string): Promise<void> {
+  try {
+    const r = await api('terms_view', { path });
+    const name = path.split(/[\\/]/).pop() || '';
+    const nd = (r.dup_terms || []).length + (r.dup_errors || []).length;
+    $('#tvTitle')!.textContent = name.replace(/\.md$/i, '');
+    $('#tvInfo')!.textContent = `软件从这份文件里读到 ${r.words.length} 个术语、${r.hints.length} 条识别错误参考、${r.forced.length} 条直接替换。`
+      + '这里只能看；要改请点「在 Obsidian 里打开」，改完保存，软件下次就用改过的。';
+    const pair = ([a, b]: [string, string]) => `<li>${esc(a)} → ${esc(b)}</li>`;
+    $('#tvBody')!.innerHTML =
+      `<details ${nd ? 'open' : ''}><summary>重复检查：${nd ? `${nd} 处重复` : '没有重复'}</summary>`
+      + (nd ? '<p class="muted">同一个术语、同一条「错写 → 正确」在文件里出现了不止一次。软件读的时候只算一次，不影响使用；想让文件干净，可以在 Obsidian 里删掉多余的那一行。'
+        + '「识别错误对照」和「直接替换」两张表都有的，留在「直接替换」里就够了（直接替换的也会作为参考给 AI）。</p><ul>'
+        + r.dup_terms.map((d: any) => `<li>术语「${esc(d.term)}」：${d.where.map(esc).join('；')}</li>`).join('')
+        + r.dup_errors.map((d: any) => `<li>「${esc(d.wrong)} → ${esc(d.right)}」：${d.where.map(esc).join('；')}</li>`).join('') + '</ul>' : '')
+      + '</details>'
+      + `<details><summary>术语（${r.words.length} 个，识别时当热词）</summary><p class="tv-words">${r.words.map((w: string) => `<span class="tv-word">${esc(w)}</span>`).join('')}</p></details>`
+      + `<details><summary>识别错误参考（${r.hints.length} 条，AI 校对时结合上下文判断）</summary><ul>${r.hints.map(pair).join('')}</ul></details>`
+      + `<details><summary>直接替换（${r.forced.length} 条，识别完直接改）</summary><ul>${r.forced.map(pair).join('')}</ul></details>`;
+    $('#tvOpen')!.onclick = () => openTermsFile(path, r.uri);
+    $<HTMLDialogElement>('#dlgTermsView')!.showModal();
+  } catch (e) { fail(e); }
+}
+
+export function openTermsFile(path: string, uri?: string): void {
+  if (uri) api('reveal', { target: uri });
+  else { api('reveal', { target: path }); toast('这份文件不在设置的 Obsidian 库里，在资源管理器里显示它'); }
+}
+
+export function setDocTeacher(id: string): void {
+  if (!S.doc || (S.doc.teacher || '') === (id || '')) return;
+  S.doc.teacher = id || '';
+  renderTeacherSelect();
+  (window as any).markDirty?.();
+}
+
+export function getEditingTeacher(): string | null { return editingTeacher; }
+export function setEditingTeacher(id: string | null): void { editingTeacher = id; }
+
+export async function saveTeacher(): Promise<boolean> {
   const t = teacherForm();
   if (!t.name.trim()) { $('#tName')!.focus(); toast('请填写名称', { error: true }); return false; }
   try {

@@ -36,7 +36,7 @@ export const mb = (n: number): string =>
 
 const PURIFY_CONFIG: DomPurifyConfig = {
   USE_PROFILES: { html: true },
-  ADD_TAGS: ['figure', 'figcaption', 'mark', 'details', 'summary', 'kbd', 'output', 'svg', 'path', 'circle', 'rect', 'line', 'ellipse'],
+  ADD_TAGS: ['figure', 'figcaption', 'mark', 'details', 'summary', 'kbd', 'output', 'input', 'svg', 'path', 'circle', 'rect', 'line', 'ellipse'],
   ADD_ATTR: [
     'target', 'rel', 'hidden', 'disabled', 'checked', 'selected', 'open', 'tabindex',
     'contenteditable', 'spellcheck', 'draggable', 'start', 'rows', 'min', 'max', 'step', 'type', 'value', 'placeholder', 'title', 'alt', 'src', 'href',

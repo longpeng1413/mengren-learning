@@ -7,6 +7,7 @@ import { showConfirm, showPrompt } from '../components/modal';
 import { fail, toast } from '../components/toast';
 import { marksKey, openShotEdit } from './shotedit';
 import { highlightPlainText } from './subSearch';
+import { openSizeMenu, sizeAllShots } from './summary';
 
 export interface SubtitlesBridge {
   syncLibFromDoc: () => void;
@@ -43,13 +44,15 @@ export function doubtOf(seg: any): any {
   return ds && seg ? ds.find((d: any) => Math.abs(d.t - seg.start) < 0.02) || null : null;
 }
 
-export async function frameUrl(t: number, preferRedraw = true, crop?: any, marks?: any): Promise<string> {
-  const key = `${S.path}|${t}|${preferRedraw ? 1 : 0}|${crop ? crop.join(',') : ''}|${marksKey(marks)}`;
-  if (!S.frameUrls[key]) {
-    const r = await api('frame', { path: S.path, t, redraw: preferRedraw, crop: crop || null, marks: marks || null });
-    S.frameUrls[key] = r.url || '';
+export async function frameUrl(t: number, small = false, crop?: any, marks?: any): Promise<string> {
+  const key = `${S.path}|${t}|${small ? 's' : ''}|${crop ? crop.join(',') : ''}|${marksKey(marks)}`;
+  const cache = S.frameUrls as Record<string, any>;
+  if (!cache[key]) {
+    cache[key] = api('frame_url', { path: S.path, t, small, crop: crop || null, marks: marks || null })
+      .then((r: any) => r.url || '')
+      .catch(() => { delete cache[key]; return ''; });
   }
-  return S.frameUrls[key];
+  return cache[key];
 }
 
 export function setShotProp(x: any, k: string, v: any): any {
@@ -434,7 +437,8 @@ export async function save(quiet = true): Promise<void> {
     await S.saving;
     if (!S.dirty) return;
   }
-  S.dirty = false;
+  const deferClean = !!(S.doc.summary_stale_dismissed && !Array.isArray(S.doc.summary_stale_dismissed_src));
+  if (!deferClean) S.dirty = false;
   let conflict = false;
   const run = (async () => {
     try {
@@ -445,6 +449,7 @@ export async function save(quiet = true): Promise<void> {
       S.docStale = !!r.stale;
       if (Array.isArray(r.summary_stale_dismissed_src)) S.doc.summary_stale_dismissed_src = r.summary_stale_dismissed_src;
       else delete S.doc.summary_stale_dismissed_src;
+      if (deferClean) S.dirty = false;
       const staleChanged = 'summary_outdated' in r && !!r.summary_outdated !== S.summaryOutdated;
       if ('summary_outdated' in r) S.summaryOutdated = !!r.summary_outdated;
       const changesChanged = 'summary_changes' in r && r.summary_changes !== S.summaryChanges;
@@ -550,14 +555,20 @@ export function bindSubtitles(b: SubtitlesBridge): void {
         return;
       }
       if (ss.dataset.ss === 'size') {
-        showPrompt('图片宽度（像素，留空 = 铺满，最小 120）：', String(x.w || ''), { title: '调整截图宽度' }).then(v => {
-          if (v === null) return;
-          const n = +v.trim();
-          if (v.trim() && !(n >= 120)) { toast('宽度请输入 120 以上的数字，或留空还原', { error: true }); return; }
-          snapshot();
-          setShotProp(x, 'w', v.trim() ? Math.min(2000, Math.round(n)) : null);
-          placeSubShots();
-          markDirty();
+        e.stopPropagation();
+        const shotEl = ss.closest<HTMLElement>('.sub-shot');
+        const imgEl = shotEl?.querySelector('img') as HTMLImageElement | null;
+        openSizeMenu(ss, {
+          w: x.w || null,
+          cur: imgEl ? imgEl.clientWidth : 480,
+          set: v => {
+            setShotProp(x, 'w', v);
+            if (shotEl) {
+              shotEl.style.maxWidth = v ? `${v + 2}px` : '';
+              shotEl.classList.toggle('sized', !!v);
+            }
+          },
+          all: sizeAllShots,
         });
         return;
       }
@@ -584,6 +595,13 @@ export function bindSubtitles(b: SubtitlesBridge): void {
     if (act) {
       const i = +(act.closest<HTMLElement>('.cue')?.dataset.i ?? -1);
       cueAction(act.dataset.act!, i);
+      return;
+    }
+    const cue = target.closest<HTMLElement>('.cue');
+    if (cue && !target.closest('.cue-tools, [data-act], [data-doubt], [data-ss]') && !(getSelection()?.toString() || '')) {
+      const i = +(cue.dataset.i ?? -1);
+      const seg = S.doc?.segments?.[i];
+      if (seg) bridge?.seek(seg.start, true);
     }
   });
 

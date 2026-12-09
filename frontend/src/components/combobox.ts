@@ -192,6 +192,9 @@ export class ModelCombobox {
     this.input.addEventListener('pointerdown', () => {
       this.open(false);
     });
+    this.input.addEventListener('click', () => {
+      if (activeOwner !== this) this.open(false);
+    });
     this.input.addEventListener('focus', () => {
       if (activeOwner !== this) this.open(false);
     });

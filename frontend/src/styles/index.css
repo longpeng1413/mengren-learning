@@ -823,8 +823,8 @@ kbd { display: inline-block; min-width: 18px; padding: 0 6px; border: 1px solid 
   }
   .text-area :is(.lib-item, .lib-group, .mt-teacher, .mt-chat, .ch-row, .ds-item, .ds-status li) { margin-bottom: var(--area-gap); }
   .text-area .bpage { white-space: pre-wrap; line-height: var(--area-line); }
-  .text-area :is(.ds-note, .prompts-list pre) { font-size: 1em; line-height: var(--area-line); }
-  .text-area .prompts-list pre { font-family: var(--area-font); }
+  .text-area :is(.ds-note, .prompts-list pre), .text-area.prompts-list pre { font-size: 1em; line-height: var(--area-line); }
+  .text-area .prompts-list pre, .text-area.prompts-list pre { font-family: var(--area-font); }
   .text-area .field :is(input, select), .text-area .ds-row :is(input, select) { font-size: 1em; }
   .text-area .sum-edit textarea { font-size: inherit; line-height: var(--area-line); font-family: inherit; }
   #summaryBox.text-area > figure.shot-fig { max-width: var(--area-figure-width); }
