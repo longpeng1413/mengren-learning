@@ -113,6 +113,8 @@ def _num(s):
     if '十' not in s:
         return CN.index(s) if len(s) == 1 else 0
     a, _, b = s.partition('十')
+    if len(a) > 1 or len(b) > 1 or (a and a not in CN) or (b and b not in CN):
+        return 0
     return (CN.index(a) if a else 1) * 10 + (CN.index(b) if b else 0)
 
 
@@ -297,8 +299,8 @@ def check_file(path):
         if ln.startswith('# '):
             sec, sub, kind = ln[2:].strip(), '', None
             continue
-        if ln.startswith('### '):
-            sub, kind = ln[4:].strip(), None
+        if ln.startswith('## ') or ln.startswith('### '):
+            sub, kind = ln.lstrip('#').strip(), None
             continue
         if not s.startswith('|'):
             kind = None
@@ -311,12 +313,16 @@ def check_file(path):
             continue
         where = f'第 {i} 行（{sec}{" / " + sub if sub else ""}）'
         if kind == 'term' and cells[0]:
-            term_at.setdefault(_norm(cells[0]), [cells[0], []])[1].append(where)
+            for w in re.split(r'[,，、/]', cells[0]):
+                w = w.strip()
+                if w:
+                    term_at.setdefault(_norm(w), [w, []])[1].append(where)
         elif kind in ('error', 'forced') and len(cells) >= 2 and cells[1]:
             for w in re.split(r'[、,，/]', cells[0]):
-                if w.strip():
+                w = w.strip()
+                if w:
                     key = (_norm(w), _norm(cells[1]))
-                    err_at.setdefault(key, [w.strip(), cells[1], []])[2].append(where + ('（直接替换）' if kind == 'forced' else ''))
+                    err_at.setdefault(key, [w, cells[1], []])[2].append(where + ('（直接替换）' if kind == 'forced' else ''))
     return {'words': words, 'hints': [list(h) for h in hints], 'forced': [list(f) for f in forced], 'chars': len(text),
             'dup_terms': [{'term': v[0], 'where': v[1]} for v in term_at.values() if len(v[1]) > 1],
             'dup_errors': [{'wrong': v[0], 'right': v[1], 'where': v[2]} for v in err_at.values() if len(v[2]) > 1],
@@ -358,10 +364,9 @@ def add(teacher_id, terms, errors, lesson=''):
         text = config.read_text_file(path)
         new, nt, ne = merge_markdown(text, terms, errors, lesson)
         if nt or ne:
+            from . import store
             _backup(path)
-            tmp = path.with_name(path.name + '.tmp')
-            tmp.write_bytes(new.encode('utf-8'))
-            os.replace(tmp, path)
+            store.atomic_write_bytes(path, new.encode('utf-8'))
         return {'file': str(path), 'terms': nt, 'errors': ne}
     # 没有关联文件：加进老师档案
     from .llm import known_terms

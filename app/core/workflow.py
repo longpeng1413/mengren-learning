@@ -590,6 +590,7 @@ def st_transcribe(ctx):
         if doc.get('segments'):
             push_version(doc, '重新识别前')
         doc['segments'] = [{'start': c['start'], 'end': c['end'], 'text': c['text'], 'tr': ''} for c in cues]
+        doc['doubts'] = []  # 重新识别覆盖字幕时同步清空旧存疑句
         doc['lang'] = lang
         doc['provider'] = f'{provider}' + (f' · {model}' if model else '')
         doc['corrected'] = False

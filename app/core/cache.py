@@ -89,12 +89,18 @@ def cleanup(clear_all=False) -> int:
     if not CACHE_DIR.exists():
         return 0
     for d in CACHE_DIR.glob('chunks-*'):
-        freed += _size(d)
-        shutil.rmtree(d, ignore_errors=True)
+        try:
+            newest = max((f.stat().st_mtime for f in d.rglob('*')), default=d.stat().st_mtime)
+            if clear_all or now - newest > 3600:
+                freed += _size(d)
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
     for f in (CACHE_DIR / 'audio').glob('*'):
         try:
-            if clear_all or now - f.stat().st_mtime > AUDIO_DAYS * 86400 or '.part' in f.name:
-                freed += f.stat().st_size
+            st = f.stat()
+            if clear_all or now - st.st_mtime > AUDIO_DAYS * 86400 or ('.part' in f.name and now - st.st_mtime > 3600):
+                freed += st.st_size
                 f.unlink()
         except OSError:
             pass
@@ -102,7 +108,7 @@ def cleanup(clear_all=False) -> int:
     for f in (CACHE_DIR / 'play').glob('*'):
         try:
             st = f.stat()
-            if clear_all or '.part' in f.name or now - st.st_mtime > PLAY_DAYS * 86400:
+            if clear_all or ('.part' in f.name and now - st.st_mtime > 3600) or now - st.st_mtime > PLAY_DAYS * 86400:
                 freed += st.st_size
                 f.unlink()
             else:
@@ -136,13 +142,6 @@ def cleanup(clear_all=False) -> int:
                 shutil.rmtree(d, ignore_errors=True)
         except OSError:
             pass
-    crash = LOG_DIR / 'crash.log'
-    try:
-        if crash.exists() and crash.stat().st_size > 1024 ** 2:
-            data = crash.read_bytes()[-512 * 1024:]
-            crash.write_bytes(data)
-    except OSError:
-        pass
     if freed:
         log.info('清理缓存，释放 %.1f MB', freed / 1024 ** 2)
     return freed

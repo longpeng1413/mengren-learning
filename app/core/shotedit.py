@@ -191,7 +191,7 @@ def draw_marks(img, marks):
         d = ImageDraw.Draw(img)
         for it in texts:
             f = font(it['s'] * sw)
-            asc = f.getmetrics()[0]
+            asc = f.getmetrics()[0] if hasattr(f, 'getmetrics') else int(round(it['s'] * sw * 0.85))
             for n, line in enumerate(it['t'].split('\n')):
                 d.text((it['x'] * sx, it['y'] * sy + n * it['s'] * TEXT_LH * sw + asc), line, font=f, fill=_rgba(it['c']), anchor='ls')
     return img.convert('RGB')
@@ -209,13 +209,18 @@ def render_image(src: Path, marks=None, crop=None):
 
 
 def render_file(src: Path, out: Path, marks=None, crop=None, quality=90):
-    tmp = out.with_name(out.stem + '.part' + out.suffix)
+    import os
+    from . import store
+    tmp = store.unique_temp(out, '.part' + out.suffix)
     img = render_image(src, marks, crop)
-    if out.suffix.lower() in ('.jpg', '.jpeg'):
-        img.save(tmp, 'JPEG', quality=quality)
-    else:
-        img.save(tmp, 'PNG')
-    tmp.replace(out)
+    try:
+        if out.suffix.lower() in ('.jpg', '.jpeg'):
+            img.save(tmp, 'JPEG', quality=quality)
+        else:
+            img.save(tmp, 'PNG')
+        os.replace(tmp, out)
+    finally:
+        tmp.unlink(missing_ok=True)
     return out
 
 
@@ -251,8 +256,13 @@ def copy_to_clipboard(img):
         if not h:
             raise ShotEditError('内存不够，复制不了')
         p = k32.GlobalLock(h)
-        ctypes.memmove(p, data, len(data))
-        k32.GlobalUnlock(h)
+        if not p:
+            k32.GlobalFree(h)
+            raise ShotEditError('锁定剪贴板内存失败，请重试')
+        try:
+            ctypes.memmove(p, data, len(data))
+        finally:
+            k32.GlobalUnlock(h)
         if not u32.SetClipboardData(8, h):  # CF_DIB；成功后这块内存归剪贴板管
             k32.GlobalFree(h)
             raise ShotEditError('复制到剪贴板失败')
@@ -453,7 +463,12 @@ def _contrast(a, b):
 def colors(arr, box):
     """原文那一块的底色（边上一圈的中位数）和字色（和底色差最多的那 5%，不够醒目就用黑 / 白）。"""
     import numpy as np
-    l, t, r, b = box
+    l, t, r, b = [int(v) for v in box]
+    l, r = (l, r) if l <= r else (r, l)
+    t, b = (t, b) if t <= b else (b, t)
+    h, w = arr.shape[:2]
+    l, r = max(0, min(l, w - 1)), max(0, min(r, w - 1))
+    t, b = max(0, min(t, h - 1)), max(0, min(b, h - 1))
     area = arr[t:b + 1, l:r + 1]
     if area.size == 0:
         return '#ffffff', '#000000'
@@ -580,7 +595,11 @@ def translate_ai(settings, texts):
         data = json.loads(m.group(0)) if m else {}
     except ValueError:
         data = {}
+    if not isinstance(data, dict):
+        data = {}
     tr = data.get('译文') if isinstance(data.get('译文'), dict) else data
+    if not isinstance(tr, dict):
+        tr = {}
     return [str(tr.get(str(i)) or '').strip() for i in range(len(texts))], PROVIDER_NAMES.get(name, name)
 
 

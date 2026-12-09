@@ -16,6 +16,7 @@ import time
 import uuid
 from pathlib import Path
 
+from . import store
 from .config import DATA_DIR
 from .log import log
 
@@ -138,16 +139,7 @@ def pid_alive(pid):
 
 
 def _write(path: Path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f'.{os.getpid()}.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
-    for i in range(8):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            time.sleep(0.1 * (i + 1))
-    os.replace(tmp, path)
+    store.atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1))
 
 
 def _read(path: Path):
@@ -162,7 +154,7 @@ def _read(path: Path):
 class Task:
     def __init__(self, kind, path, video_id, title, options, stages, labels):
         self.cancel = threading.Event()
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.data = {
             'task_id': time.strftime('%Y%m%d-%H%M%S') + f'{int(time.time() * 1000) % 1000:03d}-' + uuid.uuid4().hex[:4],  # 按时间排序
             'kind': kind, 'path': path, 'video_id': video_id, 'title': title,
@@ -193,65 +185,75 @@ class Task:
             _write(self.file(), self.data)
 
     def stage(self, name):
-        return next(s for s in self.data['stages'] if s['name'] == name)
+        with self.lock:
+            return next(s for s in self.data['stages'] if s['name'] == name)
 
     def begin(self):
-        self.data.update(status=RUNNING, started=now())
-        self.save()
+        with self.lock:
+            self.data.update(status=RUNNING, started=now())
+            self.save()
         _prune()
         self._watch = threading.Thread(target=self._watch_cancel, daemon=True, name='task-cancel')
         self._watch.start()
 
     def _watch_cancel(self):
         flag = TASKS_DIR / f'{self.id}.cancel'
-        while not self.cancel.is_set() and self.data['status'] == RUNNING:
+        while not self.cancel.is_set():
+            with self.lock:
+                if self.data['status'] != RUNNING:
+                    break
             if flag.exists():
                 self.cancel.set()
                 break
             time.sleep(1.0)
 
     def progress(self, fraction=None, message=None):
-        if fraction is not None:
-            self.data['progress'] = round(max(0.0, min(1.0, float(fraction))), 4)
-        if message:
-            self.data['message'] = str(message)[:200]
-        self.save(force=False)
+        with self.lock:
+            if fraction is not None:
+                self.data['progress'] = round(max(0.0, min(1.0, float(fraction))), 4)
+            if message:
+                self.data['message'] = str(message)[:200]
+            self.save(force=False)
 
     def start_stage(self, name, model=None, params=None):
-        st = self.stage(name)
-        st.update(status=RUNNING, started=now(), finished=None, error=None, error_code=None, retryable=None, reason=None)
-        if model:
-            st['model'] = model
-        if params:
-            st['params'] = params
-        self.data['stage'] = name
-        self.data['message'] = st['label'] + '…'
-        log.info('Agent 任务 %s：开始「%s」%s', self.id, st['label'], f'（{model}）' if model else '')
-        self.save()
-        return st
+        with self.lock:
+            st = self.stage(name)
+            st.update(status=RUNNING, started=now(), finished=None, error=None, error_code=None, retryable=None, reason=None)
+            if model:
+                st['model'] = model
+            if params:
+                st['params'] = params
+            self.data['stage'] = name
+            self.data['message'] = st['label'] + '…'
+            log.info('Agent 任务 %s：开始「%s」%s', self.id, st['label'], f'（{model}）' if model else '')
+            self.save()
+            return st
 
     def end_stage(self, name, status, result=None, reason=None, error=None):
-        st = self.stage(name)
-        st.update(status=status, finished=now())
-        if result is not None:
-            st['result'] = result
-        if reason:
-            st['reason'] = reason
-        if error:
-            st.update(error=error['message'], error_code=error['error_code'], retryable=error['retryable'])
-        log.info('Agent 任务 %s：「%s」%s%s', self.id, st['label'], status,
-                 f'：{reason or (error or {}).get("message", "")}' if (reason or error) else '')
-        self.save()
+        with self.lock:
+            st = self.stage(name)
+            st.update(status=status, finished=now())
+            if result is not None:
+                st['result'] = result
+            if reason:
+                st['reason'] = reason
+            if error:
+                st.update(error=error['message'], error_code=error['error_code'], retryable=error['retryable'])
+            log.info('Agent 任务 %s：「%s」%s%s', self.id, st['label'], status,
+                     f'：{reason or (error or {}).get("message", "")}' if (reason or error) else '')
+            self.save()
 
     def finish(self, status, error=None):
-        t0 = time.mktime(time.strptime(self.data['started'] or self.data['created'], '%Y-%m-%d %H:%M:%S'))
-        self.data.update(status=status, finished=now(), seconds=round(time.time() - t0, 1), error=error)
-        if status == COMPLETED:
-            self.data['progress'] = 1.0
-        self.data['message'] = {COMPLETED: '完成', FAILED: '失败', CANCELLED: '已取消'}.get(status, status)
-        self.save()
+        with self.lock:
+            t0 = time.mktime(time.strptime(self.data['started'] or self.data['created'], '%Y-%m-%d %H:%M:%S'))
+            self.data.update(status=status, finished=now(), seconds=round(time.time() - t0, 1), error=error)
+            if status == COMPLETED:
+                self.data['progress'] = 1.0
+            self.data['message'] = {COMPLETED: '完成', FAILED: '失败', CANCELLED: '已取消'}.get(status, status)
+            self.save()
+            sec = self.data['seconds']
         (TASKS_DIR / f'{self.id}.cancel').unlink(missing_ok=True)
-        log.info('Agent 任务 %s 结束：%s，用时 %s 秒', self.id, status, self.data['seconds'])
+        log.info('Agent 任务 %s 结束：%s，用时 %s 秒', self.id, status, sec)
 
 
 def load(task_id):
@@ -303,16 +305,75 @@ def _prune():
 
 
 # ------------------------------------------------------- 「正在整理」标记 ----
+_claim_lock = threading.Lock()
+_claimed = {}  # key -> (task_id, file_obj, info_dict)
+
+
 def _busy_file(key):
     return BUSY_DIR / f'{key}.busy'
 
 
+def _try_os_lock(fp) -> bool:
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            fp.seek(0)
+            msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _os_unlock(fp):
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            fp.seek(0)
+            msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def _read_busy_payload(fp):
+    """第 0 字节保留给 OS 字节锁，JSON 从偏移 1 开始（同时兼容旧格式从偏移 0 开始）。"""
+    for offset in (1, 0):
+        try:
+            fp.seek(offset)
+            raw = fp.read()
+            if raw:
+                d = json.loads(raw.decode('utf-8', errors='replace').strip())
+                if isinstance(d, dict):
+                    return d
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def busy(key):
     """这节课是不是正在被某个 Agent 任务整理：是的话返回 {task_id, pid, since}。"""
-    d = _read(_busy_file(key))
-    if d and pid_alive(d.get('pid')):
-        return d
-    return None
+    with _claim_lock:
+        held = _claimed.get(key)
+        if held is not None:
+            return dict(held[2])
+    f = _busy_file(key)
+    if not f.exists():
+        return None
+    try:
+        with open(f, 'r+b') as fp:
+            if _try_os_lock(fp):
+                # 拿到了 OS 锁说明没有任何活进程持有它（崩溃或已退出残留），直接放开并判为空闲
+                _os_unlock(fp)
+                return None
+            return _read_busy_payload(fp) or {'task_id': '', 'pid': 0, 'since': ''}
+    except OSError:
+        # 文件被占用且无法 r+b 打开，按正在整理处理
+        return {'task_id': '', 'pid': 0, 'since': ''}
 
 
 def busy_under(folder):
@@ -327,25 +388,61 @@ def busy_under(folder):
 
 
 def claim(key, task_id):
-    """占住这节课。已经有别的任务在整理就报错。"""
+    """用 OS 级排他文件锁占住这节课（持有句柄至 release，进程崩溃由系统自动释放）。"""
     BUSY_DIR.mkdir(parents=True, exist_ok=True)
     f = _busy_file(key)
-    for _ in range(2):
+    with _claim_lock:
+        held = _claimed.get(key)
+        if held is not None:
+            if held[0] == task_id:
+                return
+            other = held[2]
+            raise WorkError('busy', f'这节课正在被另一个任务整理（{other.get("task_id")}，{other.get("since")} 开始）')
         try:
-            fd = os.open(f, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            other = busy(key)
-            if other and other.get('task_id') != task_id:
-                raise WorkError('busy', f'这节课正在被另一个任务整理（{other.get("task_id")}，{other.get("since")} 开始）')
-            f.unlink(missing_ok=True)  # 留下来的旧标记（那个程序已经不在了）
-            continue
-        with os.fdopen(fd, 'w', encoding='utf-8') as fp:
-            json.dump({'task_id': task_id, 'pid': os.getpid(), 'since': now()}, fp, ensure_ascii=False)
-        return
-    raise WorkError('busy', '这节课正在被另一个任务整理')
+            fp = open(f, 'a+b')
+        except OSError:
+            raise WorkError('busy', '这节课正在被另一个任务整理')
+        if not _try_os_lock(fp):
+            other = _read_busy_payload(fp) or {}
+            fp.close()
+            extra = f'（{other.get("task_id")}，{other.get("since")} 开始）' if other.get('task_id') else ''
+            raise WorkError('busy', '这节课正在被另一个任务整理' + extra)
+        info = {'task_id': task_id, 'pid': os.getpid(), 'since': now()}
+        try:
+            payload = json.dumps(info, ensure_ascii=False).encode('utf-8')
+            fp.seek(0)
+            fp.truncate(0)
+            fp.write(b' ' + payload)  # 字节 0 专供字节锁，避免其他进程读取 payload 时触发区域锁定冲突
+            fp.flush()
+            try:
+                os.fsync(fp.fileno())
+            except OSError:
+                pass
+        except Exception:
+            _os_unlock(fp)
+            fp.close()
+            raise
+        _claimed[key] = (task_id, fp, info)
 
 
 def release(key, task_id):
-    d = _read(_busy_file(key))
-    if d is None or d.get('task_id') == task_id:
-        _busy_file(key).unlink(missing_ok=True)
+    f = _busy_file(key)
+    with _claim_lock:
+        held = _claimed.get(key)
+        if held is not None and held[0] == task_id:
+            _claimed.pop(key, None)
+            _os_unlock(held[1])
+            try:
+                held[1].close()
+            except OSError:
+                pass
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+    if f.exists() and busy(key) is None:
+        try:
+            f.unlink(missing_ok=True)
+        except OSError:
+            pass

@@ -9,9 +9,9 @@
 """
 import asyncio
 import re
+import threading
 import time
 import urllib.parse
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import requests
 
@@ -70,47 +70,93 @@ def speak(engine, text, voice='', settings=None, voice_en=''):
     raise TtsError(f'{name}连不上（{type(last).__name__}：{str(last)[:120]}）')
 
 
-def _hedged(fn, *args):
-    """先发一次；HEDGE_AFTER 秒还没回来（或已经失败）就再发一次，用先成功的那个；30 秒都没有就报错。"""
-    ex = ThreadPoolExecutor(2)
-    try:
-        futs = [ex.submit(fn, *args)]
-        done, _ = wait(futs, timeout=HEDGE_AFTER)
-        if done and not futs[0].exception():
-            return futs[0].result()
-        last = futs[0].exception() if done else None
-        if done:
-            futs = []
-        futs.append(ex.submit(fn, *args))
-        end = time.time() + 30
-        while futs:
-            done, _ = wait(futs, timeout=max(0.1, end - time.time()), return_when=FIRST_COMPLETED)
-            if not done:
-                raise TtsError('等了 30 秒还没有声音')
-            for f in done:
-                futs.remove(f)
-                if not f.exception():
-                    return f.result()
-                last = f.exception()
-        raise last
-    finally:
-        ex.shutdown(wait=False)
+_loop_lock = threading.Lock()
+_bg_loop = None
+_bg_thread = None
 
 
-def _edge(text, voice, proxy):
+def _get_loop():
+    """单后台常驻 asyncio 事件循环，避免每句朗读反复建拆事件循环。"""
+    global _bg_loop, _bg_thread
+    with _loop_lock:
+        if _bg_loop is None or _bg_loop.is_closed() or _bg_thread is None or not _bg_thread.is_alive():
+            loop = asyncio.new_event_loop()
+            ready = threading.Event()
+
+            def _runner():
+                asyncio.set_event_loop(loop)
+                ready.set()
+                loop.run_forever()
+
+            t = threading.Thread(target=_runner, daemon=True, name='tts-asyncio')
+            t.start()
+            ready.wait(2.0)
+            _bg_loop, _bg_thread = loop, t
+        return _bg_loop
+
+
+async def _edge_async(text, voice, proxy):
     import edge_tts
     voice = voice if voice in dict(EDGE_VOICES + EDGE_EN_VOICES) else EDGE_VOICES[0][0]
-
-    async def run():
-        out = bytearray()
-        async for ch in edge_tts.Communicate(text, voice, proxy=proxy).stream():
-            if ch.get('type') == 'audio':
-                out += ch['data']
-        return bytes(out)
-    data = asyncio.run(asyncio.wait_for(run(), 30))
+    out = bytearray()
+    async for ch in edge_tts.Communicate(text, voice, proxy=proxy).stream():
+        if ch.get('type') == 'audio':
+            out += ch['data']
+    data = bytes(out)
     if not data:
         raise TtsError('Edge 在线朗读没有返回声音')
     return data
+
+
+def _edge(text, voice, proxy):
+    fut = asyncio.run_coroutine_threadsafe(asyncio.wait_for(_edge_async(text, voice, proxy), 30), _get_loop())
+    return fut.result(timeout=35)
+
+
+_ORIG_EDGE = _edge
+
+
+def _hedged(fn, *args):
+    """先发一次；HEDGE_AFTER 秒还没回来（或已经失败）就再发一次，用 FIRST_COMPLETED 取先成功的那个，并真正 cancel() 落败任务。"""
+    use_native = (fn is _ORIG_EDGE)
+
+    def _make_task():
+        if use_native:
+            return asyncio.create_task(_edge_async(*args))
+        return asyncio.create_task(asyncio.to_thread(fn, *args))
+
+    async def _run():
+        tasks = {_make_task()}
+        last = None
+        try:
+            done, tasks = await asyncio.wait(tasks, timeout=HEDGE_AFTER, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                exc = t.exception()
+                if exc is None:
+                    return t.result()
+                last = exc
+            tasks.add(_make_task())
+            end = time.monotonic() + 30.0
+            while tasks:
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise TtsError('等了 30 秒还没有声音')
+                done, tasks = await asyncio.wait(tasks, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    raise TtsError('等了 30 秒还没有声音')
+                for t in done:
+                    exc = t.exception()
+                    if exc is None:
+                        return t.result()
+                    last = exc
+            raise last or TtsError('朗读失败')
+        finally:
+            for t in tasks:
+                t.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    return asyncio.run_coroutine_threadsafe(_run(), _get_loop()).result(timeout=40)
 
 
 def _baidu(text, proxy):

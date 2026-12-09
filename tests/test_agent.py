@@ -790,6 +790,49 @@ check('命令行进程：退出码 0、stdout 是 UTF-8 的 JSON', r.returncode 
 r = subprocess.run(['cmd', '/c', str(ROOT / 'mengren.cmd'), 'steps', '--json'], capture_output=True, env=env, timeout=120)
 check('mengren.cmd 能直接调用', r.returncode == 0 and json.loads(r.stdout.decode('utf-8'))['success'], r.stderr.decode('utf-8', 'replace')[-300:])
 
+# ------------------------------------------------- 里程碑 1 回归测试 ----
+# 1. workflow.st_transcribe 重新识别覆盖字幕时同步清空旧 doubts
+_d_old = docs.load(L1)
+_d_old['doubts'] = [{'t': 0.0, 'reason': '旧存疑', 'text': '旧字幕'}]
+docs.save(L1, _d_old)
+_t_re = wf.run_step(L1, 'transcribe', force=True)
+check('重新识别覆盖字幕时同步清空旧 doubts', _t_re['status'] == 'completed' and docs.load(L1).get('doubts') == [], docs.load(L1).get('doubts'))
+
+# 2. bgqueue 并发读 items() 与任务写状态不抛 RuntimeError，且完成后 _trim
+_bg_errs = []
+_bg_stop = threading.Event()
+
+
+def _bg_reader():
+    while not _bg_stop.is_set():
+        try:
+            _ = bgqueue.items()
+        except Exception as e:
+            _bg_errs.append(e)
+        time.sleep(0.005)
+
+
+_bg_t = threading.Thread(target=_bg_reader, daemon=True)
+_bg_t.start()
+try:
+    bgqueue.add(L2, ['summary'], redo=['summary'])
+    _t_end = time.time() + 15
+    while bgqueue.busy() and time.time() < _t_end:
+        time.sleep(0.05)
+finally:
+    _bg_stop.set()
+    _bg_t.join(2)
+check('bgqueue：高并发读取 items() 与后台执行写状态无 RuntimeError', not _bg_errs, _bg_errs)
+
+# 3. tasks.claim OS 级排他锁：同进程未持锁的残留 .busy（即使 PID 撞当前进程）不死锁
+_stale_key = docs.media_key(str(OUTSIDE))
+(tasks.BUSY_DIR / f'{_stale_key}.busy').write_text(
+    json.dumps({'task_id': 'stale-same-pid', 'pid': os.getpid(), 'since': 'old'}), encoding='utf-8')
+check('tasks.busy：无 OS 锁的残留 .busy 即使 PID 复用也不判忙', tasks.busy(_stale_key) is None)
+tasks.claim(_stale_key, 'new-holder')
+check('tasks.claim：OS 锁占住后 busy 生效', (tasks.busy(_stale_key) or {}).get('task_id') == 'new-holder')
+tasks.release(_stale_key, 'new-holder')
+
 # ------------------------------------------------------------ 收尾 ----
 r = subprocess.run([sys.executable, '-m', 'pyflakes', str(ROOT / 'app' / 'cli.py'), str(ROOT / 'app' / 'core' / 'workflow.py'),
                     str(ROOT / 'app' / 'core' / 'tasks.py')], capture_output=True, text=True)

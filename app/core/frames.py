@@ -47,7 +47,8 @@ def grab(path, t, small=False, crop=None, marks=None) -> Path:
         out = src.with_name(src.stem + '_c' + hashlib.sha1(json.dumps(crop).encode()).hexdigest()[:8] + '.jpg')
         if out.is_file() and out.stat().st_size > 0:
             return out
-        tmp = out.with_name(out.stem + '.part.jpg')
+        from . import store
+        tmp = store.unique_temp(out, '.part.jpg')
         r = run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-vf', crop_vf(crop), '-q:v', '3', str(tmp)], timeout=60)
         if r.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
             tmp.unlink(missing_ok=True)
@@ -58,7 +59,8 @@ def grab(path, t, small=False, crop=None, marks=None) -> Path:
     if out.is_file() and out.stat().st_size > 0:
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.stem + '.part.jpg')
+    from . import store
+    tmp = store.unique_temp(out, '.part.jpg')
     vf = ['-vf', 'scale=640:-2'] if small else []
     r = run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{float(t):.3f}', '-i', path, '-frames:v', '1', *vf, '-q:v', '3', str(tmp)],
             timeout=60)

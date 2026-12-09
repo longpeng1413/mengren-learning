@@ -40,8 +40,9 @@ LATEST_API = f'https://api.github.com/repos/{REPO}/releases/latest'
 RELEASES = f'https://github.com/{REPO}/releases'
 KEEP = {'ffmpeg', config.CACHE_NAME, config.LOG_NAME, WORK_NAME}  # 更新包里就算有也不换（ffmpeg 很大、平时不用换）
 
-_last = None  # 上次更新的结果（startup 读出来，界面显示一次）
+_last = None  # 上次更新的结果（read_result 读出来，界面显示一次）
 _lock = threading.Lock()
+_clean_cancel = threading.Event()  # prepare 开始时置位，阻止启动后台清理误删新下载的更新
 
 
 class UpdateError(ValueError):
@@ -64,10 +65,11 @@ def test_version():
 # ------------------------------------------------------------------ 检查 ----
 def _get(url, proxy=None, **kw):
     import requests
+    timeout = kw.pop('timeout', (8, 30))
     last = None
     for px in [None] + ([{'http': proxy, 'https': proxy}] if proxy else []):
         try:
-            r = requests.get(url, timeout=kw.pop('timeout', (8, 30)), proxies=px, **kw)
+            r = requests.get(url, timeout=timeout, proxies=px, **kw)
             if r.status_code == 200:
                 return r
             last = f'HTTP {r.status_code}'
@@ -158,8 +160,10 @@ def prepare(info, job, proxy=None):
     ok, why = can_update()
     if not ok:
         raise UpdateError(why)
+    _clean_cancel.set()  # 取消启动后的延迟清理，避免误删正在下载的新更新
     work = work_dir()
-    work.mkdir(parents=True, exist_ok=True)
+    with _lock:
+        work.mkdir(parents=True, exist_ok=True)
     current = info.get('current')
     from_sums = None
     if info.get('sums'):
@@ -179,8 +183,16 @@ def prepare(info, job, proxy=None):
     staging = work / ('staging-' + info['latest'])
     shutil.rmtree(staging, ignore_errors=True)
     try:
+        staging.mkdir(parents=True, exist_ok=True)
+        root_res = staging.resolve()
         with zipfile.ZipFile(zpath) as z:
+            for member in z.infolist():
+                dest = (staging / member.filename).resolve()
+                if dest != root_res and root_res not in dest.parents:
+                    raise UpdateError('更新包里包含非法路径，已停止更新，请去下载页手动下载')
             z.extractall(staging)
+    except UpdateError:
+        raise
     except (zipfile.BadZipFile, OSError) as e:
         raise UpdateError(f'解压更新包失败（{e}），请去下载页手动下载')
     finally:
@@ -400,9 +412,8 @@ RESULT_TEXT = {
 }
 
 
-def startup():
-    """软件启动时最先调用（main.py）：读上次更新的结果（界面稍后显示一次）、
-    告诉还在等的替换脚本「新版本打开了」，再在后台清掉更新临时文件（包括下载到一半、异常退出留下的）。"""
+def read_result():
+    """读取上次更新的结果（在 appdata.relaunch_outside 和 single_instance 之后调用）。"""
     global _last
     work = work_dir()
     if not work.exists():
@@ -414,11 +425,26 @@ def startup():
             log.info('上次更新的结果：%s', r)
     except (OSError, ValueError):
         pass
+
+
+def mark_launched():
+    """界面真正加载完成后调用（on_loaded）：写 launched.txt 告知替换脚本启动成功，并在后台清理临时目录。
+    这样如果新版本窗口打不开，就不会写出 launched.txt，替换脚本的自动回滚才能真正生效。"""
+    work = work_dir()
+    if not work.exists():
+        return
+    _clean_cancel.clear()
     try:
         (work / 'launched.txt').write_text(str(os.getpid()), encoding='utf-8')
     except OSError:
         pass
     threading.Thread(target=_clean_later, args=(work,), daemon=True, name='update-clean').start()
+
+
+def startup():
+    """兼容旧调用：一次性读取更新结果并标记已启动。正式主流程在 main.py 中分两阶段调用。"""
+    read_result()
+    mark_launched()
 
 
 def _alive(pid):
@@ -437,18 +463,24 @@ def _alive(pid):
 
 
 def _clean_later(work: Path, wait=180):
-    """替换脚本还在运行（看到 launched.txt 后几秒内就结束）时先等它，再整个删掉。"""
+    """替换脚本还在运行（看到 launched.txt 后几秒内就结束）时先等它，再整个删掉。
+    若期间用户发起了新的下载更新（_clean_cancel 置位），立即放弃清理。"""
     started = work / 'apply_started.txt'
     end = time.time() + wait
     while started.exists() and time.time() < end:
+        if _clean_cancel.is_set():
+            return
         try:
             pid = int(started.read_text(encoding='utf-8', errors='ignore').strip() or 0)
         except (OSError, ValueError):
             pid = 0
         if not pid or not _alive(pid):
             break
-        time.sleep(1)
+        if _clean_cancel.wait(1):
+            return
     with _lock:
+        if _clean_cancel.is_set():
+            return
         shutil.rmtree(work, ignore_errors=True)
 
 

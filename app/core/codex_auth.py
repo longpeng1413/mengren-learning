@@ -146,7 +146,10 @@ def start() -> str:
         def serve():
             deadline = time.time() + 600
             while time.time() < deadline and not (login.code or login.error) and _current is login:
-                login.server.handle_request()
+                try:
+                    login.server.handle_request()
+                except OSError:
+                    break
             try:
                 login.server.server_close()
             except OSError:
@@ -160,33 +163,44 @@ def start() -> str:
 
 def finish(pasted_url: str = '') -> dict:
     """检查登录是否完成。pasted_url：用户从浏览器地址栏复制的回调网址。返回 {'status': 'waiting'|'done', ...}。"""
-    login = _current
-    if not login:
-        raise AuthError('请先点击「登录」')
-    if pasted_url and not login.accept(pasted_url.strip()):
-        raise AuthError('这个网址里没有登录结果。请复制登录完成后浏览器地址栏里以 http://localhost:1455/auth/callback 开头的完整网址')
-    if login.error:
-        raise AuthError(login.error)
-    if not login.code:
-        return {'status': 'waiting'}
-    if not login.done:
-        tok = _post_token({'grant_type': 'authorization_code', 'code': login.code, 'redirect_uri': REDIRECT,
-                           'client_id': CLIENT_ID, 'code_verifier': login.verifier})
-        if not tok.get('refresh_token'):
-            raise AuthError('OpenAI 没有返回登录凭证')
-        config.set_oauth('codex', _creds(tok, {}))
-        login.done = True
+    with _lock:
+        login = _current
+        if not login:
+            raise AuthError('请先点击「登录」')
+        if pasted_url and not login.accept(pasted_url.strip()):
+            raise AuthError('这个网址里没有登录结果。请复制登录完成后浏览器地址栏里以 http://localhost:1455/auth/callback 开头的完整网址')
+        if login.error:
+            raise AuthError(login.error)
+        if not login.code:
+            return {'status': 'waiting'}
+        if not login.done:
+            tok = _post_token({'grant_type': 'authorization_code', 'code': login.code, 'redirect_uri': REDIRECT,
+                               'client_id': CLIENT_ID, 'code_verifier': login.verifier})
+            if not tok.get('refresh_token'):
+                raise AuthError('OpenAI 没有返回登录凭证')
+            from . import store
+            with store.file_lock(config.DATA_DIR / 'locks' / 'codex-login.lock', timeout=65.0):
+                config.set_oauth('codex', _creds(tok, {}))
+            login.done = True
     o = config.load()['providers']['codex']['oauth']
     return {'status': 'done', 'email': o.get('email', ''), 'plan': o.get('plan', '')}
 
 
 def logout():
-    config.set_oauth('codex', {})
+    from . import store
+    with store.file_lock(config.DATA_DIR / 'locks' / 'codex-login.lock', timeout=65.0):
+        config.set_oauth('codex', {})
 
 
 def fresh() -> dict:
-    """拿到有效的访问令牌，快过期时自动刷新。"""
-    with _lock:
+    """拿到有效的访问令牌，快过期时自动刷新（带跨进程文件锁）。"""
+    o = config.load()['providers']['codex']['oauth'] or {}
+    if not o.get('refresh'):
+        raise AuthError('还没有用 ChatGPT 账号登录，请到「设置 → AI 服务 → ChatGPT」登录')
+    if o.get('access') and o.get('expires', 0) - MARGIN > time.time():
+        return o
+    from . import store
+    with _lock, store.file_lock(config.DATA_DIR / 'locks' / 'codex-login.lock', timeout=65.0):
         o = config.load()['providers']['codex']['oauth'] or {}
         if not o.get('refresh'):
             raise AuthError('还没有用 ChatGPT 账号登录，请到「设置 → AI 服务 → ChatGPT」登录')

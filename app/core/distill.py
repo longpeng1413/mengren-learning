@@ -14,7 +14,6 @@
 （对话、对话精选里的出处靠它）。
 """
 import hashlib
-import json
 import re
 import shutil
 import threading
@@ -355,7 +354,11 @@ def _ask(job, settings, name, messages, label, json_mode=False, on_piece=None):
                 job.report(job.progress, f'{label}出错（{err["message"][:60]}），{max(1, round(left))} 秒后第 {tries} 次重试…')
                 if job.cancel.wait(min(left, 5)):
                     raise tasks.WorkError('cancelled', '已取消')
-            settings = config.load()
+            usage = settings.get('_usage')
+            task_name = settings.get('_task') or 'distill'
+            settings, name = llm.for_task(config.load(), task_name)
+            if usage is not None:
+                settings['_usage'] = usage
 
 
 def _json(text):
@@ -685,11 +688,10 @@ def write_files(m, st, texts):
             shutil.copy2(p, b / p.name)
         for old in sorted(root.glob(f'{folder.name}-*'))[:-BACKUP_KEEP]:
             shutil.rmtree(old, ignore_errors=True)
+    from . import store
     st['written'] = {}
     for k, text in texts.items():
         p = paths[k]
-        tmp = p.with_name(p.name + '.tmp')
-        tmp.write_text(text, encoding='utf-8')
-        tmp.replace(p)
+        store.atomic_write_text(p, text)
         st['written'][k] = _sha(mentor._read(p))
     return [str(p) for p in paths.values()]

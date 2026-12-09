@@ -177,13 +177,12 @@ def _check_mids(mids):
 
 
 def _write_md(path, text, kind):
+    from . import store
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_file():
         _backup(path, kind)
-    tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(text, encoding='utf-8')
-    tmp.replace(path)
+    store.atomic_write_text(path, text)
 
 
 def _atoms_link(m):
@@ -429,7 +428,7 @@ def round_md(c):
     first_q = next((x['content'] for x in c['messages'] if x['role'] == 'user'), c.get('title', ''))
     names = '、'.join(m['name'] for m in people)
     links = '、'.join(_atoms_link(m) if m.get('folder') else m['name'] for m in people)
-    out = [f'---\n类型: 多位老师讨论\n老师:\n' + ''.join(f'  - {m["name"]}\n' for m in people)
+    out = ['---\n类型: 多位老师讨论\n老师:\n' + ''.join(f'  - {m["name"]}\n' for m in people)
            + f'状态: AI 按各位老师的画像扮演，待作者审核\n生成: 猛人学习「圆桌讨论」{time.strftime("%Y-%m-%d")}\ntags:\n  - 课程蒸馏\n  - 圆桌讨论\n---\n',
            f'# 多位老师讨论：{re.sub(chr(10), " ", first_q)[:40]}\n',
            f'> 在猛人学习「圆桌讨论」里请{names}一起讨论。每位老师的回答是 AI 只按他自己的老师画像和课程资料写的，不等于老师原话；'
@@ -548,7 +547,7 @@ def start_topic(topic, mids, folder, note='', tid=None):
         bad = bad_refs(body, {m['name']: m for m in people})
         model = distill._model(s, name)
         md = (f'---\n类型: 主题蒸馏\n主题: {topic}\n老师:\n' + ''.join(f'  - {m["name"]}\n' for m in people)
-              + f'状态: AI 蒸馏，待作者审核\n来源人工校对:\n' + ''.join(f'  - {m["name"]}：{info}\n' for m, _, info in per)
+              + '状态: AI 蒸馏，待作者审核\n来源人工校对:\n' + ''.join(f'  - {m["name"]}：{info}\n' for m, _, info in per)
               + f'生成: 猛人学习「主题蒸馏」{time.strftime("%Y-%m-%d")} · {model}\ntags:\n  - 课程蒸馏\n  - 主题蒸馏\n---\n\n'
               f'# {topic}：几位老师怎么说\n\n'
               f'> 主题蒸馏：AI 从{"、".join(_atoms_link(m) for m in people)}里挑出和「{topic}」相关的内容，比较几位老师的共识、分歧和条件（由猛人学习「主题蒸馏」生成）。'

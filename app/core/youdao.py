@@ -42,28 +42,38 @@ def _sign(app_id, secret, q, salt, curtime):
     return hashlib.sha256((app_id + q + salt + curtime + secret).encode('utf-8')).hexdigest()
 
 
+_direct_sess = requests.Session()
+_direct_sess.trust_env = False
+_proxy_sess = requests.Session()
+_proxy_sess.trust_env = True
+
+
 def _post(settings, url, data):
     p = settings['providers']['youdao']
     proxies = {'http': settings['proxy'], 'https': settings['proxy']} if p.get('use_proxy') and settings.get('proxy') else None
+    sess = _proxy_sess if proxies else _direct_sess
     last = ''
     for attempt in range(3):
         try:
-            # 没勾代理时连系统代理也不用（trust_env=False）：有道在国内，直连最快，走代理反而可能被拦
-            with requests.Session() as sess:
-                sess.trust_env = bool(proxies)
-                r = sess.post(url, data=data, timeout=20, proxies=proxies)
+            r = sess.post(url, data=data, timeout=20, proxies=proxies)
+            if 400 <= r.status_code < 500 and r.status_code != 429:
+                raise YoudaoError(f'有道翻译请求出错（HTTP {r.status_code}）')
             r.raise_for_status()
             return r.json()
+        except YoudaoError:
+            raise
         except (requests.RequestException, ValueError) as e:
             last = str(e)[:200]
-            time.sleep(0.8 * (attempt + 1))
+            if attempt < 2:
+                time.sleep(0.8 * (attempt + 1))
     raise YoudaoError('连接有道翻译失败：' + last)
 
 
-def _check(body):
+def _check(body, batch=True):
     code = str(body.get('errorCode', ''))
     if code != '0':
-        if code in ('104', '110', '112'):
+        # 110 表示未开通文本翻译服务，批量和单条都会失败，不做无效回退
+        if batch and code in ('104', '112'):
             raise _NoBatch(ERRORS.get(code, code))
         raise YoudaoError(ERRORS.get(code, f'有道翻译失败（错误码 {code}）'))
 
@@ -100,6 +110,6 @@ def translate_many(settings, texts, source='auto', target='zh-CHS'):
         if k:
             time.sleep(0.3)
         body = _post(settings, ENDPOINT, fields(q) + [('q', q)])
-        _check(body)
+        _check(body, batch=False)
         out[i] = '\n'.join(str(x) for x in body.get('translation') or []).strip()
     return out

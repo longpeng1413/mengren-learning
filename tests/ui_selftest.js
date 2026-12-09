@@ -1305,7 +1305,8 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       savePrefs({ tts_engine: 'edge', tts_rate: 1 });
     }
     {
-      const box = $('#summaryBox'), oldSummary = S.doc.summary, oldScroll = box.scrollTop, oldEngine = S.settings.tts_engine;
+      const box = $('#summaryBox'), oldSummary = S.doc.summary, oldScroll = box.scrollTop, oldEngine = S.settings.tts_engine, oldDock = S.settings.ai_dock;
+      S.settings.ai_dock = 'side'; applyLayout();
       S.doc.summary = Array.from({ length: 80 }, (_, i) => `- 跟随测试第 ${i + 1} 条内容。`).join('\n');
       renderSummary(); box.style.scrollBehavior = 'auto'; box.scrollTop = 0; await wait(50);
       S.settings.tts_engine = 'system';
@@ -1330,7 +1331,7 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
         && range(active.segs[speakAt]).getBoundingClientRect().bottom <= boxRect.bottom;
       ok('课程重点朗读：下方不足三句时滚动，让当前句回到屏幕顶部第三句', speakAt >= 3 && lastVisible >= 6 && aligned,
         { speakAt, lastVisible, targetTop: target.getBoundingClientRect().top, boxTop: boxRect.top, scrollTop: box.scrollTop });
-      TTS.stop(true); S.settings.tts_engine = oldEngine;
+      TTS.stop(true); S.settings.tts_engine = oldEngine; S.settings.ai_dock = oldDock; applyLayout();
       S.doc.summary = oldSummary; renderSummary(); box.style.scrollBehavior = ''; box.scrollTop = oldScroll;
     }
     {
@@ -1987,6 +1988,52 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
     }
 
     await api('teacher_delete', { id: tr.teacher.id });
+
+    // 里程碑 1 前端回归：Markdown 行内代码保护、BOOK_FILE_RE .azw、快捷键隔离、防串课
+    {
+      const h1 = md('行内代码 `01:23` 不变，普通时间 [02:34] 变链接');
+      ok('md()：行内代码里的时间戳不被破坏成 tslink', h1.includes('<code>01:23</code>') && !h1.includes('<code><a') && h1.includes('class="tslink"'), h1);
+      const h2 = bookMd('行内 `P12` 不变，正文 P34 变页码链接');
+      ok('bookMd()：行内代码里的 P12 不被破坏成 pglink', h2.includes('<code>P12</code>') && h2.includes('data-p="34"'), h2);
+      ok('BOOK_FILE_RE 识别 .azw 和 .azw3', BOOK_FILE_RE.test('book.azw') && BOOK_FILE_RE.test('book.azw3'));
+
+      // 快捷键隔离：弹窗打开时不触发全局播放切换；书籍模式下 Ctrl+ArrowDown 不抛错
+      const v = $('#video');
+      const dlg = $('#dlgHelp');
+      dlg.showModal();
+      const wasPaused = v.paused;
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+      ok('全局快捷键：弹窗打开时不穿透触发视频播放/暂停', v.paused === wasPaused);
+      dlg.close();
+
+      const oldMode = S.mode, oldSegs = S.doc.segments;
+      S.mode = 'book';
+      let keyErr = null;
+      try {
+        S.doc.segments = undefined;
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', ctrlKey: true, bubbles: true }));
+      } catch (err) { keyErr = err; }
+      S.mode = oldMode; S.doc.segments = oldSegs;
+      ok('全局快捷键：书籍模式按 Ctrl+ArrowDown 不抛 TypeError', !keyErr, keyErr);
+
+      // 防串课：openSumEditor 延迟 blur 期间切课不写脏新课
+      const sumKeepPath = S.path, sumKeepDoc = S.doc;
+      const otherDoc = { title: '别的课', segments: [], summary: '## 原封不动' };
+      const firstBlock = $('#summaryBox [data-l]');
+      if (firstBlock) {
+        openSumEditor(firstBlock);
+        const ta = $('#summaryBox textarea');
+        if (ta) {
+          ta.value = '绝不能写进别的课的内容';
+          S.path = sumKeepPath + '.other.mp4';
+          S.doc = otherDoc;
+          ta.dispatchEvent(new Event('blur'));
+          await sleep(180);
+        }
+      }
+      S.path = sumKeepPath; S.doc = sumKeepDoc; renderSummary(true);
+      ok('openSumEditor：blur 延迟期间切课绝不写脏新课 summary', otherDoc.summary === '## 原封不动', otherDoc.summary);
+    }
 
     // 改完马上关窗（--selftest-close 时会接着走关闭流程，检查这句有没有存下来）
     S.doc.segments[1].text = '关闭前最后一改'; markDirty();

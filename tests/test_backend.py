@@ -1140,14 +1140,21 @@ import os  # noqa: E402,F811
 old_wav = config.CACHE_DIR / 'audio' / 'old.wav'
 old_wav.write_bytes(b'0' * 1000)
 os.utime(old_wav, (time.time() - 5 * 86400, time.time() - 5 * 86400))
-(config.CACHE_DIR / 'chunks-x').mkdir(exist_ok=True)
+chunks_old = config.CACHE_DIR / 'chunks-x'
+chunks_old.mkdir(exist_ok=True)
+os.utime(chunks_old, (time.time() - 7200, time.time() - 7200))
+chunks_fresh = config.CACHE_DIR / 'chunks-fresh'
+chunks_fresh.mkdir(exist_ok=True)
+fresh_part = config.CACHE_DIR / 'audio' / 'working.part.wav'
+fresh_part.write_bytes(b'0' * 100)
 (config.CACHE_DIR / 'play').mkdir(parents=True, exist_ok=True)
 old_play, new_play = config.CACHE_DIR / 'play' / 'old.mp4', config.CACHE_DIR / 'play' / 'new.mp4'
 old_play.write_bytes(b'0' * 1000)
 new_play.write_bytes(b'0' * 1000)
 os.utime(old_play, (time.time() - 40 * 86400, time.time() - 40 * 86400))
 cache.cleanup()
-check('自动清理 3 天前的音频和残留片段', not old_wav.exists() and not (config.CACHE_DIR / 'chunks-x').exists())
+check('自动清理 3 天前的音频和超过 1 小时的残留片段（并发中的新临时文件不误删）',
+      not old_wav.exists() and not chunks_old.exists() and chunks_fresh.exists() and fresh_part.exists())
 check('转换后的视频 30 天没打开过就删，最近用过的留着', not old_play.exists() and new_play.exists())
 check('清空缓存', api.call('cache_clear', {})['cache'] == 0)
 
@@ -2190,6 +2197,171 @@ check('打不开的原因说清楚：组件被拦', '解除锁定' in unblock.ex
     r'Failed to resolve Python.Runtime.Loader.Initialize from D:\x\_internal\pythonnet\runtime\Python.Runtime.dll')))
 check('打不开的原因说清楚：缺 WebView2', 'WebView2' in unblock.explain(Exception('WebView2 Runtime not found')))
 check('打包时在 exe 旁边放允许加载的配置', 'loadFromRemoteSources enabled="true"' in (ROOT / 'build.py').read_text(encoding='utf-8'))
+
+# ------------------------------------------------- 里程碑 1 回归测试 ----
+from core import store  # noqa: E402
+import threading as _th  # noqa: E402
+
+# 1. JsonStore 多线程并发 mutate 原子性（无丢写）
+_st_file = TMP / 'store_concurrent.json'
+_st = store.JsonStore(_st_file, lambda: {'n': 0}, backup=False, lock_dir=TMP / 'locks')
+_st.write({'n': 0})
+_errs = []
+
+
+def _inc():
+    try:
+        for _ in range(15):
+            _st.mutate(lambda d: {'n': int(d.get('n', 0)) + 1})
+    except Exception as e:
+        _errs.append(e)
+
+
+_ts = [_th.Thread(target=_inc) for _ in range(4)]
+for _t in _ts:
+    _t.start()
+for _t in _ts:
+    _t.join(30)
+check('JsonStore：多线程并发 mutate 原子读-改-写不丢更新', not _errs and _st.read()['n'] == 60, (_errs, _st.read()))
+
+# 2. doc.save 已有 sidecar 遇瞬时占用绝不静默分裂到 fallback
+_sp_media = TMP / 'split_guard.mp4'
+_sp_media.write_bytes(b'x')
+_sp_doc = docs.new(str(_sp_media), {'duration': 10})
+_sp_doc['summary'] = '第一版'
+docs.save(str(_sp_media), _sp_doc)
+_orig_doc_write = docs._write
+
+
+def _fail_sidecar(path, data):
+    if path == docs.sidecar(str(_sp_media)):
+        raise PermissionError('模拟文件瞬时被占用')
+    return _orig_doc_write(path, data)
+
+
+docs._write = _fail_sidecar
+_raised_perm = False
+try:
+    _sp_doc['summary'] = '第二版'
+    docs.save(str(_sp_media), _sp_doc)
+except PermissionError:
+    _raised_perm = True
+finally:
+    docs._write = _orig_doc_write
+check('doc.save：已有 sidecar 遇 PermissionError 向上报错，绝不静默分裂写进 fallback',
+      _raised_perm and not docs.fallback(str(_sp_media)).exists() and docs.load(str(_sp_media))['summary'] == '第一版')
+
+# 3. distill._ask 重试保留 for_task 的模型、思考强度与 _usage
+from core import distill as _distill  # noqa: E402
+_s_base = config.load()
+_s_base['providers']['openai']['key'] = 'sk-test-distill-retry'
+_s_base['providers']['openai']['chat_model'] = 'gpt-default'
+_s_base['ai_tasks']['distill'] = {'provider': 'openai', 'model': 'gpt-custom-distill', 'effort': 'high'}
+config.save(_s_base)
+_s_task, _t_name = llm.for_task(config.load(), 'distill')
+_usage_box = []
+_s_task['_usage'] = _usage_box
+_seen_models = []
+_orig_llm_stream, _orig_retry_wait = llm.stream, _distill.RETRY_WAIT
+
+
+def _flaky_stream(settings, name, messages, cancel=None, json_mode=False):
+    _seen_models.append((name, settings['providers'][name].get('chat_model'), settings['providers'][name].get('effort'), settings.get('_usage') is _usage_box))
+    if len(_seen_models) == 1:
+        raise ConnectionError('timed out')
+    yield '重试成功'
+
+
+class _FakeJob:
+    cancel = _th.Event()
+    progress = 0.5
+
+    def report(self, *a):
+        pass
+
+
+llm.stream = _flaky_stream
+_distill.RETRY_WAIT = (0.01,)
+try:
+    _ask_res = _distill._ask(_FakeJob(), _s_task, _t_name, [{'role': 'user', 'content': 'hi'}], '测试重试')
+finally:
+    llm.stream = _orig_llm_stream
+    _distill.RETRY_WAIT = _orig_retry_wait
+check('distill._ask：重试后保留 for_task 模型、思考强度与 _usage',
+      _ask_res == '重试成功' and len(_seen_models) == 2 and _seen_models[1] == ('openai', 'gpt-custom-distill', 'high', True), _seen_models)
+
+# 4. asr.doubao_task 无 X-Api-Status-Code 的 HTTP 400 立即报错退出 + _parse_frame 截断防御
+from core import asr as _asr  # noqa: E402
+import requests as _req  # noqa: E402
+_mp3 = TMP / 'tiny.mp3'
+_mp3.write_bytes(b'ID3\x03\x00')
+_orig_post = _req.post
+_poll_calls = [0]
+
+
+class _FakeResp:
+    def __init__(self, status, headers, text=''):
+        self.status_code = status
+        self.headers = headers
+        self.text = text
+
+    def json(self):
+        return {}
+
+
+def _fake_db_post(url, *a, **kw):
+    if '/submit' in url:
+        return _FakeResp(200, {'X-Api-Status-Code': _asr.DOUBAO_OK})
+    _poll_calls[0] += 1
+    return _FakeResp(400, {}, 'bad gateway no header')
+
+
+_req.post = _fake_db_post
+_db_s = config.load()
+_db_s['providers']['doubao']['model'] = 'std1'
+_db_s['providers']['doubao']['key'] = 'k'
+_db_err = ''
+try:
+    _ev_c = _th.Event()
+    _asr.doubao_task(_db_s, _mp3, 'zh', _ev_c)
+except _asr.AsrError as e:
+    _db_err = str(e)
+finally:
+    _req.post = _orig_post
+check('asr.doubao_task：轮询遇无状态码 HTTP 400 立即报错退出，不空转 3 小时',
+      _poll_calls[0] == 1 and 'HTTP 400' in _db_err, (_poll_calls[0], _db_err))
+_frame_bad = 0
+for _bad in (b'', b'\x11\x90', b'\x11\x90\x00\x00\x00\x00\x00\x99abc'):
+    try:
+        _asr._parse_frame(_bad)
+    except _asr.AsrError:
+        _frame_bad += 1
+check('asr._parse_frame：空帧与截断帧安全抛 AsrError', _frame_bad == 3)
+
+# 5. ocr._write 兼容 PowerShell 5.1 单 word dict 输出
+from core import ocr as _ocr  # noqa: E402
+import pypdfium2 as _pdfium  # noqa: E402
+import pypdfium2.raw as _pdfc  # noqa: E402
+_ocr_src = ROOT / 'test-media' / '测试书籍.pdf'
+if _ocr_src.is_file():
+    _ocr_pdf = _pdfium.PdfDocument(str(_ocr_src))
+    try:
+        _of, _obuf = _ocr._font(_ocr_pdf, _pdfc)
+        _keep = [_obuf]
+        _ocr._write(_ocr_pdf, _pdfc, _of, _keep, 1,
+                    {'w': 1000, 'h': 1400, 'lines': [{'text': '单字测试', 'words': {'x': 10, 'y': 20, 'w': 80, 'h': 30}}]}, True)
+        check('ocr._write：兼容 PowerShell 5.1 单 word dict 不崩溃', True)
+    finally:
+        _ocr_pdf.close()
+
+# 6. shotedit.colors 倒置坐标 + llm._json_from fenced JSON + glossary._num 越界防御
+import numpy as _np2  # noqa: E402
+_arr = _np2.full((20, 20, 3), 240, dtype=_np2.uint8)
+_bg, _fg = shotedit.colors(_arr, [15, 18, 2, 3])
+check('shotedit.colors：倒置坐标安全返回底色与字色', _bg.startswith('#') and _fg.startswith('#'), (_bg, _fg))
+check('llm._json_from：优先解析 fenced JSON 并忽略前后说明', llm._json_from('说明文字\n```json\n{"a": 1}\n```\n补充 {不是json}') == {'a': 1})
+from core import glossary as _gloss  # noqa: E402
+check('glossary._num：异常多字中文数字安全返回 0 不崩溃', _gloss._num('一二十三') == 0 and _gloss._num('二十三') == 23)
 
 print(f'\n全部通过：{passed} 项')
 import logging  # noqa: E402

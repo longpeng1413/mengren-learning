@@ -16,19 +16,27 @@ class _ToLog:
     def __init__(self, level):
         self.level = level
         self._buf = ''
+        self._lock = threading.Lock()
 
     def write(self, text):
-        self._buf += str(text)
-        while '\n' in self._buf:
-            line, self._buf = self._buf.split('\n', 1)
-            if line.strip():
-                log.log(self.level, line.rstrip())
-        return len(text)
+        s = str(text)
+        lines = []
+        with self._lock:
+            self._buf += s
+            while '\n' in self._buf:
+                line, self._buf = self._buf.split('\n', 1)
+                if line.strip():
+                    lines.append(line.rstrip())
+        for line in lines:
+            log.log(self.level, line)
+        return len(s)
 
     def flush(self):
-        if self._buf.strip():
-            log.log(self.level, self._buf.rstrip())
-        self._buf = ''
+        with self._lock:
+            rest = self._buf
+            self._buf = ''
+        if rest.strip():
+            log.log(self.level, rest.rstrip())
 
     def isatty(self):
         return False
@@ -49,7 +57,11 @@ def setup(debug=False):
     if sys.stderr is None or getattr(sys, 'frozen', False):
         sys.stderr = _ToLog(logging.ERROR)
     try:
-        _crash_file = open(LOG_DIR / 'crash.log', 'a', encoding='utf-8')
+        crash = LOG_DIR / 'crash.log'
+        # 在 faulthandler 打开 crash.log 之前截断，避免运行中与 faulthandler 句柄冲突
+        if crash.exists() and crash.stat().st_size > 1024 ** 2:
+            crash.write_bytes(crash.read_bytes()[-512 * 1024:])
+        _crash_file = open(crash, 'a', encoding='utf-8')
         faulthandler.enable(_crash_file, all_threads=True)
     except OSError:
         pass

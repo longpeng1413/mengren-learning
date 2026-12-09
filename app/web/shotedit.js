@@ -57,9 +57,10 @@ function openShotEdit(t, edit) {
     $('#seText').hidden = true; $('#sePop').hidden = true;
     seInfo('正在取截图…'); seSyncBar();
     const cv = $('#seCanvas'); cv.width = 320; cv.height = 180; cv.style.width = '320px'; cv.style.height = '180px';
+    const seq = (SE.seq = (SE.seq || 0) + 1);
     const img = new Image();
     img.onload = () => {
-      if (SE.resolve !== resolve) return;
+      if (SE.seq !== seq || SE.resolve !== resolve) return;
       SE.img = img; SE.W = img.naturalWidth; SE.H = img.naturalHeight;
       if (marks && marks.wh && (marks.wh[0] !== SE.W || marks.wh[1] !== SE.H)) {  // 截图大小变了（一般不会）：按比例换算
         const kx = SE.W / marks.wh[0], ky = SE.H / marks.wh[1];
@@ -67,8 +68,11 @@ function openShotEdit(t, edit) {
       }
       seInfo(''); seLayout(); seRender();
     };
-    img.onerror = () => seInfo('截图取不到', true);
-    frameUrl(t, false).then(u => { if (u) img.src = u; else seInfo('截图取不到', true); });
+    img.onerror = () => { if (SE.seq === seq && SE.resolve === resolve) seInfo('截图取不到', true); };
+    frameUrl(t, false).then(u => {
+      if (SE.seq !== seq || SE.resolve !== resolve) return;
+      if (u) img.src = u; else seInfo('截图取不到', true);
+    });
     dlg.showModal();
   });
 }

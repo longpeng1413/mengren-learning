@@ -50,19 +50,25 @@ if (-not $inDir) { [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages |
 $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new($lang))
 if (-not $eng) { Write-Error "no recognizer for $lang"; exit 3 }
 foreach ($f in Get-ChildItem $inDir -Filter *.png | Sort-Object Name) {
-  $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($f.FullName)) ([Windows.Storage.StorageFile])
-  $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-  $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-  $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-  $res = Await ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
-  $lines = @()
-  foreach ($ln in $res.Lines) {
-    $words = @($ln.Words | ForEach-Object { @{ x = $_.BoundingRect.X; y = $_.BoundingRect.Y; w = $_.BoundingRect.Width; h = $_.BoundingRect.Height } })
-    $lines += , @{ text = $ln.Text; words = $words }
+  $stream = $null
+  $bmp = $null
+  try {
+    $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($f.FullName)) ([Windows.Storage.StorageFile])
+    $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $res = Await ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+    $lines = @()
+    foreach ($ln in $res.Lines) {
+      $words = @($ln.Words | ForEach-Object { @{ x = $_.BoundingRect.X; y = $_.BoundingRect.Y; w = $_.BoundingRect.Width; h = $_.BoundingRect.Height } })
+      $lines += , @{ text = $ln.Text; words = $words }
+    }
+    $json = @{ w = $bmp.PixelWidth; h = $bmp.PixelHeight; lines = $lines } | ConvertTo-Json -Depth 6 -Compress
+    [IO.File]::WriteAllText((Join-Path $outDir ($f.BaseName + '.json')), $json, (New-Object Text.UTF8Encoding($false)))
+  } finally {
+    if ($null -ne $bmp) { $bmp.Dispose() }
+    if ($null -ne $stream) { $stream.Dispose() }
   }
-  $json = @{ w = $bmp.PixelWidth; h = $bmp.PixelHeight; lines = $lines } | ConvertTo-Json -Depth 6 -Compress
-  [IO.File]::WriteAllText((Join-Path $outDir ($f.BaseName + '.json')), $json, (New-Object Text.UTF8Encoding($false)))
-  $stream.Dispose()
 }
 '''
 
@@ -75,14 +81,38 @@ def _script():
     return p
 
 
-def _ps(*args, timeout=600):
+def _ps(*args, timeout=600, cancel=None):
     if os.name != 'nt':
         raise OcrError('只有 Windows 能用自带的文字识别')
-    r = subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(_script()), *args],
-                       capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout, creationflags=NO_WINDOW)
-    if r.returncode:
-        raise OcrError('Windows 文字识别出错：' + (r.stderr or r.stdout).strip()[-300:])
-    return r.stdout
+    proc = subprocess.Popen(
+        ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(_script()), *args],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', creationflags=NO_WINDOW,
+    )
+    deadline = time.monotonic() + float(timeout)
+    while True:
+        if cancel is not None and cancel.is_set():
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.communicate()
+            raise OcrError('已取消')
+        left = deadline - time.monotonic()
+        if left <= 0:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.communicate()
+            raise OcrError('Windows 文字识别超时')
+        try:
+            out, err = proc.communicate(timeout=min(0.25, left))
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    if proc.returncode:
+        raise OcrError('Windows 文字识别出错：' + (err or out).strip()[-300:])
+    return out
 
 
 _avail = None
@@ -101,11 +131,11 @@ def available():
     return ok, ('' if ok else (why or '这台电脑没有装中文文字识别：在 Windows「设置 → 时间和语言 → 语言和区域 → 中文（简体）→ 语言选项」里装上「光学字符识别」，装好后重启猛人学习'))
 
 
-def recognize(images, work):
+def recognize(images, work, cancel=None):
     """一批 PNG → {页码: {w, h, lines: [{text, words: [{x, y, w, h}]}]}}（测试时替换成假的）。"""
     out = work / 'out'
     out.mkdir(exist_ok=True)
-    _ps(str(images), str(out), LANG)
+    _ps(str(images), str(out), LANG, cancel=cancel)
     res = {}
     for f in out.glob('p*.json'):
         res[int(f.stem[1:])] = json.loads(f.read_text(encoding='utf-8-sig'))
@@ -142,6 +172,8 @@ def _write(pdf, c, font, keep, n, d, flip):
     k = w_pt / max(1, d['w'])
     for ln in d.get('lines') or []:
         words, text = ln.get('words') or [], clean(ln.get('text'))
+        if isinstance(words, dict):  # PowerShell 5.1 ConvertTo-Json 只有 1 个元素时输出对象而不是数组
+            words = [words]
         if not words or not text:
             continue
         x0, x1 = min(w['x'] for w in words), max(w['x'] + w['w'] for w in words)
@@ -211,7 +243,11 @@ def make_searchable(src, dst, progress=lambda f, m='': None, cancel=None):
     res = {}
     try:
         with book._pdf_lock:
-            total = len(pdfium.PdfDocument(str(src)))
+            pdf0 = pdfium.PdfDocument(str(src))
+            try:
+                total = len(pdf0)
+            finally:
+                pdf0.close()
         t0 = time.time()
         for a in range(1, total + 1, BATCH):
             if cancel is not None and cancel.is_set():
@@ -225,12 +261,24 @@ def make_searchable(src, dst, progress=lambda f, m='': None, cancel=None):
                 pdf = pdfium.PdfDocument(str(src))
                 try:
                     for n in range(a, b + 1):
+                        if cancel is not None and cancel.is_set():
+                            raise OcrError('已取消')
                         pg = pdf[n - 1]
-                        pg.render(scale=DPI / 72).to_pil().convert('RGB').save(imgs / f'p{n:04d}.png')
-                        pg.close()
+                        bm = None
+                        try:
+                            bm = pg.render(scale=DPI / 72)
+                            bm.to_pil().convert('RGB').save(imgs / f'p{n:04d}.png')
+                        finally:
+                            if bm is not None:
+                                bm.close()
+                            pg.close()
                 finally:
                     pdf.close()
-            res.update(recognize(imgs, work))
+            try:
+                res.update(recognize(imgs, work, cancel=cancel))
+            except TypeError:
+                # 兼容测试里 monkeypatch 成 2 参数的 fake recognize(imgs, work)
+                res.update(recognize(imgs, work))
             shutil.rmtree(imgs, ignore_errors=True)  # 这一批的页面图用完就删
         progress(0.92, '正在写文字层…')
         with book._pdf_lock:

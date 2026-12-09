@@ -459,7 +459,7 @@ async function pollDistill() {
         try { job = (await api('job', { id: d.job, since: 1e9 })).job; } catch (e) { job = { status: 'error', error: e.message || String(e) }; }
         if (!job) job = { status: 'error', error: '后台任务不见了' };
         d.progress = job.progress; d.message = job.message;
-        $$(`.mt-teacher[data-mid="${mid}"] .mt-tag`).forEach(el => { el.textContent = `蒸馏中 ${Math.round((d.progress || 0) * 100)}%`; });
+        $$(`.mt-teacher[data-mid="${cssEsc(mid)}"] .mt-tag`).forEach(el => { el.textContent = `蒸馏中 ${Math.round((d.progress || 0) * 100)}%`; });
         if (job.status === 'running') continue;
         delete M.distill[mid];
         const name = (M.list.find(x => x.id === mid) || {}).name || '';
@@ -471,7 +471,7 @@ async function pollDistill() {
         } else if (job.status === 'cancelled') toast(`「${name}」的蒸馏停下了。做完的课都存着，右键老师「继续蒸馏」接着做`, { ms: 8000 });
         else toast(`「${name}」蒸馏没做完：${job.error}。做完的课都存着，右键老师「继续蒸馏」接着做`, { error: true, ms: 15000 });
         await refreshMentorList();
-        if (M.cur && M.cur.mentor.id === mid) { const cid = M.chat && M.chat.id; M.cur = null; await openMentor(mid, cid); }
+        if (M.cur && M.cur.mentor.id === mid && !(typeof R !== 'undefined' && R.mode)) { const cid = M.chat && M.chat.id; M.cur = null; await openMentor(mid, cid); }
       }
       renderDistillBar();
       await sleep(1000);
@@ -541,14 +541,19 @@ $('#mentorList').addEventListener('contextmenu', e => {
     };
   });
 });
-let mentorSearchTimer = null;
+let mentorSearchTimer = null, mentorSearchSeq = 0;
 $('#mentorSearch').addEventListener('input', () => {
   clearTimeout(mentorSearchTimer);
+  const seq = ++mentorSearchSeq;
   mentorSearchTimer = setTimeout(async () => {
     const q = $('#mentorSearch').value.trim();
-    if (!q) { M.searchHits = null; renderMentorList(); return; }
+    if (!q) { if (seq === mentorSearchSeq) { M.searchHits = null; renderMentorList(); } return; }
     const hits = {};
-    for (const m of M.list) { try { hits[m.id] = (await api('mentor_chats', { id: m.id, q })).chats; } catch (_) { hits[m.id] = []; } }
+    for (const m of M.list) {
+      try { hits[m.id] = (await api('mentor_chats', { id: m.id, q })).chats; } catch (_) { hits[m.id] = []; }
+      if (seq !== mentorSearchSeq) return;
+    }
+    if (seq !== mentorSearchSeq) return;
     M.searchHits = hits; renderMentorList();
   }, 300);
 });

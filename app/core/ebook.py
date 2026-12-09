@@ -267,11 +267,18 @@ def read_mobi(path, img_dir: Path):
     if len(raw) < 86 or raw[60:68] not in (b'BOOKMOBI', b'TEXtREAd'):
         raise EbookError('读不出这本 Kindle 电子书（不是 MOBI / AZW3 格式，或者文件坏了）')
     count = struct.unpack('>H', raw[76:78])[0]
+    if count == 0 or 78 + 8 * count > len(raw):
+        raise EbookError('这本 Kindle 电子书的索引损坏，读不出来')
     offs = [struct.unpack('>I', raw[78 + 8 * k:82 + 8 * k])[0] for k in range(count)] + [len(raw)]
 
     def rec(k):
-        return raw[offs[k]:offs[k + 1]]
+        a, b = offs[k], offs[k + 1]
+        if a < 0 or b < a or b > len(raw):
+            return b''
+        return raw[a:b]
     r0 = rec(0)
+    if len(r0) < 14:
+        raise EbookError('这本 Kindle 电子书的头部不完整，读不出来')
     compression, _, _text_len, n_text, _rec_size, encryption = struct.unpack('>HHIHHH', r0[:14])
     if encryption:
         raise EbookError('这本 Kindle 电子书有 DRM 加密，读不出来（从亚马逊买的书都这样），请换一个没有加密的版本')
@@ -279,19 +286,25 @@ def read_mobi(path, img_dir: Path):
         raise EbookError('这本 Kindle 电子书用的是 HUFF/CDIC 压缩，软件还读不了，可以先用 Calibre 转成 EPUB 再导入')
     meta = {'title': '', 'author': ''}
     enc, flags, first_img = 'cp1252', 0, None
-    if r0[16:20] == b'MOBI':
+    if len(r0) >= 132 and r0[16:20] == b'MOBI':
         hlen = struct.unpack('>I', r0[20:24])[0]
         enc = 'utf-8' if struct.unpack('>I', r0[28:32])[0] == 65001 else 'cp1252'
         name_off, name_len = struct.unpack('>II', r0[84:92])
-        meta['title'] = r0[name_off:name_off + name_len].decode(enc, 'replace').strip()
+        if name_off < len(r0) and name_len < len(r0):
+            meta['title'] = r0[name_off:name_off + name_len].decode(enc, 'replace').strip()
         first_img = struct.unpack('>I', r0[108:112])[0]
-        if hlen >= 0xE4:
+        if hlen >= 0xE4 and len(r0) >= 0xF4:
             flags = struct.unpack('>H', r0[0xF2:0xF4])[0]
         exth_flag = struct.unpack('>I', r0[128:132])[0]
-        if exth_flag & 0x40 and r0[16 + hlen:20 + hlen] == b'EXTH':
+        if exth_flag & 0x40 and len(r0) >= 16 + hlen + 12 and r0[16 + hlen:20 + hlen] == b'EXTH':
             p = 16 + hlen + 12
-            for _ in range(struct.unpack('>I', r0[16 + hlen + 8:16 + hlen + 12])[0]):
+            exth_n = struct.unpack('>I', r0[16 + hlen + 8:16 + hlen + 12])[0]
+            for _ in range(min(exth_n, 2000)):
+                if p + 8 > len(r0):
+                    break
                 t, ln = struct.unpack('>II', r0[p:p + 8])
+                if ln < 8 or p + ln > len(r0):
+                    break
                 val = r0[p + 8:p + ln].decode(enc, 'replace').strip()
                 if t == 100 and not meta['author']:
                     meta['author'] = val
@@ -334,6 +347,8 @@ def read_doc(path):
         if not ole.exists('WordDocument'):
             raise EbookError('这个 .doc 文件里没有 Word 正文')
         wd = ole.openstream('WordDocument').read()
+        if len(wd) < 0x1AA:
+            raise EbookError('这个 .doc 文件头不完整，可以用 WPS / Word 另存为 .docx 再导入')
         ident, = struct.unpack('<H', wd[0:2])
         if ident != 0xA5EC:
             raise EbookError('这是很老的 Word（6.0 / 95）文档，读不出来，可以用 WPS / Word 另存为 .docx 再导入')
@@ -346,15 +361,23 @@ def read_doc(path):
         tbl = ole.openstream(table).read()
         ccp_text, = struct.unpack('<I', wd[0x4C:0x50])
         fc_clx, lcb_clx = struct.unpack('<II', wd[0x1A2:0x1AA])
+        if fc_clx + lcb_clx > len(tbl):
+            raise EbookError('这个 .doc 文件的文本索引损坏，可以用 WPS / Word 另存为 .docx 再导入')
         clx = tbl[fc_clx:fc_clx + lcb_clx]
         i = 0
         while i < len(clx) and clx[i] == 1:  # Prc：格式信息，跳过
+            if i + 3 > len(clx):
+                raise EbookError('这个 .doc 文件的格式表损坏，可以用 WPS / Word 另存为 .docx 再导入')
             i += 3 + struct.unpack('<H', clx[i + 1:i + 3])[0]
-        if i >= len(clx) or clx[i] != 2:
+        if i + 5 > len(clx) or clx[i] != 2:
             raise EbookError('读不出这个 Word 文档的正文结构，可以用 WPS / Word 另存为 .docx 再导入')
         lcb, = struct.unpack('<I', clx[i + 1:i + 5])
+        if lcb < 4 or i + 5 + lcb > len(clx):
+            raise EbookError('这个 .doc 文件的正文表损坏，可以用 WPS / Word 另存为 .docx 再导入')
         plc = clx[i + 5:i + 5 + lcb]
         n = (lcb - 4) // 12
+        if 4 * (n + 1) + 8 * n > len(plc):
+            raise EbookError('这个 .doc 文件的段落表损坏，可以用 WPS / Word 另存为 .docx 再导入')
         cps = struct.unpack(f'<{n + 1}I', plc[:4 * (n + 1)])
         parts = []
         for k in range(n):
@@ -362,7 +385,7 @@ def read_doc(path):
                 break
             pcd = plc[4 * (n + 1) + 8 * k:4 * (n + 1) + 8 * k + 8]
             fc, = struct.unpack('<I', pcd[2:6])
-            length = min(cps[k + 1], ccp_text) - cps[k]
+            length = max(0, min(cps[k + 1], ccp_text) - cps[k])
             if fc & 0x40000000:
                 start = (fc & ~0x40000000) // 2
                 parts.append(wd[start:start + length].decode('cp1252', 'replace'))
@@ -441,11 +464,14 @@ def read_pptx(path, img_dir: Path):
     except zipfile.BadZipFile:
         raise EbookError('这个 PPTX 文件坏了，读不出来')
     with z:
+        names = set(z.namelist())  # 避免循环内反复扫描 z.namelist() 的 O(N²) 开销
         pres = 'ppt/presentation.xml'
+        if pres not in names:
+            raise EbookError('这个 PPTX 文件缺少演示文稿目录，读不出来')
         rels = _rels(z, pres)
         order = [rels.get(s.get(R_NS + 'id')) for s in ET.fromstring(z.read(pres)).iter(P_NS + 'sldId')]
         meta = {'title': '', 'author': ''}
-        if 'docProps/core.xml' in z.namelist():
+        if 'docProps/core.xml' in names:
             for el in ET.fromstring(z.read('docProps/core.xml')):
                 if _local(el.tag) == 'title':
                     meta['title'] = (el.text or '').strip()
@@ -453,7 +479,7 @@ def read_pptx(path, img_dir: Path):
                     meta['author'] = (el.text or '').strip()
         slides, k = [], 0
         for sp in order:
-            if not sp or sp not in z.namelist():
+            if not sp or sp not in names:
                 continue
             root = ET.fromstring(z.read(sp))
             srels = _rels(z, sp)
@@ -472,7 +498,7 @@ def read_pptx(path, img_dir: Path):
                     body.append('| ' + ' | '.join(cells) + ' |')
             for blip in root.iter(A_NS + 'blip'):
                 target = srels.get(blip.get(R_NS + 'embed'))
-                if target and target in z.namelist():
+                if target and target in names:
                     k += 1
                     p = save_image(z.read(target), img_dir, f'pptx_{k:04d}{Path(target).suffix}')
                     if p:
@@ -499,7 +525,9 @@ def read_ppt(path):
     outline, boxes = [], []
     TITLE_TYPES = {0, 6}  # TextHeaderAtom：0 标题、6 居中标题
 
-    def walk(start, end, ctx):
+    def walk(start, end, ctx, depth=0):
+        if depth > 64:
+            return
         i = start
         while i + 8 <= end:
             ver_inst, typ, ln = struct.unpack('<HHI', data[i:i + 8])
@@ -507,18 +535,18 @@ def read_ppt(path):
             inst = ver_inst >> 4
             if (ver_inst & 0xF) == 0xF:  # 容器
                 if typ == 0x0FF0 and inst == 0:  # SlideListWithText（幻灯片）
-                    walk(body_s, body_e, {'where': 'outline'})
+                    walk(body_s, body_e, {'where': 'outline'}, depth + 1)
                 elif typ == 0x03EE:  # Slide
                     boxes.append([])
-                    walk(body_s, body_e, {'where': 'slide'})
+                    walk(body_s, body_e, {'where': 'slide'}, depth + 1)
                 elif typ in (0x03F0, 0x03F8, 0x0FF0, 0x0F0D):  # 备注、母版、备注 / 母版的大纲：不要
                     pass
                 else:
-                    walk(body_s, body_e, ctx)
+                    walk(body_s, body_e, ctx, depth + 1)
             elif ctx.get('where') == 'outline':
                 if typ == 0x03F3:  # SlidePersistAtom：下一张幻灯片开始
                     outline.append({'title': '', 'body': []})
-                elif typ == 0x0F9F and outline:  # TextHeaderAtom
+                elif typ == 0x0F9F and outline and body_s + 4 <= body_e:  # TextHeaderAtom
                     ctx['ttype'], = struct.unpack('<I', data[body_s:body_s + 4])
                 elif typ in (0x0FA0, 0x0FA8) and outline:
                     t = _ppt_text(data[body_s:body_e], typ)
@@ -531,6 +559,8 @@ def read_ppt(path):
                 t = _ppt_text(data[body_s:body_e], 0x0FA0 if typ == 0x0FBA else typ)
                 if t:
                     boxes[-1].append(t)
+            if body_e <= i:
+                break
             i = body_e
     walk(0, len(data), {})
     slides = []

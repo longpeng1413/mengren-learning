@@ -143,14 +143,16 @@ function openMulti(kind, preset = {}) {
 
 /* ---------- 圆桌讨论 ---------- */
 async function openRound(cid) {
-  M.seq++;  // 还没完成的「打开老师 / 对话」作废
+  const seq = ++M.seq;  // 还没完成的「打开老师 / 对话 / 圆桌」作废
   try {
     const r = await api('round_load', { cid });
+    if (seq !== M.seq) return;
     await ensureOv(r.chat.people.map(p => p.mid));
+    if (seq !== M.seq) return;
     R.mode = 'round'; R.round = r.chat; R.topic = null;
     renderMentorHead(); renderMentorMsgs(); renderMentorList();
     if (r.running && !R.job) followRound(r.running);  // 后台还在讨论（界面重新打开过）：接上
-  } catch (e) { fail(e); }
+  } catch (e) { if (seq === M.seq) fail(e); }
 }
 function renderRoundHead() {
   const round = R.mode === 'round';
@@ -227,27 +229,47 @@ async function followRound(jobId) {
   R.job = jobId;
   renderMentorHead();
   let since = 0;
+  const ensureLiveEl = (box, who, meta) => {
+    let l = live[who];
+    if (!l) {
+      l = live[who] = { el: null, text: '', meta: meta || { role: who === 'summary' ? 'summary' : 'teacher', name: '', mid: who, round: 1 } };
+    } else if (meta) {
+      l.meta = meta;
+    }
+    if (!l.el || !l.el.isConnected) {  // 切走再切回后 DOM 被重建：重新挂载到当前 box，避免写入 Detached DOM 假死
+      box.insertAdjacentHTML('beforeend', roundMsgHTML({ role: l.meta.role, name: l.meta.name, mid: l.meta.mid, round: l.meta.round, content: '' }, -1));
+      l.el = box.lastElementChild;
+    }
+    return l;
+  };
   try {
     for (;;) {
       const { job } = await api('job', { id: jobId, since });
       since = job.total;
       const here = R.mode === 'round' && R.round && R.round.id === cid, box = $('#mentorMsgs');
       for (const it of job.items) {
-        if (!here || !it || typeof it !== 'object') continue;
+        if (!it || typeof it !== 'object') continue;
         if (it.kind === 'start') {
-          box.insertAdjacentHTML('beforeend', roundMsgHTML({ role: it.role, name: it.name, mid: it.who, round: it.round, content: '' }, -1));
-          const el = box.lastElementChild, b = el.querySelector('.bubble');
-          b.classList.add('typing');
-          b.textContent = it.role === 'summary' ? 'AI 正在总结…' : `${it.name}正在翻课程资料…`;
-          live[it.who] = { el, text: '' };
-        } else if ((it.kind === 'text' || it.kind === 'reset') && live[it.who]) {
-          const l = live[it.who], b = l.el.querySelector('.bubble');
-          l.text = it.kind === 'reset' ? '' : l.text + it.text;
-          b.classList.remove('typing');
-          b.innerHTML = answerHTML(l.text, it.who === 'summary' ? { names: roundNames() } : { mid: it.who });
-          markLabels(b);
+          const meta = { role: it.role, name: it.name, mid: it.who, round: it.round };
+          live[it.who] = { el: null, text: '', meta };
+          if (here) {
+            const l = ensureLiveEl(box, it.who, meta);
+            const b = l.el.querySelector('.bubble');
+            b.classList.add('typing');
+            b.textContent = it.role === 'summary' ? 'AI 正在总结…' : `${it.name}正在翻课程资料…`;
+          }
+        } else if (it.kind === 'text' || it.kind === 'reset') {
+          const l = live[it.who] || (live[it.who] = { el: null, text: '', meta: { role: it.who === 'summary' ? 'summary' : 'teacher', name: '', mid: it.who, round: 1 } });
+          l.text = it.kind === 'reset' ? '' : l.text + (it.text || '');
+          if (here) {
+            ensureLiveEl(box, it.who);
+            const b = l.el.querySelector('.bubble');
+            b.classList.remove('typing');
+            b.innerHTML = answerHTML(l.text, it.who === 'summary' ? { names: roundNames() } : { mid: it.who });
+            markLabels(b);
+          }
         }
-        box.scrollTop = box.scrollHeight;
+        if (here) box.scrollTop = box.scrollHeight;
       }
       if (job.status === 'error') throw new Error(job.error);
       if (job.status !== 'running') break;
@@ -286,13 +308,15 @@ $('#rtSave').onclick = e => {
 
 /* ---------- 主题蒸馏 ---------- */
 async function openTopic(tid) {
-  M.seq++;
+  const seq = ++M.seq;
   try {
     const r = await api('topic_get', { id: tid });
+    if (seq !== M.seq) return;
     await ensureOv(r.topic.people.map(p => p.mid));
+    if (seq !== M.seq) return;
     R.mode = 'topic'; R.topic = r; R.round = null;
     renderMentorHead(); renderMentorMsgs(); renderMentorList();
-  } catch (e) { fail(e); }
+  } catch (e) { if (seq === M.seq) fail(e); }
 }
 function renderTopic() {
   const box = $('#mentorMsgs'), t = R.topic.topic, d = R.tjobs[t.id];
@@ -328,7 +352,7 @@ async function pollTopics() {
         try { job = (await api('job', { id: d.job, since: 1e9 })).job; } catch (e) { job = { status: 'error', error: e.message || String(e) }; }
         if (!job) job = { status: 'error', error: '后台任务不见了' };
         d.progress = job.progress; d.message = job.message;
-        $$(`.tp-item[data-tid="${tid}"] .tp-tag`).forEach(el => { el.textContent = `蒸馏中 ${Math.round((d.progress || 0) * 100)}%`; });
+        $$(`.tp-item[data-tid="${cssEsc(tid)}"] .tp-tag`).forEach(el => { el.textContent = `蒸馏中 ${Math.round((d.progress || 0) * 100)}%`; });
         const here = R.mode === 'topic' && R.topic && R.topic.topic.id === tid;
         if (job.status === 'running') { if (here) renderTopic(); continue; }
         delete R.tjobs[tid];

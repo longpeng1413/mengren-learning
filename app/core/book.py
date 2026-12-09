@@ -12,7 +12,7 @@ import threading
 import time
 import zipfile
 import xml.etree.ElementTree as ET
-from collections import Counter
+from collections import Counter, OrderedDict
 from pathlib import Path
 
 from . import ebook
@@ -32,7 +32,8 @@ FIG_WORDS = re.compile(r'图\s*[\d一二三四五六七八九十]|表\s*[\d一�
 HEADER_GAP = 8  # 同一个「第X部分 / 第X章」隔这么几页之内又出现，算页眉（2026-10-29《研究是一门艺术》每两页印一次部名，被分成 121 章）
 CHAPTER_RE = re.compile(r'^\s*(第[一二三四五六七八九十百零〇两\d]+[章篇部讲]|Chapter\s+\d+|CHAPTER\s+\d+)[\s:：、.．]*\S*')
 
-_cache = {}
+_cache = OrderedDict()
+_CACHE_MAX = 8  # 多槽位 LRU，避免 PDF 与同名 .docx 互相踩踏
 _lock = threading.Lock()
 _pdf_lock = threading.RLock()  # pdfium 不能几个线程同时用（2026-10-29 朗读原文时同时取几页的图，全都「Failed to load page」）
 
@@ -266,6 +267,7 @@ def read(path):
         raise BookError('找不到这个文件：' + path)
     with _lock:
         if key in _cache:
+            _cache.move_to_end(key)
             return _cache[key]
     ext = Path(path).suffix.lower()
     try:
@@ -291,8 +293,10 @@ def read(path):
     info['scan'] = sum(1 for p in info['pages'] if p['scan']) > len(info['pages']) / 2
     info['chars'] = sum(len(p['text']) for p in info['pages'])
     with _lock:
-        _cache.clear()
         _cache[key] = info
+        _cache.move_to_end(key)
+        while len(_cache) > _CACHE_MAX:
+            _cache.popitem(last=False)
     return info
 
 
@@ -605,8 +609,12 @@ def ai_chapters(settings, name, info):
     else:  # 没认出目录页：和以前一样看前面几页
         for p in info['pages'][:25]:
             head.append(f'【PDF 第 {p["n"]} 页｜{page_ref(p["n"], shift)}】\n{p["text"][:1500]}')
-    data = llm._json_from(llm.complete(settings, name, [{'role': 'user', 'content': TOC_PROMPT + '\n\n' + '\n\n'.join(head)}], json_mode=True))
-    data = data if isinstance(data, dict) else {}
+    try:
+        data = llm._json_from(llm.complete(settings, name, [{'role': 'user', 'content': TOC_PROMPT + '\n\n' + '\n\n'.join(head)}], json_mode=True))
+    except ValueError:
+        raise llm.LlmError('目录分章结果格式不对，请重试或换一个 AI 服务')
+    if not isinstance(data, dict):
+        raise llm.LlmError('目录分章结果格式不对，请重试或换一个 AI 服务')
     total = len(info['pages'])
 
     def page_of(x):
@@ -661,14 +669,24 @@ def render_page(path, n, width=1100):
         pdf = pdfium.PdfDocument(path)
         try:
             page = pdf[n - 1]
-            w, _ = page.get_size()
-            img = page.render(scale=max(0.5, width / max(1.0, w))).to_pil().convert('RGB')
-            page.close()
+            bm = None
+            try:
+                w, _ = page.get_size()
+                bm = page.render(scale=max(0.5, width / max(1.0, w)))
+                img = bm.to_pil().convert('RGB')
+            finally:
+                if bm is not None:
+                    bm.close()
+                page.close()
         finally:
             pdf.close()
-        tmp = out.with_name(out.stem + '.part.jpg')
-        img.save(tmp, 'JPEG', quality=82)
-        os.replace(tmp, out)
+        from . import store
+        tmp = store.unique_temp(out, '.part.jpg')
+        try:
+            img.save(tmp, 'JPEG', quality=82)
+            os.replace(tmp, out)
+        finally:
+            tmp.unlink(missing_ok=True)
     return out
 
 
@@ -689,7 +707,8 @@ def crop_figure(path, info, n, region, dest: Path, image_index=0):
         if not imgs:
             raise BookError('这一页没有图片')
         src = imgs[min(image_index, len(imgs) - 1)]
-    img = Image.open(src).convert('RGB')
+    with Image.open(src) as im:
+        img = im.convert('RGB')
     W, H = img.size
     if region and len(region) == 4:
         x0, y0, x1, y1 = [max(0.0, min(1.0, float(v))) for v in region]
@@ -1085,9 +1104,10 @@ _FIG = re.compile(r'!\[\[\s*原书图示\s*第\s*(\d{1,4})\s*页\s*([^@\]]*?)\s*
 
 
 def place_figures(md, path, info, note_dir: Path):
-    """把整理稿里的 ![[原书图示 第N页 图1-1 名称 @区域]] 换成裁好的图片。"""
+    """把整理稿里的 ![[原书图示 第N页 图1-1 名称 @区域]] 换成裁好的图片。同名自动加后缀防覆写。"""
     if not md or not _FIG.search(md):
         return md
+    used_names = set()
 
     def repl(m):
         n = int(m.group(1))
@@ -1096,7 +1116,13 @@ def place_figures(md, path, info, note_dir: Path):
         if not (1 <= n <= len(info['pages'])):
             return f'（原书图示：{label}，页码不对）'
         from .doc import safe_name
-        name = safe_name(f'原书图示-{label}')[:80] + '.jpg'
+        stem = safe_name(f'原书图示-{label}')[:80]
+        name = stem + '.jpg'
+        k = 2
+        while name.lower() in used_names:
+            name = f'{stem}-{k}.jpg'
+            k += 1
+        used_names.add(name.lower())
         try:
             crop_figure(path, info, n, region if len(region) == 4 else None, note_dir / 'image' / name)
         except Exception:
@@ -1203,15 +1229,20 @@ def clip_book(doc, info, vault, folder, dir_pattern='《{title}》{author}', for
             text, n = merge_note(path.read_text(encoding='utf-8', errors='replace'), fresh,
                                  rec.get('tags'), (), 'book', rec.get('sections'))
             moved += n
-        path.write_text(text, encoding='utf-8')
+        from . import store
+        store.atomic_write_text(path, text)
         written.append(str(path))
         # 记下这次软件写的小节和标签，下次用来分清哪些是用户加的
         app_secs = note_sections(fresh)
         records[fname] = {'sections': app_secs, 'tags': _tag_list(dict(_fm_blocks(_split_front(fresh)[0])).get('tags') or ['tags:']),
                           'file_hash': note_fingerprint(text, 'book', app_secs)}
     from urllib.parse import quote
-    rel = Path(written[0]).relative_to(Path(vault)).as_posix()
-    return {'dir': str(base), 'files': written, 'uri': f'obsidian://open?vault={quote(Path(vault).name)}&file={quote(rel)}',
+    try:
+        rel = Path(written[0]).resolve().relative_to(Path(vault).resolve()).as_posix()
+        uri = f'obsidian://open?vault={quote(Path(vault).name)}&file={quote(rel)}'
+    except ValueError:
+        uri = ''
+    return {'dir': str(base), 'files': written, 'uri': uri,
             'time': time.strftime('%Y-%m-%d %H:%M:%S'), 'records': records, 'moved': moved, 'backups': backups}
 
 

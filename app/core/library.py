@@ -97,11 +97,14 @@ def arrange(entries, custom=None):
 
 
 # ------------------------------------------------------------------ 读写 ----
-def load():
-    lib = config.load_library()
+def _norm_lib(lib):
+    if not isinstance(lib, dict):
+        lib = {}
+    lib.setdefault('folders', [])
+    lib.setdefault('files', [])
     lib.setdefault('dirs', {})
     lib.setdefault('orders', {})
-    known = [f['path'] for f in lib['folders'] if f.get('path')] + list(lib['files'])
+    known = [f['path'] for f in lib['folders'] if isinstance(f, dict) and f.get('path')] + list(lib['files'])
     order = [p for p in lib.get('order') or [] if any(_key(p) == _key(k) for k in known)]
     for p in known:  # 以前的版本没有 order：按文件夹在前、单个文件在后的原顺序
         if not any(_key(p) == _key(o) for o in order):
@@ -110,8 +113,16 @@ def load():
     return lib
 
 
+def load():
+    return _norm_lib(config.load_library())
+
+
 def save(lib):
     config.save_library(lib)
+
+
+def _mutate(fn):
+    return config.mutate_library(lambda raw: fn(_norm_lib(raw)))
 
 
 def _status(path, positions, env=None):
@@ -123,31 +134,43 @@ def _status(path, positions, env=None):
     d = None
     if side is not None:
         try:
-            d = json.loads(side.read_text(encoding='utf-8'))
+            raw = json.loads(side.read_text(encoding='utf-8'))
+            d = raw if isinstance(raw, dict) else None
         except (OSError, ValueError):
             d = None
-    if d and d.get('kind') == 'book':
-        chs = d.get('chapters') or []
-        item['book'] = {'done': sum(1 for c in chs if (c.get('md') or '').strip()), 'total': len(chs)}
-        item['clipped'] = bool(d.get('clip'))
-        item['teacher'] = d.get('teacher') or ''
-    elif d:
-        item['subs'] = len(d.get('segments') or [])
-        item['summary'] = bool((d.get('summary') or '').strip())
-        item['clipped'] = bool(d.get('clip'))
-        item['stale'] = docs.clip_stale(d)
-        item['summary_changes'] = docs.summary_changes(d)  # 生成课程重点后字幕改了几句
-        item['summary_outdated'] = docs.summary_outdated(d)
-        item['reviewed'] = bool(d.get('reviewed'))
-        item['doubts'] = len(d.get('doubts') or [])  # 还没点「已确认」的存疑句，媒体库标出来好人工校对
-        item['teacher'] = d.get('teacher') or ''
-        item['duration'] = d.get('duration') or 0
+    if d:
+        try:
+            if d.get('kind') == 'book':
+                chs = [c for c in (d.get('chapters') or []) if isinstance(c, dict)]
+                item['book'] = {'done': sum(1 for c in chs if (c.get('md') or '').strip()), 'total': len(chs)}
+                item['clipped'] = bool(d.get('clip'))
+                item['teacher'] = str(d.get('teacher') or '')
+            else:
+                segs = d.get('segments')
+                item['subs'] = len(segs) if isinstance(segs, list) else 0
+                item['summary'] = bool(str(d.get('summary') or '').strip())
+                item['clipped'] = bool(d.get('clip'))
+                item['stale'] = docs.clip_stale(d)
+                item['summary_changes'] = docs.summary_changes(d)  # 生成课程重点后字幕改了几句
+                item['summary_outdated'] = docs.summary_outdated(d)
+                item['reviewed'] = bool(d.get('reviewed'))
+                doubts = d.get('doubts')
+                item['doubts'] = len(doubts) if isinstance(doubts, list) else 0  # 还没点「已确认」的存疑句，媒体库标出来好人工校对
+                item['teacher'] = str(d.get('teacher') or '')
+                item['duration'] = d.get('duration') or 0
+        except Exception:  # noqa: BLE001  单份 sidecar 字段异常隔离容错，防止单课损坏炸毁整个媒体库
+            log.warning('读取单课状态异常，已跳过状态字段：%s', path, exc_info=True)
+            d = None
     if env is not None:
         from . import workflow  # workflow 也用 library，放这里免得互相引用
         item['no_summary'] = _nearest(env['summary'], path) == 'off'
-        item['pending'] = workflow.pending_in_scan(path, d, env['facts'], _nearest(env['binds'], path), item['no_summary'])
+        try:
+            item['pending'] = workflow.pending_in_scan(path, d, env['facts'], _nearest(env['binds'], path), item['no_summary'])
+        except Exception:  # noqa: BLE001
+            log.warning('计算单课待整理步骤失败：%s', path, exc_info=True)
+            item['pending'] = []
     pos = positions.get(os.path.abspath(path).lower())
-    if pos:
+    if isinstance(pos, dict):
         item['pos'] = pos.get('t', 0)
         item['duration'] = item.get('duration') or pos.get('d', 0)
     return item
@@ -301,114 +324,136 @@ def add_folder(path, merge=None):
     path = os.path.abspath(path)
     if not os.path.isdir(path):
         raise ValueError('找不到这个文件夹：' + path)
-    lib = load()
     k = _key(path)
-    for f in lib['folders']:
-        fk = _key(f['path'])
-        if fk == k:
-            return {'status': 'exists', 'path': f['path']}
-        if _inside(k, fk):
-            return {'status': 'inside', 'path': path, 'parent': f['path'], 'parent_name': f.get('name') or Path(f['path']).name}
-    children = [f for f in lib['folders'] if _inside(_key(f['path']), k)]
-    singles = [p for p in lib['files'] if _inside(_key(p), k)]
-    if (children or singles) and merge is None:
-        return {'status': 'need_merge', 'path': path, 'children': [f.get('name') or Path(f['path']).name for f in children], 'files': len(singles)}
-    if merge:
-        for f in children:
-            conf = lib['dirs'].setdefault(_key(f['path']), {})
-            if f.get('teacher'):
-                conf['teacher'] = f['teacher']
-            for name in ('summary', 'rule', 'asr'):
-                if f.get(name):
-                    conf[name] = f[name]
-            conf['collapsed'] = bool(f.get('collapsed'))
-        gone = {_key(f['path']) for f in children} | {_key(p) for p in singles}
-        lib['folders'] = [f for f in lib['folders'] if _key(f['path']) not in gone]
-        lib['files'] = [p for p in lib['files'] if _key(p) not in gone]
-        lib['order'] = [p for p in lib['order'] if _key(p) not in gone]
-    lib['folders'].append({'path': path, 'name': Path(path).name, 'teacher': '', 'collapsed': False, 'added': time.time()})
-    lib['order'].append(path)
-    save(lib)
-    return dict(status='added', path=path, merged=bool(merge and (children or singles)), **scan_stats(path))
+    res = {}
+
+    def _apply(lib):
+        for f in lib['folders']:
+            fk = _key(f['path'])
+            if fk == k:
+                res['out'] = {'status': 'exists', 'path': f['path']}
+                return lib
+            if _inside(k, fk):
+                res['out'] = {'status': 'inside', 'path': path, 'parent': f['path'], 'parent_name': f.get('name') or Path(f['path']).name}
+                return lib
+        children = [f for f in lib['folders'] if _inside(_key(f['path']), k)]
+        singles = [p for p in lib['files'] if _inside(_key(p), k)]
+        if (children or singles) and merge is None:
+            res['out'] = {'status': 'need_merge', 'path': path, 'children': [f.get('name') or Path(f['path']).name for f in children], 'files': len(singles)}
+            return lib
+        if merge:
+            for f in children:
+                conf = lib['dirs'].setdefault(_key(f['path']), {})
+                if f.get('teacher'):
+                    conf['teacher'] = f['teacher']
+                for name in ('summary', 'rule', 'asr'):
+                    if f.get(name):
+                        conf[name] = f[name]
+                conf['collapsed'] = bool(f.get('collapsed'))
+            gone = {_key(f['path']) for f in children} | {_key(p) for p in singles}
+            lib['folders'] = [f for f in lib['folders'] if _key(f['path']) not in gone]
+            lib['files'] = [p for p in lib['files'] if _key(p) not in gone]
+            lib['order'] = [p for p in lib['order'] if _key(p) not in gone]
+        lib['folders'].append({'path': path, 'name': Path(path).name, 'teacher': '', 'collapsed': False, 'added': time.time()})
+        lib['order'].append(path)
+        res['added'] = bool(merge and (children or singles))
+        return lib
+
+    _mutate(_apply)
+    if 'out' in res:
+        return res['out']
+    return dict(status='added', path=path, merged=res.get('added', False), **scan_stats(path))
 
 
 def add_files(paths):
     """加入单个文件。已经在某个加进来的文件夹里的、已经加过的跳过。"""
-    lib = load()
-    known = {_key(p) for p in lib['files']}
-    folders = [_key(f['path']) for f in lib['folders']]
-    n = inside = 0
-    for p in paths:
-        p = os.path.abspath(p)
-        k = _key(p)
-        if not (os.path.isfile(p) and _wanted(p)) or k in known:
-            continue
-        if any(_inside(k, fk) for fk in folders):
-            inside += 1
-            continue
-        lib['files'].append(p)
-        lib['order'].append(p)
-        known.add(k)
-        n += 1
-    save(lib)
-    return {'added': n, 'inside': inside}
+    res = {'added': 0, 'inside': 0}
+
+    def _apply(lib):
+        known = {_key(p) for p in lib['files']}
+        folders = [_key(f['path']) for f in lib['folders']]
+        n = inside = 0
+        for p in paths:
+            p = os.path.abspath(p)
+            k = _key(p)
+            if not (os.path.isfile(p) and _wanted(p)) or k in known:
+                continue
+            if any(_inside(k, fk) for fk in folders):
+                inside += 1
+                continue
+            lib['files'].append(p)
+            lib['order'].append(p)
+            known.add(k)
+            n += 1
+        res['added'], res['inside'] = n, inside
+        return lib
+
+    _mutate(_apply)
+    return res
 
 
 def remove(kind, path):
-    lib = load()
     k = _key(path)
-    if kind == 'folder':
-        lib['folders'] = [f for f in lib['folders'] if _key(f['path']) != k]
-        covered = [_key(f['path']) for f in lib['folders']]
-        if not any(_inside(k, c) for c in covered):  # 这个文件夹里的设置、顺序没人用了，一起清掉
-            for store in (lib['dirs'], lib['orders']):
-                for x in [x for x in store if x == k or _inside(x, k)]:
-                    store.pop(x, None)
-    else:
-        lib['files'] = [p for p in lib['files'] if _key(p) != k]
-    lib['order'] = [p for p in lib['order'] if _key(p) != k]
-    save(lib)
+
+    def _apply(lib):
+        if kind == 'folder':
+            lib['folders'] = [f for f in lib['folders'] if _key(f['path']) != k]
+            covered = [_key(f['path']) for f in lib['folders']]
+            if not any(_inside(k, c) for c in covered):  # 这个文件夹里的设置、顺序没人用了，一起清掉
+                for st in (lib['dirs'], lib['orders']):
+                    for x in [x for x in st if x == k or _inside(x, k)]:
+                        st.pop(x, None)
+        else:
+            lib['files'] = [p for p in lib['files'] if _key(p) != k]
+        lib['order'] = [p for p in lib['order'] if _key(p) != k]
+        return lib
+
+    _mutate(_apply)
 
 
 def set_folder(path, **changes):
     """改一个文件夹的设置：teacher、collapsed、name（只有最上层）、no_summary（True / False：这里的课写不写课程重点）、rule（整理规则）、
     asr（识别方式：local 本机 / doubao 豆包 / 空 = 沿用上层，2026-11-10）。"""
-    lib = load()
-    if path == '':  # 以前的「单个文件」一组
-        save(lib)
-        return
-    k = _key(path)
-    if 'no_summary' in changes:  # 和上层一样就不单独记（以后改上层，这里跟着变）
-        want = 'off' if changes.pop('no_summary') else 'on'
-        changes['summary'] = '' if want == (_nearest(_summary_binds(lib), path) or 'on') else want
-    top = next((f for f in lib['folders'] if _key(f['path']) == k), None)
-    if top is not None:
-        for name in ('teacher', 'collapsed', 'name', 'summary', 'rule', 'asr'):
-            if name in changes:
-                top[name] = changes[name]
-    else:
-        conf = lib['dirs'].setdefault(k, {})
-        for name in ('teacher', 'collapsed', 'summary', 'rule', 'asr'):
-            if name in changes:
-                conf[name] = changes[name]
-        for name in ('summary', 'rule', 'asr'):
-            if not conf.get(name):
-                conf.pop(name, None)
-        if not any(conf.get(x) for x in ('teacher', 'collapsed', 'summary', 'rule', 'asr')):
-            lib['dirs'].pop(k, None)
-    save(lib)
+    def _apply(lib):
+        if path == '':  # 以前的「单个文件」一组
+            return lib
+        ch = dict(changes)
+        k = _key(path)
+        if 'no_summary' in ch:  # 和上层一样就不单独记（以后改上层，这里跟着变）
+            want = 'off' if ch.pop('no_summary') else 'on'
+            ch['summary'] = '' if want == (_nearest(_summary_binds(lib), path) or 'on') else want
+        top = next((f for f in lib['folders'] if _key(f['path']) == k), None)
+        if top is not None:
+            for name in ('teacher', 'collapsed', 'name', 'summary', 'rule', 'asr'):
+                if name in ch:
+                    top[name] = ch[name]
+        else:
+            conf = lib['dirs'].setdefault(k, {})
+            for name in ('teacher', 'collapsed', 'summary', 'rule', 'asr'):
+                if name in ch:
+                    conf[name] = ch[name]
+            for name in ('summary', 'rule', 'asr'):
+                if not conf.get(name):
+                    conf.pop(name, None)
+            if not any(conf.get(x) for x in ('teacher', 'collapsed', 'summary', 'rule', 'asr')):
+                lib['dirs'].pop(k, None)
+        return lib
+
+    _mutate(_apply)
 
 
 def reorder(parent, names):
     """用户拖动后的顺序。parent 为空：最上层（names 是路径）；否则是那个文件夹里的名字。"""
-    lib = load()
-    if not parent:
-        keys = {_key(p): p for p in lib['order']}
-        new = [keys[_key(n)] for n in names if _key(n) in keys]
-        lib['order'] = new + [p for p in lib['order'] if p not in new]
-    else:
-        lib['orders'][_key(parent)] = [str(n) for n in names]
-    save(lib)
+    def _apply(lib):
+        if not parent:
+            keys = {_key(p): p for p in lib['order']}
+            new = [keys[_key(n)] for n in names if _key(n) in keys]
+            lib['order'] = new + [p for p in lib['order'] if p not in new]
+        else:
+            lib['orders'][_key(parent)] = [str(n) for n in names]
+        return lib
+
+    _mutate(_apply)
 
 
 def _scan_env(lib):
@@ -503,6 +548,17 @@ def rename(path, new_name):
             name = name[:-len(ext)].rstrip()
         name += ext
     new = os.path.join(os.path.dirname(path), name)
+    if os.name == 'nt':
+        # Windows 260 字符路径保护：给旁边的 .猛人学习.json.bak 留出余量
+        extra = 0 if is_dir else len(docs.SUFFIX) + 4
+        if len(new) + extra >= 255:
+            raise ValueError('改名后的完整路径太长了（接近 Windows 260 字符限制），请起个短一点的名字')
+        if is_dir:
+            for root, _, files in os.walk(path):
+                rel = root[len(path):]
+                for f in files:
+                    if len(new) + len(rel) + 1 + len(f) + len(docs.SUFFIX) + 4 >= 255:
+                        raise ValueError('改名后文件夹内有文件路径太长（接近 Windows 260 字符限制），请起个短一点的名字')
     if new == path:
         return path
     if os.path.exists(new) and _key(new) != _key(path):
@@ -575,7 +631,6 @@ def _moved_file(old, new, sidecars_moved=False):
 
 def _moved_library(old, new, is_dir):
     """媒体库里记的路径、下层文件夹的设置和拖好的顺序跟着改。"""
-    lib = load()
     ok, ol = _key(old), old
 
     def fix(p):
@@ -585,19 +640,23 @@ def _moved_library(old, new, is_dir):
         if is_dir and _inside(k, ok):
             return new + os.path.abspath(p)[len(ol):]
         return p
-    for f in lib['folders']:
-        np_ = fix(f['path'])
-        if np_ != f['path']:
-            if (f.get('name') or '') == Path(f['path']).name:
-                f['name'] = Path(np_).name
-            f['path'] = np_
-    lib['files'] = [fix(p) for p in lib['files']]
-    lib['order'] = [fix(p) for p in lib['order']]
-    for store in (lib['dirs'], lib['orders']):
-        for k in list(store):
-            if is_dir and (k == ok or _inside(k, ok)):
-                store[_key(new) + k[len(ok):]] = store.pop(k)
-    parent = _key(os.path.dirname(old))
-    if parent in lib['orders']:
-        lib['orders'][parent] = [Path(new).name if n == Path(old).name else n for n in lib['orders'][parent]]
-    save(lib)
+
+    def _apply(lib):
+        for f in lib['folders']:
+            np_ = fix(f['path'])
+            if np_ != f['path']:
+                if (f.get('name') or '') == Path(f['path']).name:
+                    f['name'] = Path(np_).name
+                f['path'] = np_
+        lib['files'] = [fix(p) for p in lib['files']]
+        lib['order'] = [fix(p) for p in lib['order']]
+        for st in (lib['dirs'], lib['orders']):
+            for k in list(st):
+                if is_dir and (k == ok or _inside(k, ok)):
+                    st[_key(new) + k[len(ok):]] = st.pop(k)
+        parent = _key(os.path.dirname(old))
+        if parent in lib['orders']:
+            lib['orders'][parent] = [Path(new).name if n == Path(old).name else n for n in lib['orders'][parent]]
+        return lib
+
+    _mutate(_apply)

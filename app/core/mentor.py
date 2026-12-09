@@ -52,7 +52,8 @@ def parse_time(s):
 
 
 def _norm(p):
-    return os.path.normcase(os.path.abspath(str(p or '')))
+    s = str(p or '')
+    return os.path.normcase(os.path.realpath(s)) if s else ''
 
 
 def _same(a, b):
@@ -151,10 +152,8 @@ def _mdir(mid):
 
 
 def _save_json(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
-    os.replace(tmp, path)
+    from . import store
+    store.atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1))
 
 
 def _load_json(path, default=None):
@@ -506,7 +505,8 @@ def _fav_write(m, blocks):
         old = (f'---\n老师: {m["name"]}\n类型: 对话精选\ntags:\n  - 课程蒸馏\n---\n\n# {m["name"]}：对话精选\n\n'
                f'> 在猛人学习「老师工作台」里和{m["name"]}的老师画像对话时，收藏的回答。出处 ［S02 19:54］ 对应 [[{atoms.stem if atoms else "01、观点库（逐节提取）"}]] 里的课程编号。'
                f'回答是 AI 按老师画像写的，不等于老师原话，也不是你的结论。')
-    path.write_text(old + ''.join(blocks), encoding='utf-8')
+    from . import store
+    store.atomic_write_text(path, old + ''.join(blocks))
     return path
 
 
@@ -517,7 +517,7 @@ def save_favorite(mid, cid, index):
     msgs = c['messages']
     if not (0 <= int(index) < len(msgs)) or msgs[int(index)]['role'] != 'assistant':
         raise MentorError('只能收藏老师的回答')
-    path = _fav_write(m, [_fav_block(c, int(index))])
+    _fav_write(m, [_fav_block(c, int(index))])
     msgs[int(index)]['saved'] = time.strftime('%Y-%m-%d %H:%M:%S')
     _save_json(_cpath(mid, cid), c)
     return dict(favorites(mid), chat=c, count=1)
@@ -546,6 +546,6 @@ def favorites(mid):
     uri = ''
     if vault and _norm(path).startswith(_norm(vault).rstrip('\\/') + os.sep):
         from urllib.parse import quote as q
-        rel = os.path.relpath(path, vault).replace('\\', '/')
+        rel = os.path.relpath(os.path.realpath(path), os.path.realpath(vault)).replace('\\', '/')
         uri = f'obsidian://open?vault={q(Path(vault).name)}&file={q(rel)}'
     return {'file': str(path), 'exists': path.is_file(), 'uri': uri}

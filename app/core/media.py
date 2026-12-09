@@ -149,35 +149,76 @@ def playable_path(path: str, info: dict) -> Path:
 
 
 def _ffmpeg_progress(args, duration, progress, cancel):
-    """运行 ffmpeg 并通过 -progress 汇报进度。"""
+    """运行 ffmpeg 并通过 -progress 汇报进度；支持随时取消且不阻塞、kill 后 wait。"""
+    import threading
     proc = subprocess.Popen(args + ['-progress', 'pipe:1', '-nostats'], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding='utf-8', errors='replace', creationflags=NO_WINDOW)
     err_tail = []
+    done_ev = threading.Event()
+    killed_for_cancel = [False]
 
     def drain():
-        for line in proc.stderr:
-            err_tail.append(line)
-            del err_tail[:-20]
-    import threading
-    threading.Thread(target=drain, daemon=True).start()
-    for line in proc.stdout:
-        if cancel is not None and cancel.is_set():
-            proc.kill()
-            raise MediaError('已取消')
-        m = re.match(r'out_time_(?:us|ms)=(\d+)', line)
-        if m and duration:
-            progress(min(1.0, int(m.group(1)) / 1e6 / duration))
-    proc.wait()
+        try:
+            for line in proc.stderr:
+                err_tail.append(line)
+                del err_tail[:-20]
+        except OSError:
+            pass
+
+    def watch_cancel():
+        if cancel is None:
+            return
+        while not done_ev.is_set():
+            if cancel.is_set():
+                killed_for_cancel[0] = True
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                return
+            done_ev.wait(0.15)
+
+    t_err = threading.Thread(target=drain, daemon=True)
+    t_err.start()
+    t_watch = threading.Thread(target=watch_cancel, daemon=True)
+    t_watch.start()
+    try:
+        for line in proc.stdout:
+            if cancel is not None and cancel.is_set():
+                killed_for_cancel[0] = True
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                break
+            m = re.match(r'out_time_(?:us|ms)=(\d+)', line)
+            if m and duration:
+                progress(min(1.0, int(m.group(1)) / 1e6 / duration))
+    finally:
+        done_ev.set()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except OSError:
+                pass
+        t_err.join(timeout=1)
+        t_watch.join(timeout=1)
+    if killed_for_cancel[0] or (cancel is not None and cancel.is_set()):
+        raise MediaError('已取消')
     if proc.returncode != 0:
         raise MediaError('ffmpeg 处理失败：' + ''.join(err_tail[-3:]).strip()[:300])
 
 
 def make_playable(path: str, info: dict, plan: str, progress=lambda f: None, cancel=None) -> Path:
+    from . import store
     out = playable_path(path, info)
     if out.is_file() and out.stat().st_size > 0:
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.stem + '.part' + out.suffix)
+    tmp = store.unique_temp(out, '.part' + out.suffix)
     base = [tool('ffmpeg'), '-y', '-hide_banner', '-loglevel', 'error', '-i', path, '-map', '0:v:0?', '-map', '0:a:0']
     # 画面和声音分开看：能原样复制的就复制（几秒钟），只有放不了的那一路才重新编码
     if not info['has_video']:
@@ -188,20 +229,27 @@ def make_playable(path: str, info: dict, plan: str, progress=lambda f: None, can
         video = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p']
     audio = ['-c:a', 'copy'] if info['acodec'] in COPY_AUDIO else ['-c:a', 'aac', '-b:a', '160k']
     codec = video + audio
-    _ffmpeg_progress(base + codec + ['-movflags', '+faststart', str(tmp)], info['duration'], progress, cancel)
-    os.replace(tmp, out)
+    try:
+        _ffmpeg_progress(base + codec + ['-movflags', '+faststart', str(tmp)], info['duration'], progress, cancel)
+        os.replace(tmp, out)
+    finally:
+        tmp.unlink(missing_ok=True)
     return out
 
 
 def extract_wav(path: str, duration: float, progress=lambda f: None, cancel=None) -> Path:
+    from . import store
     out = CACHE_DIR / 'audio' / (cache_key(path) + '.wav')
     if out.is_file() and out.stat().st_size > 1000:
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.stem + '.part.wav')
-    _ffmpeg_progress([tool('ffmpeg'), '-y', '-hide_banner', '-loglevel', 'error', '-i', path, '-vn', '-ac', '1', '-ar', '16000',
-                      '-c:a', 'pcm_s16le', str(tmp)], duration, progress, cancel)
-    os.replace(tmp, out)
+    tmp = store.unique_temp(out, '.part.wav')
+    try:
+        _ffmpeg_progress([tool('ffmpeg'), '-y', '-hide_banner', '-loglevel', 'error', '-i', path, '-vn', '-ac', '1', '-ar', '16000',
+                          '-c:a', 'pcm_s16le', str(tmp)], duration, progress, cancel)
+        os.replace(tmp, out)
+    finally:
+        tmp.unlink(missing_ok=True)
     return out
 
 

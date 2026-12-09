@@ -270,6 +270,27 @@ api.call('library_remove', {'kind': 'folder', 'path': str(C2)})
 lib = library.load()
 check('移除文件夹：它下面的老师绑定、拖好的顺序一起清掉', not lib['dirs'] and not lib['orders'], (lib['dirs'], lib['orders']))
 
+# 里程碑 1 回归测试：单课 sidecar 损坏字段隔离容错 + Windows 260 字符路径长度保护
+_bad_dir = TMP / 'bad_sidecar_dir'
+_bad_dir.mkdir()
+_bad_v1 = _bad_dir / '1、坏课.mp4'
+_bad_v2 = _bad_dir / '2、好课.mp4'
+_bad_v1.write_bytes(b'0')
+_bad_v2.write_bytes(b'0')
+docs.sidecar(str(_bad_v1)).write_text(json.dumps({'segments': 12345, 'doubts': 'not-a-list', 'summary': {'x': 1}, 'clip': 999}), encoding='utf-8')
+library.add_folder(str(_bad_dir))
+_v_bad = library.view()
+_bad_node = next((n for n in _v_bad if Path(n['path']) == _bad_dir), None)
+check('媒体库容错：单课 sidecar 字段类型损坏不炸毁 library.view()', _bad_node is not None and _bad_node['count'] == 2, _bad_node)
+if os.name == 'nt':
+    _long_err = ''
+    try:
+        library.rename(str(_bad_v2), '超长文件名' * 40)
+    except ValueError as e:
+        _long_err = str(e)
+    check('媒体库改名：接近 Windows 260 字符限制时提前给出中文提示', '太长' in _long_err, _long_err)
+library.remove('folder', str(_bad_dir))
+
 r = subprocess.run([sys.executable, '-m', 'pyflakes', str(ROOT / 'app' / 'core' / 'library.py'), str(ROOT / 'app' / 'core' / 'ebook.py')], capture_output=True, text=True)
 check('pyflakes', r.returncode == 0, r.stdout)
 print(f'\n全部通过：{passed} 项' + (f'（跳过 {skipped} 项）' if skipped else ''))

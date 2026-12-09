@@ -78,13 +78,76 @@ def request_quit() -> bool:
     return True
 
 
+def _win_pid_file() -> Path:
+    return config.DATA_DIR / 'locks' / f'window-{_data_key()}.pid'
+
+
+def _save_window_pid():
+    try:
+        from core import store
+        store.atomic_write_text(_win_pid_file(), str(os.getpid()))
+    except OSError:
+        pass
+
+
+def _find_app_window():
+    """查找猛人学习自己的主窗口句柄，避免 FindWindowW(None, '猛人学习') 误唤起同名资源管理器文件夹。"""
+    if os.name != 'nt':
+        return 0
+    import ctypes
+    from ctypes import wintypes
+    u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+    want_pid = 0
+    try:
+        want_pid = int(_win_pid_file().read_text(encoding='utf-8').strip())
+    except (OSError, ValueError):
+        want_pid = 0
+    matches = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def enum_cb(hwnd, _lp):
+        length = u32.GetWindowTextLengthW(hwnd)
+        if length != len(config.APP_NAME):
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        u32.GetWindowTextW(hwnd, buf, length + 1)
+        if buf.value != config.APP_NAME:
+            return True
+        cls = ctypes.create_unicode_buffer(128)
+        u32.GetClassNameW(hwnd, cls, 128)
+        if cls.value in ('CabinetWClass', 'ExploreWClass'):  # 资源管理器文件夹窗口
+            return True
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if want_pid and pid.value == want_pid:
+            matches.insert(0, hwnd)
+            return False
+        # 检查进程映像名，排除 explorer.exe
+        h = k32.OpenProcess(0x1000, False, pid.value)
+        exe_name = ''
+        if h:
+            try:
+                nbuf = ctypes.create_unicode_buffer(512)
+                nlen = wintypes.DWORD(512)
+                if k32.QueryFullProcessImageNameW(h, 0, nbuf, ctypes.byref(nlen)):
+                    exe_name = Path(nbuf.value).name.lower()
+            finally:
+                k32.CloseHandle(h)
+        if exe_name and exe_name != 'explorer.exe':
+            matches.append(hwnd)
+        return True
+
+    u32.EnumWindows(enum_cb, 0)
+    return matches[0] if matches else 0
+
+
 def bring_front() -> bool:
     """把猛人学习的窗口显示到最前面（收在托盘里、最小化的也行）。找不到窗口返回 False。"""
     if os.name != 'nt':
         return False
     import ctypes
     u32 = ctypes.windll.user32
-    hwnd = u32.FindWindowW(None, config.APP_NAME)
+    hwnd = _find_app_window()
     if not hwnd:
         return False
     u32.ShowWindow(hwnd, 5)  # 显示
@@ -123,9 +186,7 @@ def main():
         unblock.clear_app_marks()
     except Exception:
         log.warning('去掉「来自网络」标记时出错', exc_info=True)
-    from core import update
-    update.startup()  # 软件内更新：读上次更新的结果、告诉替换脚本新版本打开了、清掉更新临时文件
-    from core import appdata
+    from core import update, appdata
     selftest = '--selftest' in ' '.join(sys.argv)
     # 由其他打包应用（例如 Claude 桌面版）打开时，写设置会被 Windows 转存到那个应用的私有文件夹，
     # 和从桌面打开的不是同一份数据。这种情况通过资源管理器重新打开自己。
@@ -134,6 +195,8 @@ def main():
     if not single_instance():
         log.info('已经有一个猛人学习开着，切到那个窗口后退出')
         return
+    update.read_result()  # 在防转存与单实例检查之后读取上次更新结果；launched.txt 推迟到 on_loaded 再写
+    _save_window_pid()
     if not selftest and not appdata.is_virtualized():
         appdata.adopt_virtual()  # 以前被转存走的设置、媒体库搬回来
     try:
@@ -170,6 +233,7 @@ def main():
 
     def on_loaded():
         log.info('界面加载完成')
+        update.mark_launched()  # 窗口与界面真正加载完成后再通知更新脚本成功启动
         # 从资源管理器拖文件进来：界面把文件交给浏览器内核（FilesDropped），pywebview 在这里记下完整路径，
         # 界面再用 api('dropped') 按文件名取。**不要再用 window.dom.document.events.dragover / drop**（DOMEventHandler）：
         # pywebview 每个事件都把目标元素连同整个页面打包成 JSON 发过来，拖动时每秒几十次，
@@ -204,30 +268,41 @@ def main():
         if '--keep' not in sys.argv:
             os._exit(0)
 
-    # 界面卡住时把各线程在做什么写进日志，方便查原因
+    # 界面卡住时把各线程当前在做什么写进日志，方便查原因
     def watchdog():
+        wd_lock = threading.Lock()
         state = {'pending': None}
         while True:
             time.sleep(10)
-            if closing['started']:
-                return
-            if state['pending'] and time.time() - state['pending'] > 20:
-                dump_threads('界面超过 20 秒没有响应')
-                state['pending'] = time.time() + 600  # 同一次卡顿只记一次
-                continue
-            if state['pending']:
-                continue
-            state['pending'] = time.time()
+            with closing_lock:
+                if closing['started']:
+                    return
+            with wd_lock:
+                pend = state['pending']
+                if pend and time.time() - pend > 20:
+                    dump_threads('界面超过 20 秒没有响应')
+                    state['pending'] = time.time() + 600  # 同一次卡顿只记一次
+                    continue
+                if pend:
+                    continue
+                state['pending'] = time.time()
 
             def probe():
                 try:
+                    with closing_lock:
+                        if closing['started']:
+                            return
                     window.evaluate_js('1')
+                except Exception:
+                    pass
                 finally:
-                    state['pending'] = None
+                    with wd_lock:
+                        state['pending'] = None
             threading.Thread(target=probe, daemon=True, name='probe').start()
 
     # 关闭：先取消这次关闭（关闭事件在界面线程里执行，不能在这里等界面），
     # 再在后台让界面保存，保存完（最多等 4 秒）才真正关窗。
+    closing_lock = threading.Lock()
     closing = {'started': False, 'done': False}
 
     # 右下角托盘：点 × 时收进托盘（设置里可以改成直接退出）；自测时不用
@@ -267,17 +342,18 @@ def main():
             return True
 
     def on_closing(force=False):
-        if closing['done']:
-            return True
-        if closing['started']:
-            return False
-        if not force and api._printing:  # 打印预览开着（2026-11-02 用户：预览铺满窗口，想关它时常点到这个 ×）：只关掉打印预览
-            threading.Thread(target=api.close_print_preview, daemon=True, name='close-print').start()
-            return False
-        if not force and tray.icon and close_to_tray():
-            threading.Thread(target=to_tray, daemon=True, name='to-tray').start()
-            return False
-        closing['started'] = True
+        with closing_lock:
+            if closing['done']:
+                return True
+            if closing['started']:
+                return False
+            if not force and api._printing:  # 打印预览开着（2026-11-02 用户：预览铺满窗口，想关它时常点到这个 ×）：只关掉打印预览
+                threading.Thread(target=api.close_print_preview, daemon=True, name='close-print').start()
+                return False
+            if not force and tray.icon and close_to_tray():
+                threading.Thread(target=to_tray, daemon=True, name='to-tray').start()
+                return False
+            closing['started'] = True
         log.info('收到关闭请求，先保存字幕和播放进度')
 
         def notify():
@@ -286,13 +362,28 @@ def main():
             except Exception:
                 log.exception('通知界面保存时出错')
 
+        def _force_exit():
+            try:
+                from core import store
+                store.wait_idle(1.5)
+            except Exception:
+                pass
+            logging_shutdown()
+            os._exit(0)
+
         def finish():
             # 通知界面保存放在另一个线程：evaluate_js 会一直等界面回答，界面卡死时（2026-10-19）这里永远等下去，点关闭没反应
             threading.Thread(target=notify, daemon=True, name='close-notify').start()
             if not api._quit.wait(4):
                 log.warning('界面 4 秒内没有保存完，直接关闭')
-            closing['done'] = True
-            threading.Timer(3, lambda: os._exit(0)).start()  # 兜底：窗口关不掉（destroy 也卡住）时直接退出
+            try:
+                from core import store
+                store.wait_idle(2.0)
+            except Exception:
+                pass
+            with closing_lock:
+                closing['done'] = True
+            threading.Timer(3, _force_exit).start()  # 兜底：窗口关不掉（destroy 也卡住）时直接退出
             tray.stop()
             log.info('关闭窗口')
             try:
@@ -300,7 +391,7 @@ def main():
             except Exception:
                 log.exception('关闭窗口出错')
             time.sleep(2)
-            os._exit(0)
+            _force_exit()
         threading.Thread(target=finish, daemon=True, name='closing').start()
         return False
 

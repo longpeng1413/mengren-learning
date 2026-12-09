@@ -206,8 +206,9 @@ def cleanup(now=None):
 
 
 # ------------------------------------------------------------------ 识别 ----
-_rec = {'r': None, 'lang': '', 'used': 0.0}
+_rec = {'r': None, 'lang': '', 'used': 0.0, 'timer': None}
 _rec_lock = threading.Lock()
+_infer_lock = threading.Lock()  # 共享识别器推理互斥锁，防止 transcribe 与 split_point 并发互撞
 
 
 def _recognizer(model_dir: Path, language: str):
@@ -228,6 +229,9 @@ def _recognizer(model_dir: Path, language: str):
 
 def release():
     with _rec_lock:
+        if _rec.get('timer') is not None:
+            _rec['timer'].cancel()
+            _rec['timer'] = None
         if _rec['r'] is not None:
             _rec['r'] = None
             log.info('本机识别模型已从内存释放')
@@ -236,11 +240,18 @@ def release():
 def _idle_release():
     """整理完 3 分钟没再用就释放内存（一批课连着识别时不反复加载）。"""
     def check():
-        if _rec['r'] is not None and time.time() - _rec['used'] >= IDLE:
-            release()
-    t = threading.Timer(IDLE + 1, check)
-    t.daemon = True
-    t.start()
+        with _rec_lock:
+            if _rec['r'] is not None and time.time() - _rec['used'] >= IDLE:
+                _rec['r'] = None
+                _rec['timer'] = None
+                log.info('本机识别模型已从内存释放')
+    with _rec_lock:
+        if _rec.get('timer') is not None:
+            _rec['timer'].cancel()
+        t = threading.Timer(IDLE + 1, check)
+        t.daemon = True
+        _rec['timer'] = t
+        t.start()
 
 
 def _read_wav(path: Path):
@@ -319,15 +330,60 @@ def join_unfinished(sents):
     return out
 
 
+def _iter_wav_chunks(path: Path):
+    """分块流式读取 16k 单声道 WAV 并按静音切段，消除长音频整段读入 ~1GB 内存峰值。
+    产出 (start_sample, end_sample, gap_sec, float32_chunk, total_frames, is_last)。"""
+    import numpy as np
+    max_n = int(MAX_S * SR)
+    lo_n = int(LO_S * SR)
+    win_n = int(WIN * SR)
+    with wave.open(str(path), 'rb') as w:
+        if w.getframerate() != SR or w.getnchannels() != 1 or w.getsampwidth() != 2:
+            raise LocalAsrError('本机识别要 16k 单声道音频')
+        total = w.getnframes()
+        pos = 0
+        buf = np.empty(0, dtype=np.float32)
+        eof = False
+        while pos < total:
+            need = max_n - len(buf)
+            if need > 0 and not eof:
+                raw = w.readframes(need)
+                if raw:
+                    more = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                    buf = np.concatenate((buf, more)) if len(buf) else more
+                else:
+                    eof = True
+            if len(buf) == 0:
+                break
+            if pos + len(buf) >= total or len(buf) <= max_n and eof:
+                yield pos, pos + len(buf), 9.0, buf, total, True
+                break
+            seg = buf[lo_n:max_n]
+            k = len(seg) // win_n
+            energy = (seg[:k * win_n].reshape(k, win_n) ** 2).mean(axis=1)
+            i = int(energy.argmin())
+            quiet = min(max(float(energy[i]) * 4, 1e-7), float(np.percentile(energy, 20)) * 1.5)
+            left = right = i
+            while left > 0 and energy[left - 1] <= quiet:
+                left -= 1
+            while right < k - 1 and energy[right + 1] <= quiet:
+                right += 1
+            cut_rel = lo_n + ((left + right) // 2) * win_n + win_n // 2
+            gap = (right - left + 1) * WIN
+            chunk = buf[:cut_rel]
+            buf = buf[cut_rel:]
+            end = pos + cut_rel
+            yield pos, end, gap, chunk, total, (end >= total)
+            pos = end
+
+
 def transcribe(wav: Path, language='zh', cancel=None, progress=lambda f, m=None: None, on_cues=lambda cues: None, model_dir=None):
-    """识别 16k 单声道 wav，边识别边 on_cues(这批字幕)。返回全部字幕 [{start, end, text}]。"""
+    """识别 16k 单声道 wav（流式分块读取），边识别边 on_cues(这批字幕)。返回全部字幕 [{start, end, text}]。"""
     d = model_dir or find_model()
     if not d:
         raise LocalAsrError('本机识别模型还没有准备好')
-    x = _read_wav(wav)
     progress(0.0, '正在加载本机识别模型…')
     rec = _recognizer(d, language)
-    plan = chunks(x)
     out, held, held_kind = [], None, ''  # held：上一段最后一句，看下一段开头要不要接回去（gap = 切口停顿短；unfinished = 没说完）
 
     def emit(cues):
@@ -337,18 +393,21 @@ def transcribe(wav: Path, language='zh', cancel=None, progress=lambda f, m=None:
             out.extend(cues)
             on_cues(cues)
     try:
-        for k, (a, b, gap) in enumerate(plan):
+        idx = 0
+        for a, b, gap, seg, total, is_last in _iter_wav_chunks(wav):
+            idx += 1
             if cancel is not None and cancel.is_set():
                 raise Cancelled('已取消')
-            s = rec.create_stream()
-            s.accept_waveform(SR, x[a:b])
-            rec.decode_stream(s)
-            r = s.result
-            toks, ts = list(r.tokens), list(r.timestamps)
+            with _infer_lock:
+                s = rec.create_stream()
+                s.accept_waveform(SR, seg)
+                rec.decode_stream(s)
+                r = s.result
+                toks, ts, text = list(r.tokens), list(r.timestamps), r.text.strip()
             if toks and len(ts) == len(toks):
                 sents = _sentences(toks, ts, a / SR, b / SR)
             else:
-                sents = [[round(a / SR, 2), round(b / SR, 2), r.text.strip()]] if r.text.strip() else []
+                sents = [[round(a / SR, 2), round(b / SR, 2), text]] if text else []
             if held and sents and (held_kind == 'gap' or sents[0][0] - held[1] < JOIN_NEAR):
                 # 上一段的最后一句被切口切成了两半（或者没说完）：接回去
                 first = sents.pop(0)
@@ -359,18 +418,20 @@ def transcribe(wav: Path, language='zh', cancel=None, progress=lambda f, m=None:
                 emit([held])
             held, held_kind = None, ''
             sents = join_unfinished(sents)
-            if sents and k + 1 < len(plan):
+            if sents and not is_last:
                 last = sents[-1]
                 if gap < JOIN_GAP and not last[2].endswith(('？', '?', '！', '!')):
                     held, held_kind = sents.pop(), 'gap'
                 elif last[2].endswith('。') and last[2].rstrip('。').endswith(UNFINISHED):
                     held, held_kind = sents.pop(), 'unfinished'
             emit(sents)
-            progress((k + 1) / len(plan), f'本机识别中… {k + 1}/{len(plan)} 段')
+            frac = min(1.0, b / max(total, 1))
+            progress(frac, f'本机识别中… 第 {idx} 段（{int(frac * 100)}%）')
         if held:
             emit([held])
     finally:
-        _rec['used'] = time.time()
+        with _rec_lock:
+            _rec['used'] = time.time()
         _idle_release()
     return out
 
@@ -469,15 +530,18 @@ def split_point(media_path: str, start: float, end: float, before: str, after: s
     if d:
         try:
             rec = _recognizer(d, language)
-            s = rec.create_stream()
-            s.accept_waveform(SR, x)
-            rec.decode_stream(s)
-            hit = align_split(before, after, list(s.result.tokens), list(s.result.timestamps))
+            with _infer_lock:
+                s = rec.create_stream()
+                s.accept_waveform(SR, x)
+                rec.decode_stream(s)
+                toks, ts = list(s.result.tokens), list(s.result.timestamps)
+            hit = align_split(before, after, toks, ts)
         except Exception as e:  # 模型出问题不影响拆分，退回找停顿
             log.warning('拆分时重新识别失败：%s', e)
             hit = None
         finally:
-            _rec['used'] = time.time()
+            with _rec_lock:
+                _rec['used'] = time.time()
             _idle_release()
         if hit:
             p, q = hit

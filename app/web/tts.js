@@ -224,6 +224,7 @@ const TTS = (() => {
     speak();
   }
   async function speakOnline(seg, my) {
+    const key = cacheKey(seg.text);
     let url;
     try { url = await fetchAudio(seg.text); } catch (e) {
       if (my !== token || !s) return;
@@ -232,17 +233,30 @@ const TTS = (() => {
       return;
     }
     if (my !== token || !s) return;
+    s.playingKey = key;
     const a = new Audio(url);
     a.playbackRate = rate();
     s.audio = a; s.audioI = s.i;
     a.onended = () => { if (my === token) next(); };
     a.onerror = () => { if (my === token) next(); };
-    a.play().catch(() => {});
+    a.play().catch(err => {
+      if (my !== token || !s) return;
+      s.state = 'paused'; render();
+      toast('朗读播放失败：' + ((err && err.message) || err || '未知错误'), { error: true, ms: 8000 });
+    });
+  }
+  function cacheKey(text) {
+    const voice = engine() === 'edge' ? pref('tts_voice', '') : '', voiceEn = engine() === 'edge' ? pref('tts_voice_en', '') : '';
+    return engine() + '|' + voice + '|' + voiceEn + '|' + text;
   }
   function fetchAudio(text) {
     const voice = engine() === 'edge' ? pref('tts_voice', '') : '', voiceEn = engine() === 'edge' ? pref('tts_voice_en', '') : '';
     const key = engine() + '|' + voice + '|' + voiceEn + '|' + text;
-    if (cache.has(key)) return cache.get(key);
+    if (cache.has(key)) {
+      const hit = cache.get(key);
+      cache.delete(key); cache.set(key, hit);  // LRU：命中后移到末尾
+      return hit;
+    }
     const eng = engine();
     const job = (async () => {
       let last;
@@ -259,9 +273,14 @@ const TTS = (() => {
     })();
     cache.set(key, job);
     job.catch(() => cache.delete(key));
-    while (cache.size > CACHE_LIMIT) {  // 只留最近几句，旧的释放掉
-      const old = cache.keys().next().value, p = cache.get(old);
-      cache.delete(old); p.then(u => URL.revokeObjectURL(u)).catch(() => {});
+    while (cache.size > CACHE_LIMIT) {  // LRU 驱逐，绝不吊销当前正在播放的音频
+      let victim = null;
+      for (const k of cache.keys()) {
+        if (!s || s.playingKey !== k) { victim = k; break; }
+      }
+      if (!victim) break;
+      const p = cache.get(victim);
+      cache.delete(victim); p.then(u => URL.revokeObjectURL(u)).catch(() => {});
     }
     return job;
   }

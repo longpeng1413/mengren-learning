@@ -13,6 +13,8 @@ import time
 import uuid
 from pathlib import Path
 
+from . import store
+
 APP_NAME = '猛人学习'
 OLD_APP_NAME = '猛人字幕'  # 1.6 以前的名字
 _APPDATA = Path(os.environ.get('APPDATA') or Path.home())
@@ -197,7 +199,7 @@ DEFAULTS = {
 PROVIDER_NAMES = {'chatgpt': 'ChatGPT（官方登录）', 'codex': 'ChatGPT（旧登录方式）', 'claude': 'Claude', 'gemini': 'Gemini', 'deepseek': 'DeepSeek',
                   'ark': '豆包大模型（火山方舟）', 'siliconflow': '硅基流动', 'openai': 'OpenAI', 'doubao': '豆包语音（火山引擎）',
                   'local': '本机识别（免费）', 'youdao': '有道翻译'}
-_lock = threading.Lock()
+_lock = threading.RLock()
 
 
 def _merge(base, extra):
@@ -220,65 +222,71 @@ _log = logging.getLogger('mengren')
 SNAPSHOT_DIR = DATA_DIR / 'backups' / '数据'
 SNAPSHOT_KEEP = 30  # 每个文件留最近 30 天的每日快照
 
+SETTINGS_STORE = store.JsonStore(
+    lambda: SETTINGS_FILE, dict, backup=True,
+    snapshot_dir=lambda: SNAPSHOT_DIR, snapshot_keep=SNAPSHOT_KEEP,
+    indent=2, error_cls=DataError, lock_dir=lambda: DATA_DIR / 'locks',
+)
+POSITIONS_STORE = store.JsonStore(
+    lambda: POSITIONS_FILE, dict, backup=False,
+    indent=None, error_cls=DataError, lock_dir=lambda: DATA_DIR / 'locks',
+)
+TEACHERS_STORE = store.JsonStore(
+    lambda: TEACHERS_FILE, list, backup=True,
+    snapshot_dir=lambda: SNAPSHOT_DIR, snapshot_keep=SNAPSHOT_KEEP,
+    indent=2, error_cls=DataError, lock_dir=lambda: DATA_DIR / 'locks',
+)
+LIBRARY_STORE = store.JsonStore(
+    lambda: LIBRARY_FILE, dict, backup=True,
+    snapshot_dir=lambda: SNAPSHOT_DIR, snapshot_keep=SNAPSHOT_KEEP,
+    indent=2, error_cls=DataError, lock_dir=lambda: DATA_DIR / 'locks',
+)
+
+
+def _store_for(path):
+    p = Path(path)
+    if p == Path(SETTINGS_FILE):
+        return SETTINGS_STORE
+    if p == Path(POSITIONS_FILE):
+        return POSITIONS_STORE
+    if p == Path(TEACHERS_FILE):
+        return TEACHERS_STORE
+    if p == Path(LIBRARY_FILE):
+        return LIBRARY_STORE
+    return None
+
 
 def _read_json(path, default):
     """文件不存在才返回 default。读失败（被杀毒软件或另一个窗口占用、写到一半）先重试，再用上一版副本 .bak，
     都不行就报错，绝不悄悄当成空的。"""
-    path = Path(path)
-    bak = path.with_name(path.name + '.bak')
-    if not path.exists():
-        if bak.exists():
-            _log.warning('%s 不见了，改用上一版副本', path.name)
-            path = bak
-        else:
-            return default
-    err = None
-    for i in range(8):
-        try:
-            return json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, ValueError) as e:
-            err = e
-            time.sleep(0.15 * (i + 1))
-    _log.warning('读不出 %s：%r，改用上一版副本', path.name, err)
-    try:
-        return json.loads(bak.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        pass
-    raise DataError(f'读不出「{path.name}」（{err}）。请关闭其他打开的猛人学习后重试；数据没有丢，每日备份在 {SNAPSHOT_DIR}')
+    st = _store_for(path)
+    if st is not None:
+        return st.read()
+    return store.JsonStore(
+        Path(path), lambda: copy.deepcopy(default), backup=True,
+        snapshot_dir=lambda: SNAPSHOT_DIR, snapshot_keep=SNAPSHOT_KEEP,
+        error_cls=DataError, lock_dir=lambda: DATA_DIR / 'locks',
+    ).read()
 
 
 def _snapshot(path: Path):
     """每天第一次写某个文件前，把旧内容另存一份快照。"""
-    try:
-        SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
-        dest = SNAPSHOT_DIR / f'{path.stem}-{time.strftime("%Y%m%d")}{path.suffix}'
-        if not dest.exists():
-            shutil.copy2(path, dest)
-            for old in sorted(SNAPSHOT_DIR.glob(f'{path.stem}-*{path.suffix}'))[:-SNAPSHOT_KEEP]:
-                old.unlink(missing_ok=True)
-    except OSError:
-        _log.warning('保存 %s 的每日快照失败', path.name, exc_info=True)
+    SETTINGS_STORE._snapshot(Path(path))
 
 
 def _write_json(path, data, indent=2):
-    """先写临时文件再替换；替换前把上一版留成 .bak，并留每日快照。被占用时重试。"""
+    """先写唯一临时文件再原子替换；替换前把上一版留成 .bak，并留每日快照。被占用时重试。"""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    path = Path(path)
-    tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=indent), encoding='utf-8')
-    if path.exists() and path != POSITIONS_FILE:  # 播放进度写得很频繁，不留副本
-        _snapshot(path)
-        try:
-            shutil.copy2(path, path.with_name(path.name + '.bak'))
-        except OSError:
-            pass
-    for i in range(8):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            time.sleep(0.15 * (i + 1))
-    os.replace(tmp, path)
+    p = Path(path)
+    st = _store_for(p)
+    if st is not None:
+        st.write(data)
+        return
+    store.JsonStore(
+        p, dict, backup=(p != POSITIONS_FILE),
+        snapshot_dir=lambda: SNAPSHOT_DIR, snapshot_keep=SNAPSHOT_KEEP,
+        indent=indent, error_cls=DataError, lock_dir=lambda: DATA_DIR / 'locks',
+    ).write(data)
 
 
 TEXT_AREAS = ('course_library', 'book_library', 'teacher_list', 'summary', 'course_chat',
@@ -295,18 +303,16 @@ def text_styles(settings: dict) -> dict:
 
 
 def load() -> dict:
-    with _lock:
-        settings = _merge(DEFAULTS, _read_json(SETTINGS_FILE, {}))
-        settings['text_styles'] = text_styles(settings)
-        return settings
+    settings = _merge(DEFAULTS, SETTINGS_STORE.read())
+    settings['text_styles'] = text_styles(settings)
+    return settings
 
 
 def save(settings: dict) -> None:
     """保存整份设置。只想改几项请用 update()。
     保险：传进来的设置里没有的项，从现有文件补回（两层），防止只存一项就把密钥、登录、Obsidian 位置全部冲掉。"""
-    with _lock:
+    def _apply(cur):
         out = copy.deepcopy(settings)
-        cur = _read_json(SETTINGS_FILE, {})
         if isinstance(cur, dict):
             for k, v in cur.items():
                 if k not in out:
@@ -314,7 +320,8 @@ def save(settings: dict) -> None:
                 elif isinstance(v, dict) and isinstance(out[k], dict):
                     for kk, vv in v.items():
                         out[k].setdefault(kk, vv)
-        _write_json(SETTINGS_FILE, out)
+        return out
+    SETTINGS_STORE.mutate(_apply)
 
 
 def mask(key: str) -> str:
@@ -372,38 +379,55 @@ def _drop_spent(p, old):
 
 def update(patch: dict) -> dict:
     """合并界面提交的设置。密钥字段：None 表示清除，空字符串或掩码表示不变。登录凭证不能从界面改。"""
-    current = load()
-    for name, p in (patch.get('providers') or {}).items():
-        if name not in current['providers'] or not isinstance(p, dict):
-            continue
-        old = copy.deepcopy(current['providers'][name])
-        for k, v in p.items():
-            if k in ('has_key', 'oauth', 'account') or k not in DEFAULTS['providers'][name]:
+    def _apply(raw):
+        current = _merge(DEFAULTS, raw if isinstance(raw, dict) else {})
+        current['text_styles'] = text_styles(current)
+        for name, p in (patch.get('providers') or {}).items():
+            if name not in current['providers'] or not isinstance(p, dict):
                 continue
-            if k == 'more_keys':
-                current['providers'][name][k] = _merge_more_keys(old.get(k), v)
+            old = copy.deepcopy(current['providers'][name])
+            for k, v in p.items():
+                if k in ('has_key', 'oauth', 'account') or k not in DEFAULTS['providers'][name]:
+                    continue
+                if k == 'more_keys':
+                    current['providers'][name][k] = _merge_more_keys(old.get(k), v)
+                    continue
+                if k in SECRETS:
+                    if v is None:
+                        current['providers'][name][k] = ''
+                    elif isinstance(v, str) and v.strip() and not v.startswith('••••'):
+                        current['providers'][name][k] = v.strip()
+                    continue
+                current['providers'][name][k] = v.strip() if isinstance(v, str) else v
+            if name == 'doubao' and 'spent' not in p:
+                _drop_spent(current['providers'][name], old)
+        for k, v in patch.items():
+            if k == 'providers' or k not in DEFAULTS:
                 continue
-            if k in SECRETS:
-                if v is None:
-                    current['providers'][name][k] = ''
-                elif isinstance(v, str) and v.strip() and not v.startswith('••••'):
-                    current['providers'][name][k] = v.strip()
-                continue
-            current['providers'][name][k] = v.strip() if isinstance(v, str) else v
-        if name == 'doubao' and 'spent' not in p:
-            _drop_spent(current['providers'][name], old)
-    for k, v in patch.items():
-        if k == 'providers' or k not in DEFAULTS:
-            continue
-        current[k] = _merge(current[k] if k == 'text_styles' else DEFAULTS[k], v) if isinstance(DEFAULTS[k], dict) else v
-    save(current)
-    return current
+            current[k] = _merge(current[k] if k == 'text_styles' else DEFAULTS[k], v) if isinstance(DEFAULTS[k], dict) else v
+        return current
+    return SETTINGS_STORE.mutate(_apply)
 
 
 def set_oauth(name: str, oauth: dict) -> None:
-    s = load()
-    s['providers'][name]['oauth'] = oauth or {}
-    save(s)
+    def _apply(raw):
+        s = _merge(DEFAULTS, raw if isinstance(raw, dict) else {})
+        s['text_styles'] = text_styles(s)
+        s['providers'][name]['oauth'] = oauth or {}
+        return s
+    SETTINGS_STORE.mutate(_apply)
+
+
+def update_doubao_spent(key: str, day: str) -> None:
+    """原子记录豆包某账号某模型额度已用完。"""
+    def _apply(raw):
+        s = _merge(DEFAULTS, raw if isinstance(raw, dict) else {})
+        s['text_styles'] = text_styles(s)
+        spent = dict(s['providers']['doubao'].get('spent') or {})
+        spent[key] = day
+        s['providers']['doubao']['spent'] = spent
+        return s
+    SETTINGS_STORE.mutate(_apply)
 
 
 def task_ai(settings: dict, task: str):
@@ -492,16 +516,19 @@ def migrate() -> list:
 
 
 def add_recent(path: str, title: str) -> None:
-    s = load()
-    items = [r for r in s.get('recent', []) if r.get('path') != path]
-    items.insert(0, {'path': path, 'title': title})
-    s['recent'] = items[:15]
-    save(s)
+    def _apply(raw):
+        s = _merge(DEFAULTS, raw if isinstance(raw, dict) else {})
+        s['text_styles'] = text_styles(s)
+        items = [r for r in s.get('recent', []) if r.get('path') != path]
+        items.insert(0, {'path': path, 'title': title})
+        s['recent'] = items[:15]
+        return s
+    SETTINGS_STORE.mutate(_apply)
 
 
 # ------------------------------------------------------------------ 播放进度 ----
 def get_positions() -> dict:
-    data = _read_json(POSITIONS_FILE, {})
+    data = POSITIONS_STORE.read()
     return data if isinstance(data, dict) else {}
 
 
@@ -514,12 +541,13 @@ def get_position(path: str) -> float:
 
 def set_position(path: str, t: float, duration: float = 0) -> None:
     """记住每个视频播放到哪里（最多记 2000 个）。"""
-    with _lock:
-        data = get_positions()
+    def _apply(raw):
+        data = raw if isinstance(raw, dict) else {}
         data[os.path.abspath(path).lower()] = {'t': round(max(0.0, t), 2), 'd': round(duration or 0, 1), 'at': int(time.time())}
         if len(data) > 2000:
             data = dict(sorted(data.items(), key=lambda kv: kv[1].get('at', 0))[-2000:])
-        _write_json(POSITIONS_FILE, data, indent=None)
+        return data
+    POSITIONS_STORE.mutate(_apply)
 
 
 def move_paths(old: str, new: str) -> None:
@@ -534,8 +562,9 @@ def move_paths(old: str, new: str) -> None:
         if pl.startswith(ol.rstrip('\\/') + os.sep):
             return n + os.path.abspath(p)[len(o):]
         return None
-    with _lock:
-        data = get_positions()
+
+    def _move_pos(raw):
+        data = raw if isinstance(raw, dict) else {}
         changed = {}
         for k, v in list(data.items()):
             m = moved(k)
@@ -544,23 +573,31 @@ def move_paths(old: str, new: str) -> None:
                 del data[k]
         if changed:
             data.update(changed)
-            _write_json(POSITIONS_FILE, data, indent=None)
-    s = load()
-    items = s.get('recent', [])
-    if any(moved(r.get('path') or '') for r in items):
-        update({'recent': [dict(r, path=moved(r.get('path') or '') or r.get('path')) for r in items]})
+        return data
+    POSITIONS_STORE.mutate(_move_pos)
+
+    def _move_recent(raw):
+        s = _merge(DEFAULTS, raw if isinstance(raw, dict) else {})
+        s['text_styles'] = text_styles(s)
+        items = s.get('recent', [])
+        if any(moved(r.get('path') or '') for r in items):
+            s['recent'] = [dict(r, path=moved(r.get('path') or '') or r.get('path')) for r in items]
+        return s
+    SETTINGS_STORE.mutate(_move_recent)
 
 
 # ------------------------------------------------------------------ 老师档案 ----
 def load_teachers() -> list:
-    data = _read_json(TEACHERS_FILE, [])
+    data = TEACHERS_STORE.read()
     return [t for t in data if isinstance(t, dict) and t.get('id')] if isinstance(data, list) else []
 
 
 def save_teacher(t: dict) -> dict:
-    with _lock:
-        items = load_teachers()
-        t = {
+    saved = {}
+
+    def _apply(raw):
+        items = [x for x in raw if isinstance(x, dict) and x.get('id')] if isinstance(raw, list) else []
+        rec = {
             'id': t.get('id') or uuid.uuid4().hex[:10],
             'name': str(t.get('name') or '').strip() or '未命名老师',
             'about': str(t.get('about') or '').strip(),
@@ -572,15 +609,19 @@ def save_teacher(t: dict) -> dict:
             'terms_file': str(t.get('terms_file') or '').strip(),
             'display': str(t.get('display') or '').strip(),
         }
-        items = [x for x in items if x['id'] != t['id']] + [t]
+        saved.update(rec)
+        items = [x for x in items if x['id'] != rec['id']] + [rec]
         items.sort(key=lambda x: x['name'])
-        _write_json(TEACHERS_FILE, items)
-        return t
+        return items
+    TEACHERS_STORE.mutate(_apply)
+    return saved
 
 
 def delete_teacher(tid: str) -> None:
-    with _lock:
-        _write_json(TEACHERS_FILE, [x for x in load_teachers() if x['id'] != tid])
+    def _apply(raw):
+        items = [x for x in raw if isinstance(x, dict) and x.get('id')] if isinstance(raw, list) else []
+        return [x for x in items if x['id'] != tid]
+    TEACHERS_STORE.mutate(_apply)
 
 
 def get_teacher(tid: str, resolve=True):
@@ -621,7 +662,7 @@ def resolve_teacher(t: dict) -> dict:
 
 # ------------------------------------------------------------------ 媒体库 ----
 def load_library() -> dict:
-    data = _read_json(LIBRARY_FILE, {})
+    data = LIBRARY_STORE.read()
     if not isinstance(data, dict):
         data = {}
     data.setdefault('folders', [])
@@ -630,5 +671,14 @@ def load_library() -> dict:
 
 
 def save_library(data: dict) -> None:
-    with _lock:
-        _write_json(LIBRARY_FILE, data)
+    LIBRARY_STORE.write(data)
+
+
+def mutate_library(fn):
+    """原子读-改-写 library.json。"""
+    def _wrap(raw):
+        data = raw if isinstance(raw, dict) else {}
+        data.setdefault('folders', [])
+        data.setdefault('files', [])
+        return fn(data)
+    return LIBRARY_STORE.mutate(_wrap)

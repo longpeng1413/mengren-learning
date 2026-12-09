@@ -520,19 +520,35 @@ class Api:
         return {'edge': [{'id': v, 'name': n} for v, n in tts.EDGE_VOICES], 'edge_en': [{'id': v, 'name': n} for v, n in tts.EDGE_EN_VOICES]}
 
     def do_dropped(self, b):
-        """从资源管理器拖进来的文件：界面先把文件交给浏览器内核（FilesDropped，pywebview 记下完整路径），再按文件名来取。"""
+        """从资源管理器拖进来的文件：界面先把文件交给浏览器内核（FilesDropped，pywebview 记下完整路径），再按文件名来取。
+        多文件拖拽时只消费本次匹配到的条目，不提前 clear() 丢弃尚未消费的文件。"""
         from webview.dom import _dnd_state
         names = [str(x) for x in b.get('names') or []]
         end = time.time() + 2
+        hits = []
         while True:
-            hit = next((p for n in names for (base, p) in list(_dnd_state['paths']) if base == n), None)
-            if hit or time.time() > end:
+            cur = list(_dnd_state['paths'])
+            if names:
+                for n in names:
+                    for item in cur:
+                        if item[0] == n and item not in hits:
+                            hits.append(item)
+                            break
+            if hits or time.time() > end:
                 break
             time.sleep(0.05)
-        _dnd_state['paths'].clear()  # 用过就清掉，不攒着
+        for item in hits:
+            try:
+                _dnd_state['paths'].remove(item)
+            except ValueError:
+                pass
+        if len(_dnd_state['paths']) > 100:
+            del _dnd_state['paths'][:-50]
+        paths = [p for _, p in hits]
+        hit = paths[0] if paths else ''
         if hit:
             log.info('拖入文件：%s', hit)
-        return {'path': hit or ''}
+        return {'path': hit, 'paths': paths}
 
     def do_doc(self, b):
         """重新读取字幕文件（整理完一步后界面用）。"""

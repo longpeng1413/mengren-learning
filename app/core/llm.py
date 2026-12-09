@@ -148,24 +148,43 @@ def _sse_lines(r):
                     continue
 
 
-def _post_stream(url, name, settings, **kw):
-    """带重试的流式请求：只在还没收到内容时重试。"""
+_http_session = requests.Session()
+
+
+def _post_stream(url, name, settings, cancel=None, **kw):
+    """带重试的流式请求：只在还没收到内容时重试；复用 Session 并在异常分支关闭响应。"""
     last = None
     for attempt in range(3):
+        if cancel is not None and cancel.is_set():
+            raise LlmError('已取消')
         try:
-            r = requests.post(url, stream=True, timeout=(20, 300), proxies=_proxies(settings, name), **kw)
+            r = _http_session.post(url, stream=True, timeout=(20, 300), proxies=_proxies(settings, name), **kw)
         except requests.RequestException as e:
             last = str(e)[:200]
-            time.sleep(2 ** attempt)
+            if cancel is not None and cancel.wait(2 ** attempt):
+                raise LlmError('已取消')
+            elif cancel is None:
+                time.sleep(2 ** attempt)
             continue
         if r.status_code == 429 and re.search(QUOTA_RE, r.text, re.I):
-            _raise_for(r, name)  # 额度用完：重试也没用
+            try:
+                _raise_for(r, name)  # 额度用完：重试也没用
+            finally:
+                r.close()
         if r.status_code in (429, 500, 502, 503, 504, 529) and attempt < 2:
             last = f'HTTP {r.status_code}'
             r.close()
-            time.sleep(2 ** attempt + 1)
+            wait_s = 2 ** attempt + 1
+            if cancel is not None and cancel.wait(wait_s):
+                raise LlmError('已取消')
+            elif cancel is None:
+                time.sleep(wait_s)
             continue
-        _raise_for(r, name)
+        try:
+            _raise_for(r, name)
+        except Exception:
+            r.close()
+            raise
         return r
     raise LlmError(f'连接{PROVIDER_NAMES[name]}失败：{last}')
 
@@ -285,7 +304,7 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
             body['reasoning_effort'] = effort
         if name in ('openai', 'deepseek'):
             body['stream_options'] = {'include_usage': True}  # 最后一包带用量
-        with _post_stream(p['base_url'].rstrip('/') + '/chat/completions', name, settings, json=body,
+        with _post_stream(p['base_url'].rstrip('/') + '/chat/completions', name, settings, cancel=cancel, json=body,
                           headers={'Authorization': 'Bearer ' + p['key']}) as r:
             for d in _sse_lines(r):
                 if cancel is not None and cancel.is_set():
@@ -306,7 +325,7 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
         except chatgpt_auth.AuthError as e:
             raise LlmError(str(e))
         headers = dict(chatgpt_auth.headers(o), **{'Content-Type': 'application/json', 'Accept': 'text/event-stream'})
-        with _post_stream(chatgpt_auth.RESOURCE + '/responses', name, settings, json=_responses_body(model, messages, effort),
+        with _post_stream(chatgpt_auth.RESOURCE + '/responses', name, settings, cancel=cancel, json=_responses_body(model, messages, effort),
                           headers=headers) as r:
             yield from _responses_stream(r, settings, name, cancel, True)
         return
@@ -317,7 +336,7 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
         except codex_auth.AuthError as e:
             raise LlmError(str(e))
         headers = dict(codex_auth.headers(o), **{'Content-Type': 'application/json', 'Accept': 'text/event-stream'})
-        with _post_stream(codex_auth.BASE + '/responses', name, settings, json=_responses_body(model, messages, effort),
+        with _post_stream(codex_auth.BASE + '/responses', name, settings, cancel=cancel, json=_responses_body(model, messages, effort),
                           headers=headers) as r:
             yield from _responses_stream(r, settings, name, cancel, False)
         return
@@ -367,7 +386,7 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
         if json_mode:
             body['generationConfig'] = {'responseMimeType': 'application/json'}
         url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse'
-        with _post_stream(url, name, settings, json=body, headers={'x-goog-api-key': p['key']}) as r:
+        with _post_stream(url, name, settings, cancel=cancel, json=body, headers={'x-goog-api-key': p['key']}) as r:
             for d in _sse_lines(r):
                 if cancel is not None and cancel.is_set():
                     return
@@ -379,8 +398,8 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
     raise LlmError('未知的 AI 服务：' + name)
 
 
-def complete(settings, name, messages, json_mode=False):
-    return ''.join(stream(settings, name, messages, json_mode=json_mode))
+def complete(settings, name, messages, json_mode=False, cancel=None):
+    return ''.join(stream(settings, name, messages, cancel=cancel, json_mode=json_mode))
 
 
 def list_models(settings, name):
@@ -694,20 +713,31 @@ def known_terms(teacher):
     return known, wrongs
 
 
-def suggest_terms(settings, name, doc, teacher):
+def suggest_terms(settings, name, doc, teacher, cancel=None):
     """返回 {'terms': [{term, t, quote}], 'errors': [{wrong, right, t, quote}]}，已去掉术语表里有的。"""
-    data = _json_from(complete(settings, name, terms_messages(doc, teacher), json_mode=True)) or {}
+    raw = complete(settings, name, terms_messages(doc, teacher), json_mode=True,
+                   **({'cancel': cancel} if cancel is not None else {}))
+    try:
+        data = _json_from(raw)
+    except ValueError:
+        raise LlmError('找新术语返回格式不对，请重试或换一个 AI 服务')
+    if not isinstance(data, dict):
+        raise LlmError('找新术语返回格式不对，请重试或换一个 AI 服务')
     known, wrongs = known_terms(teacher)
     terms, errors, seen = [], [], set()
     for x in data.get('新术语') or []:
-        w = str((x or {}).get('术语') or '').strip().strip('「」“”"')
+        if not isinstance(x, dict):
+            continue
+        w = str(x.get('术语') or '').strip().strip('「」“”"')
         if w and len(w) <= 20 and w not in known and w not in seen:
             seen.add(w)
             terms.append({'term': w, 't': _secs(x.get('时间')), 'quote': str(x.get('原话') or '').strip()[:60]})
     pairs = set()
     for x in data.get('识别错误') or []:
-        a = str((x or {}).get('错写') or '').strip().strip('「」“”"')
-        b = str((x or {}).get('正确') or '').strip().strip('「」“”"')
+        if not isinstance(x, dict):
+            continue
+        a = str(x.get('错写') or '').strip().strip('「」“”"')
+        b = str(x.get('正确') or '').strip().strip('「」“”"')
         if a and b and a != b and len(a) <= 20 and len(b) <= 20 and a not in wrongs and (a, b) not in pairs:
             pairs.add((a, b))
             errors.append({'wrong': a, 'right': b, 't': _secs(x.get('时间')), 'quote': str(x.get('原话') or '').strip()[:60]})
@@ -837,23 +867,68 @@ def review_summary(settings, name, doc, teacher, summary):
 
 
 def _json_from(raw):
-    raw = re.sub(r'^\s*```(?:json)?|```\s*$', '', raw.strip()).strip()
-    i, j = raw.find('{'), raw.rfind('}')
-    return json.loads(raw[i:j + 1] if i >= 0 and j > i else raw)
+    text = str(raw or '').strip()
+    if not text:
+        raise ValueError('empty json')
+    dec = json.JSONDecoder()
+    # 优先提取 fenced JSON 代码块
+    for m in re.finditer(r'```(?:json)?\s*([\s\S]*?)```', text, re.I):
+        block = m.group(1).strip()
+        if not block:
+            continue
+        try:
+            return json.loads(block)
+        except ValueError:
+            for ch in ('{', '['):
+                idx = block.find(ch)
+                if idx >= 0:
+                    try:
+                        obj, _ = dec.raw_decode(block, idx)
+                        return obj
+                    except ValueError:
+                        pass
+    # 再尝试直接解码或从首个 { / [ 做 raw_decode
+    cleaned = re.sub(r'^\s*```(?:json)?|```\s*$', '', text).strip()
+    try:
+        return json.loads(cleaned)
+    except ValueError:
+        pass
+    starts = sorted(i for i in (cleaned.find('{'), cleaned.find('[')) if i >= 0)
+    for idx in starts:
+        try:
+            obj, _ = dec.raw_decode(cleaned, idx)
+            return obj
+        except ValueError:
+            continue
+    i, j = cleaned.find('{'), cleaned.rfind('}')
+    return json.loads(cleaned[i:j + 1] if i >= 0 and j > i else cleaned)
 
 
 def _batches(items, size, workers, work, cancel, progress, on_part, label):
+    from concurrent.futures import FIRST_COMPLETED, wait
     batches = [items[i:i + size] for i in range(0, len(items), size)]
+    if not batches:
+        return
     done = 0
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(work, b) for b in batches]
-        for f in futures:
-            part = f.result()
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futures = [pool.submit(work, b) for b in batches]
+    pending = set(futures)
+    try:
+        while pending:
             if cancel.is_set():
                 return
-            on_part(part)
-            done += 1
-            progress(done / len(batches), f'{label}… {done}/{len(batches)} 批')
+            finished, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+            for f in finished:
+                part = f.result()
+                if cancel.is_set():
+                    return
+                on_part(part)
+                done += 1
+                progress(done / len(batches), f'{label}… {done}/{len(batches)} 批')
+    finally:
+        for f in pending:
+            f.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 # ------------------------------------------------------------------ 翻译 ----

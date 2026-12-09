@@ -39,6 +39,7 @@ function parseTs(str) {
   return parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : parts[0] * 60 + parts[1];
 }
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const cssEsc = s => (window.CSS && CSS.escape) ? CSS.escape(String(s ?? '')) : String(s ?? '').replace(/["\\]/g, '\\$&');
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const mb = n => n >= 1024 ** 3 ? (n / 1024 ** 3).toFixed(1) + ' GB' : (n / 1024 ** 2).toFixed(0) + ' MB';
 
@@ -69,15 +70,22 @@ window.addEventListener('unhandledrejection', e => logToFile('error', '未处理
    每条重点旁边的小工具靠它只改那几行。代码块换成占位时补上同样多的空行，行号才对得上 */
 function md(src, opts = {}) {
   const blocks = [];
-  src = String(src || '').replace(/```[\w-]*\n?([\s\S]*?)```/g, (all, c) => { blocks.push(c); return `\u0000${blocks.length - 1}\u0000` + '\n'.repeat((all.match(/\n/g) || []).length); });
+  src = String(src || '').replace(/```[\w-]*\n?([\s\S]*?)```/g, (all, c) => { blocks.push(c); return `\u0000MRB${blocks.length - 1}\u0000` + '\n'.repeat((all.match(/\n/g) || []).length); });
   const L = (a, b) => opts.lines ? ` data-l="${a}-${b ?? a}"` : '';
-  const inline = t => esc(t)
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
-    .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<i>$2</i>')
-    .replace(/\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?/g, (m, ts) => {
-      const t = parseTs(ts); return t == null ? m : `<a class="tslink" data-t="${t}">[${ts}]</a>`;
+  const inline = t => {
+    const codes = [];
+    let s = esc(t).replace(/`([^`]+)`/g, (_, c) => { codes.push(c); return `\u0000MRC${codes.length - 1}\u0000`; });
+    s = s
+      .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+      .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<i>$2</i>')
+      .replace(/\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?/g, (m, ts) => {
+        const sec = parseTs(ts); return sec == null ? m : `<a class="tslink" data-t="${sec}">[${ts}]</a>`;
+      });
+    return s.replace(/\u0000MRC(\d+)\u0000/g, (m, k) => {
+      const idx = +k;
+      return idx >= 0 && idx < codes.length ? `<code>${codes[idx]}</code>` : m;
     });
+  };
   const out = []; let list = null, para = [], paraL = 0, table = null, tableL = 0;
   const flushPara = () => { if (para.length) { out.push(`<p${L(paraL, paraL + para.length - 1)}>` + para.map(inline).join('<br>') + '</p>'); para = []; } };
   const cells = line => line.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
@@ -108,10 +116,13 @@ function md(src, opts = {}) {
     if (table && /^\s*\|/.test(line)) { table.push(cells(line)); continue; }
     if (table) flushTable();
     if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|?\s*:?-{2,}/.test(lines[li + 1] || '')) { flushPara(); flushList(); table = [cells(line)]; tableL = li; li++; continue; }
-    if (/^\u0000\d+\u0000$/.test(line.trim())) {
-      flushPara(); flushList();
-      const k = +line.trim().slice(1, -1), n = (blocks[k].match(/\n/g) || []).length;
-      out.push(`<pre${L(li, li + n + 1)}><code>${esc(blocks[k])}</code></pre>`);
+    if ((m = line.trim().match(/^\u0000MRB(\d+)\u0000$/))) {
+      const k = +m[1];
+      if (k >= 0 && k < blocks.length) {
+        flushPara(); flushList();
+        const n = (blocks[k].match(/\n/g) || []).length;
+        out.push(`<pre${L(li, li + n + 1)}><code>${esc(blocks[k])}</code></pre>`);
+      }
     }
     else if ((m = line.trim().match(/^!\[\[\s*原书图示\s*第\s*(\d{1,4})\s*页\s*([^@\]]*?)\s*(?:@\s*([\d.\s,，]+))?\s*\]\]$/))) {  // 书的整理笔记里的原书图示：软件里直接显示（hydrateBookFigs）
       flushPara(); flushList();
@@ -440,7 +451,8 @@ function itemHTML(it, depth = 0, parent = '') {
     ${pct ? `<div class="lib-prog"><i style="width:${pct.toFixed(1)}%"></i></div>` : ''}</div>`;
 }
 /* 左上角「书籍」只列书和文档，「课程」只列音视频（2026-10-29）；文件夹里没有这一类的不显示（空文件夹、找不到的文件夹两边都显示） */
-const BOOK_FILE_RE = /\.(pdf|docx?|epub|mobi|azw3?|pptx?|txt|md)$/i;
+const BOOK_EXTS = ['pdf', 'docx', 'doc', 'epub', 'mobi', 'azw3', 'azw', 'pptx', 'ppt', 'txt', 'md'];
+const BOOK_FILE_RE = new RegExp(`\\.(${BOOK_EXTS.join('|')})$`, 'i');
 const libKind = () => (S.view === 'book' ? 'book' : 'media');
 const kindOf = it => it.kind || (BOOK_FILE_RE.test(it.path) ? 'book' : 'media');
 function kindCount(n) {
@@ -786,12 +798,17 @@ async function pickAndOpen() {
 }
 window.openPath = async function (path) {
   if (S.job && !(S.jobInfo && S.jobInfo.id === S.job && S.jobInfo.detachable)) return toast('这个任务做完前不能切换（只要几十秒），请稍等或点上方的「取消」', { error: true });
+  const seq = (S.openSeq = (S.openSeq || 0) + 1);
+  // 切课前只中止正在进行的 AI 对话（isChat），不误杀可后台继续的课程重点等 detachable 任务
+  if (S.chatAbort && S.chatAbort.isChat) { try { S.chatAbort.abort(); } catch (_) {} S.chatAbort = null; }
   // 左上角跟着打开的东西切：书 →「书籍」，音视频 →「课程」（在老师工作台里点出处、拖入文件等也一样）
   const want = BOOK_FILE_RE.test(path) ? 'book' : 'course';
   if (S.view !== want && typeof switchView === 'function') switchView(want);
   try {
     await flushSave();
+    if (seq !== S.openSeq) return;
     const d = await api('open', { path });
+    if (seq !== S.openSeq) return;
     if (S.job && S.jobInfo && S.jobInfo.path !== d.path) {  // 切到别的课：这个任务在后台接着做
       S.detached.set(S.job, S.jobInfo);
       if (S.jobInfo.label !== '正在准备播放…') toast(`《${S.jobInfo.title}》的「${S.jobInfo.label.replace(/[…\s]+$/, '').replace(/中$/, '')}」会在后台接着做，做完会提示你`, { ms: 7000 });
@@ -827,15 +844,18 @@ function setupPlayer(d) {
   $('#playerWrap').classList.toggle('audio', audio);
   $('#audioCover').hidden = !audio;
   $('#audioName').textContent = d.doc.title;
+  S.srcSeq = (S.srcSeq || 0) + 1;
   v.removeAttribute('src'); v.load();
   applyLayout();
   if (d.src) setSource(d.src);
 }
 function setSource(src) {
   const v = $('#video');
+  const seq = (S.srcSeq = (S.srcSeq || 0) + 1), path = S.path;
   S.resumePending = S.resumeAt > 3;
   v.src = src; v.playbackRate = +$('#speed').value;
   v.addEventListener('loadedmetadata', () => {
+    if (seq !== S.srcSeq || S.path !== path) return;
     const j = S.jumpTo;  // 从老师工作台的出处跳过来：直接跳到那一秒播放（mentor.js）
     if (j && S.path && j.path === S.path.toLowerCase()) {
       S.jumpTo = null; S.resumePending = false;
@@ -858,6 +878,7 @@ function setMode(mode) {
   $('#bookMain').hidden = mode !== 'book';
   if (mode === 'book') {  // 停掉视频，免得把视频的播放进度记到书上
     $('#stageMain').hidden = true;
+    S.srcSeq = (S.srcSeq || 0) + 1;
     const v = $('#video'); v.pause(); v.removeAttribute('src'); v.load();
   }
 }
@@ -884,9 +905,11 @@ function openBook(d) {
   if (d.viewer) { $('#bookPdf').hidden = false; $('#bookText').hidden = true; $('#bookPdf').src = d.viewer; }
   else {
     $('#bookPdf').hidden = true; $('#bookText').hidden = false; $('#bookText').innerHTML = '<div class="muted">正在读取…</div>';
-    api('book_pages', { path: d.path }).then(r => {
+    const bPath = d.path;
+    api('book_pages', { path: bPath }).then(r => {
+      if (S.mode !== 'book' || S.path !== bPath) return;
       $('#bookText').innerHTML = r.pages.map(p => `<div class="bpage" id="bp-${p.n}"><span class="bref">第 ${p.n} ${S.book.unit || '段'}</span>${esc(p.text)}${p.images.map(u => `<img src="${esc(u)}" alt="">`).join('')}</div>`).join('');
-    }).catch(fail);
+    }).catch(e => { if (S.path === bPath) fail(e); });
   }
   // 书籍信息平时收起（核对过就不用总看着）；刚打开还没整理、或者有要注意的（⚠）时展开
   $('#bkMetaBox').open = $('#bkInfo').textContent.includes('⚠') || !(d.doc.chapters || []).some(c => (c.md || '').trim());
@@ -914,8 +937,19 @@ function bookJump(n) {
   else { const el = $('#bp-' + n); if (el) el.scrollIntoView({ block: 'start' }); }
 }
 function bookMd(src) {
-  return md(src).replace(/PDF\s*第\s*(\d{1,4})(?:\s*[-–—]\s*\d{1,4})?\s*页/g, m => `<a class="pglink" data-n="${m.match(/\d+/)[0]}">${m}</a>`)
-    .replace(/(^|[^A-Za-z0-9_"=])P(\d{1,4})(?!\d)/g, (m, pre, p) => `${pre}<a class="pglink" data-p="${p}">P${p}</a>`);
+  const html = md(src);
+  let codeDepth = 0;
+  return html.split(/(<[^>]+>)/g).map(part => {
+    if (part.startsWith('<')) {
+      if (/^<(?:code|pre)\b/i.test(part)) codeDepth++;
+      else if (/^<\/(?:code|pre)\b/i.test(part)) codeDepth = Math.max(0, codeDepth - 1);
+      return part;
+    }
+    if (codeDepth > 0) return part;
+    return part
+      .replace(/PDF\s*第\s*(\d{1,4})(?:\s*[-–—]\s*\d{1,4})?\s*页/g, m => `<a class="pglink" data-n="${m.match(/\d+/)[0]}">${m}</a>`)
+      .replace(/(^|[^A-Za-z0-9_"=])P(\d{1,4})(?!\d)/g, (m, pre, p) => `${pre}<a class="pglink" data-p="${p}">P${p}</a>`);
+  }).join('');
 }
 function chapterState(c) {
   return (c.md || '').trim() ? '<span class="ch-state ok">✓ 已整理</span>' : '<span class="ch-state">未整理</span>';
@@ -1848,7 +1882,7 @@ async function runJob(id, label, { onItems, onDone, onError, onExtra, detachable
       else toast(`《${title}》：「${name}」在后台做完了，打开这节课就能看到`, { ms: 8000 });
       loadLibrary();
     }
-    return new Promise(() => {});  // 不回到调用方：后面的收尾是针对那节课的
+    return false;  // 正常 settle，避免永不结束的 Promise 导致调用方闭包泄漏
   }
   return ok;
 }
@@ -1875,7 +1909,8 @@ async function runSteps(steps, label, { opts = {}, redo, onItems, onStart } = {}
     onDone: job => { res.task = job.result.task; res.status = 'done'; },
     onError: job => { res.status = job.status; res.error = job.error || ''; },
   });
-  if (S.path === path) await reloadDoc();
+  if (S.path !== path) { res.status = 'detached'; return res; }
+  await reloadDoc();
   return res;
 }
 /* 后台写完字幕文件后重新读取（界面里还没保存的修改先保存；后台期间改过会先问） */
@@ -1902,7 +1937,7 @@ function usageText(task) {
   return `（AI 用量：${sum('calls')} 次，输入 ${w(sum('input'))}${cached ? `（其中缓存 ${w(cached)}）` : ''}、输出 ${w(sum('output'))} 词元）`;
 }
 function stepResult(res, name) {
-  if (res.status === 'cancelled') return null;  // runJob 已经提示「已取消」
+  if (res.status === 'detached' || res.status === 'cancelled') return null;  // 切走或已取消：不执行原课收尾
   if (res.status !== 'done' || !res.task) { fail(new Error(res.error || '没有完成')); return null; }
   const st = stageOf(res.task, name);
   if (st.status === 'cancelled') { toast('已取消'); return null; }
@@ -3062,6 +3097,7 @@ function sumAdd(l0, l1, kind) {
    2026-11-02 用户要求去掉「加一条」「缩进」「取消缩进」按钮、改成按键：Enter = 保存并在下面加一条（新的那一条什么都没写再按 Enter 就结束）；
    列表项里 Tab = 缩进、Shift+Tab = 取消缩进，编辑框不关、接着打字。init / caret：重新打开时接着用的文字和光标位置 */
 function openSumEditor(el, isNew, split, init, caret) {
+  const editPath = S.path, editDoc = S.doc;
   const [l0, l1] = el.dataset.l.split('-').map(Number), kind = sumKind(el), lines = sumLines();
   if (typeof TTS !== 'undefined') TTS.pauseSummaryEdit($('#summaryBox'));
   hideSumTools(); S.sumEditing = true;
@@ -3089,6 +3125,7 @@ function openSumEditor(el, isNew, split, init, caret) {
   ta.focus({ preventScroll: true }); ta.selectionStart = ta.selectionEnd = caret != null ? caret : split ? Math.floor(value.length / 2) : value.length;
   let done = false;
   const retab = dir => {  // Tab / Shift+Tab：先把打的字写进去（空的先放占位），缩进后在同一条上重新打开编辑框
+    if (S.path !== editPath || S.doc !== editDoc) { done = true; S.sumEditing = false; return; }
     done = true; S.sumEditing = false;
     const cur = sumLines(), m = cur[l0].match(ITEM_RE), text = ta.value.replace(/\s*\n\s*/g, ' ').trim(), pos = ta.selectionStart;
     cur[l0] = m[1] + m[2] + m[3] + (text || '…');
@@ -3105,6 +3142,7 @@ function openSumEditor(el, isNew, split, init, caret) {
   const finish = (save, cut, next) => {
     if (done) return; done = true;
     S.sumEditing = false;
+    if (S.path !== editPath || S.doc !== editDoc) return;  // 延迟 blur 触发前已切课，绝不写脏新课
     const v = cut != null ? ta.value.slice(0, cut) + '\n' + ta.value.slice(cut) : ta.value;
     const cur = sumLines();
     let rep;
@@ -3410,7 +3448,7 @@ function renderChat() {
 async function streamAI(body, onText) {
   const { job: id } = await api(body.api || 'chat', body);  // 书的 AI 对话走 book_chat
   let stopped = false;
-  S.chatAbort = { abort() { stopped = true; api('cancel', { id }).catch(() => {}); } };
+  S.chatAbort = { isChat: true, abort() { stopped = true; api('cancel', { id }).catch(() => {}); } };
   let text = '', since = 0;
   try {
     for (;;) {
@@ -3441,6 +3479,7 @@ async function doSummary() {
       onStart: id => { S.chatAbort = { abort() { api('cancel', { id }).catch(() => {}); } }; },
     });
   } catch (e) { fail(e); return false; } finally { S.chatAbort = null; }
+  if (res.status === 'detached') return false;
   renderDoc();
   const out = stepResult(res, 'summary');
   if (!out) return false;
@@ -3454,23 +3493,31 @@ async function doSummary() {
 async function sendChat(q) {
   q = (q || '').trim(); if (!q || !S.doc) return;
   if (S.chatAbort) return;
-  S.doc.chat = S.doc.chat || [];
-  S.doc.chat.push({ role: 'user', content: q });
+  const chatPath = S.path, chatDoc = S.doc;
+  chatDoc.chat = chatDoc.chat || [];
+  chatDoc.chat.push({ role: 'user', content: q });
   $('#chatInput').value = '';
   renderChat();
   const box = $('#chatBox');
   box.insertAdjacentHTML('beforeend', `<div class="msg assistant"><div class="bubble md typing"></div></div>`);
   const bubble = box.lastElementChild.firstElementChild;
   $('#btnSend').textContent = '停止';
+  const sameLesson = () => S.path === chatPath && S.doc === chatDoc;
   try {
-    const text = await streamAI({ mode: 'chat', doc: S.doc, messages: S.doc.chat }, t => { bubble.innerHTML = md(t); box.scrollTop = box.scrollHeight; });
-    S.doc.chat.push({ role: 'assistant', content: text.trim() });
+    const text = await streamAI({ mode: 'chat', doc: chatDoc, messages: chatDoc.chat }, t => {
+      if (!sameLesson()) return;
+      bubble.innerHTML = md(t); box.scrollTop = box.scrollHeight;
+    });
+    if (!sameLesson()) return;
+    chatDoc.chat.push({ role: 'assistant', content: text.trim() });
   } catch (e) {
-    if (e.name === 'AbortError') { const t = bubble.innerText.trim(); if (t) S.doc.chat.push({ role: 'assistant', content: t + '（已停止）' }); }
-    else { fail(e); S.doc.chat.pop(); $('#chatInput').value = q; }
+    if (!sameLesson()) return;
+    if (e.name === 'AbortError') { const t = bubble.innerText.trim(); if (t) chatDoc.chat.push({ role: 'assistant', content: t + '（已停止）' }); }
+    else { fail(e); chatDoc.chat.pop(); $('#chatInput').value = q; }
+  } finally {
+    if (!S.chatAbort) $('#btnSend').textContent = '发送';
   }
-  $('#btnSend').textContent = '发送';
-  renderChat(); markDirty();
+  if (sameLesson()) { renderChat(); markDirty(); }
 }
 
 /* ------------------------------------------------------------- 搜索 ---- */
@@ -3971,9 +4018,23 @@ function dragger(el, axis, onMove, onEnd) {
     try { el.setPointerCapture(e.pointerId); } catch (_) { /* 模拟事件没有真实指针 */ }
     el.classList.add('dragging');
     document.body.classList.add(axis === 'x' ? 'dragging-col' : 'dragging-row');
+    let ended = false;
     const move = ev => onMove(ev);
-    const up = () => { el.removeEventListener('pointermove', move); el.classList.remove('dragging'); document.body.classList.remove('dragging-col', 'dragging-row'); onEnd(); };
-    el.addEventListener('pointermove', move); el.addEventListener('pointerup', up, { once: true });
+    const cleanup = () => {
+      if (ended) return;
+      ended = true;
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', cleanup);
+      el.removeEventListener('pointercancel', cleanup);
+      el.removeEventListener('lostpointercapture', cleanup);
+      el.classList.remove('dragging');
+      document.body.classList.remove('dragging-col', 'dragging-row');
+      onEnd();
+    };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', cleanup);
+    el.addEventListener('pointercancel', cleanup);
+    el.addEventListener('lostpointercapture', cleanup);
   });
 }
 
@@ -4239,7 +4300,7 @@ function bind() {
   $$('input[name=dbAuth]').forEach(r => r.onchange = refreshDoubaoFields);
   $$('[data-clear]').forEach(b => b.onclick = () => { const el = $(`[data-k="${b.dataset.clear}"]`); el.value = ''; el.dataset.cleared = '1'; el.placeholder = '保存后清除'; });
   $('#setCancel').onclick = () => $('#dlgSettings').close();
-  $('#dlgSettings').addEventListener('close', () => { clearInterval(codexPoll); applyLook(); });
+  $('#dlgSettings').addEventListener('close', () => { clearInterval(codexPoll); clearInterval(chatgptPoll); applyLook(); });
   $('#setSave').onclick = () => saveSettings(true);
   $('#resetTemplate').onclick = () => { $('#summaryTemplate').value = S.defaultTemplate; };
   $$('[data-dir]').forEach(b => b.onclick = () => api('open_dir', { which: b.dataset.dir }).catch(fail));
@@ -4311,7 +4372,7 @@ function bind() {
       e.stopPropagation();
       const fig = b.closest('.shot-fig'), t = +fig.dataset.ft;
       openSizeMenu(b, { w: ((S.doc.fig_edits || {})[String(t)] || {}).w, cur: (fig.querySelector('img') || fig).clientWidth, all: sizeAllShots,
-        set: w => { setFigEdit(t, 'w', w); $$(`#summaryBox .shot-fig[data-ft="${t}"]`).forEach(f => f.style.maxWidth = w ? w + 'px' : ''); } });
+        set: w => { setFigEdit(t, 'w', w); $$(`#summaryBox .shot-fig[data-ft="${cssEsc(t)}"]`).forEach(f => f.style.maxWidth = w ? w + 'px' : ''); } });
       return;
     }
     if (b) { if (!S.chatAbort) moveSumShot(+b.parentElement.dataset.n, b.dataset.sf); return; }
@@ -4397,19 +4458,23 @@ function bind() {
 
   // 键盘
   document.addEventListener('keydown', e => {
-    if ($('#dlgShotEdit').open) return;  // 编辑截图开着：快捷键归它（shotedit.js），不保存字幕、不播放视频
+    if (document.querySelector('dialog[open]')) return;  // 任何模态弹窗开着时，不让全局快捷键穿透
+    if (S.view === 'mentor') return;  // 老师工作台激活时，不遥控背后隐藏的视频和课程字幕
     const inField = e.target.closest('input, textarea, select, [contenteditable]');
     const ctrl = e.ctrlKey || e.metaKey;
     if (ctrl && e.key.toLowerCase() === 's') { e.preventDefault(); if (S.doc) { S.dirty = true; save(false); } return; }
     if (ctrl && e.key.toLowerCase() === 'o') { e.preventDefault(); pickAndOpen(); return; }
     if (!S.doc) return;
+    if (S.mode === 'book') return;  // 书籍模式下不触发视频播放/字幕跳转快捷键
     if (ctrl && e.key.toLowerCase() === 'k') { e.preventDefault(); v.paused ? v.play() : v.pause(); return; }
     if (ctrl && e.key === 'ArrowLeft') { e.preventDefault(); v.currentTime = Math.max(0, v.currentTime - 3); return; }
     if (ctrl && e.key === 'ArrowRight') { e.preventDefault(); v.currentTime += 3; return; }
     if (ctrl && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
       e.preventDefault();
-      const i = clamp(S.active + (e.key === 'ArrowUp' ? -1 : 1), 0, S.doc.segments.length - 1);
-      if (S.doc.segments[i]) { seek(S.doc.segments[i].start, !v.paused); S.loopIdx = i; const el = cueEl(i); if (el) el.scrollIntoView({ block: 'center' }); }
+      const segs = Array.isArray(S.doc.segments) ? S.doc.segments : [];
+      if (!segs.length) return;
+      const i = clamp(S.active + (e.key === 'ArrowUp' ? -1 : 1), 0, segs.length - 1);
+      if (segs[i]) { seek(segs[i].start, !v.paused); S.loopIdx = i; const el = cueEl(i); if (el) el.scrollIntoView({ block: 'center' }); }
       return;
     }
     if (ctrl && e.key.toLowerCase() === 'z' && !inField) {  // 撤销最后改的那一边：课程重点（S.sumUndo）还是字幕（S.undo）

@@ -10,6 +10,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import store
 from .config import DATA_DIR
 from .llm import fmt
 
@@ -48,23 +49,8 @@ def fallback(media_path: str) -> Path:
 @contextmanager
 def write_lock(media_path: str):
     """同一节课的字幕文件同时只让一个程序写：界面和命令行（Agent）可能同时在改同一节课。"""
-    d = DATA_DIR / 'locks'
-    d.mkdir(parents=True, exist_ok=True)
-    f = open(d / f'{media_key(media_path)}.lock', 'a+b')
-    locked = False
-    try:
-        if os.name == 'nt':
-            import msvcrt
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)  # 拿不到会重试约 10 秒，再不行报错
-            locked = True
+    with store.file_lock(DATA_DIR / 'locks' / f'{media_key(media_path)}.lock', timeout=30.0):
         yield
-    finally:
-        if locked:
-            import msvcrt
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-        f.close()
 
 
 def load(media_path: str):
@@ -200,9 +186,7 @@ def _write(path: Path, data: dict):
             shutil.copy2(path, path.with_name(path.name + '.bak'))
         except OSError:
             pass
-    tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
-    os.replace(tmp, path)
+    store.atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1))
 
 
 def save(media_path: str, doc: dict, base_rev=None) -> dict:
@@ -221,8 +205,9 @@ def save(media_path: str, doc: dict, base_rev=None) -> dict:
             data['summary_stale_dismissed_src'] = summary_basis(data['segments'])
         data['updated'] = time.strftime('%Y-%m-%d %H:%M:%S')
         data['rev'] = disk_rev + 1
+        old, new = old_sidecar(media_path), sidecar(media_path)
+        had_sidecar = new.exists() or old.exists()
         try:
-            old, new = old_sidecar(media_path), sidecar(media_path)
             if old.exists() and not new.exists():  # 改名前的字幕文件：先改成新名字，保存时照样留一份上一版
                 os.replace(old, new)
             _write(new, data)
@@ -233,6 +218,9 @@ def save(media_path: str, doc: dict, base_rev=None) -> dict:
                 except OSError:
                     pass
         except OSError:
+            if had_sidecar:
+                # 已有视频旁字幕文件时绝不能静默分裂写进 fallback，否则下次读取仍读旧 sidecar、新改动永久不可见
+                raise
             _write(fallback(media_path), data)
             where = fallback(media_path)
     return {'updated': data['updated'], 'rev': data['rev'], 'stored': str(where), 'stale': clip_stale(data),
@@ -803,7 +791,7 @@ def _small_copy(src: Path, dest: Path, crop=None):
     """插进笔记的图缩到 960 宽、压缩一些，让知识库尽量小；压缩失败就原样复制。crop：先裁出用户框的范围（media.norm_crop 过的）。"""
     try:
         from .media import crop_vf, run, tool
-        tmp = dest.with_name(dest.stem + '.part.jpg')
+        tmp = store.unique_temp(dest, '.part.jpg')
         vf = (crop_vf(crop) + ',' if crop else '') + "scale='min(960,iw)':-2"
         r = run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-vf', vf, '-q:v', '6', str(tmp)], timeout=60)
         if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
@@ -851,7 +839,7 @@ def _redraw_block(f, t, note_dir: Path, title):
     name = f'{safe_name(title)}__{fmt(t).replace(":", "-")}__AI辅助理解图.svg'
     dest = note_dir / 'image' / name
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(svg, encoding='utf-8')
+    store.atomic_write_text(dest, svg)
     return f'{head}\n![[image/{name}]]'
 
 
@@ -952,7 +940,7 @@ def clip(doc, vault: str, folder: str, teacher=None, series='', teacher_subfolde
         legacy = {x for x in ((teacher or {}).get('name'), (teacher or {}).get('display')) if x}
         text, moved = merge_note(path.read_text(encoding='utf-8', errors='replace'), text,
                                  ((doc.get('clip') or {}).get('tags') if isinstance(doc.get('clip'), dict) else None), legacy)
-    path.write_text(text, encoding='utf-8')
+    store.atomic_write_text(path, text)
     vault_name = Path(vault).name
     rel = path.relative_to(Path(vault)).as_posix()
     from urllib.parse import quote

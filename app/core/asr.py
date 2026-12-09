@@ -196,7 +196,8 @@ def openai_transcribe(settings, name, path: Path, language, cancel, prompt=''):
                 raise AsrError(f'{PROVIDER_NAMES[name]}额度不足或欠费：' + _error_detail(r))
             if r.status_code in (429, 500, 502, 503, 504) and attempt < RETRIES:
                 last = _error_detail(r)
-                time.sleep(_retry_wait(attempt, r.headers.get('Retry-After')))
+                if cancel.wait(_retry_wait(attempt, r.headers.get('Retry-After'))):
+                    raise Cancelled('已取消')
                 continue
             if r.status_code >= 400:
                 raise AsrError(f'{PROVIDER_NAMES[name]}识别失败（HTTP {r.status_code}）：' + _error_detail(r))
@@ -206,7 +207,8 @@ def openai_transcribe(settings, name, path: Path, language, cancel, prompt=''):
         except requests.RequestException as e:
             last = str(e)[:200]
             if attempt < RETRIES:
-                time.sleep(_retry_wait(attempt))
+                if cancel.wait(_retry_wait(attempt)):
+                    raise Cancelled('已取消')
                 continue
     raise AsrError(f'连接{PROVIDER_NAMES[name]}失败：' + (last or '未知错误'))
 
@@ -326,9 +328,7 @@ def mark_spent(settings, account, model):
     day = time.strftime('%Y-%m-%d')
     settings['providers']['doubao'].setdefault('spent', {})[key] = day  # 这次运行接下来的课也跳过
     try:
-        spent = dict(config.load()['providers']['doubao'].get('spent') or {})
-        spent[key] = day
-        config.update({'providers': {'doubao': {'spent': spent}}})
+        config.update_doubao_spent(key, day)
     except Exception:
         log.warning('记录豆包额度用完失败', exc_info=True)
 
@@ -363,7 +363,8 @@ def doubao_flash(settings, path: Path, language, cancel, context=''):
                 return '', None
             if (code.startswith('55') or r.status_code in (429, 500, 502, 503, 504)) and attempt < RETRIES:
                 last = f'{code} {msg}'
-                time.sleep(_retry_wait(attempt))
+                if cancel.wait(_retry_wait(attempt)):
+                    raise Cancelled('已取消')
                 continue
             doubao_check(code, msg or _error_detail(r))
             if r.status_code >= 400:
@@ -372,7 +373,8 @@ def doubao_flash(settings, path: Path, language, cancel, context=''):
         except requests.RequestException as e:
             last = str(e)[:200]
             if attempt < RETRIES:
-                time.sleep(_retry_wait(attempt))
+                if cancel.wait(_retry_wait(attempt)):
+                    raise Cancelled('已取消')
                 continue
     raise AsrError('连接豆包失败：' + (last or '未知错误'))
 
@@ -383,12 +385,18 @@ def _frame(msg_type, flags, serial, payload: bytes) -> bytes:
     return bytes([0x11, (msg_type << 4) | flags, (serial << 4) | 0x1, 0x00]) + struct.pack('>I', len(body)) + body
 
 
-def _parse_frame(raw: bytes):
+def _parse_frame(raw):
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 4:
+        raise AsrError('豆包流式识别返回了空帧或截断帧')
     header_size = (raw[0] & 0x0F) * 4
+    if header_size < 4 or len(raw) < header_size:
+        raise AsrError('豆包流式识别返回的帧头不完整')
     msg_type, flags = raw[1] >> 4, raw[1] & 0x0F
     compress = raw[2] & 0x0F
     pos = header_size
     if msg_type == 0x0F:
+        if len(raw) < pos + 8:
+            raise AsrError('豆包流式识别返回的错误帧不完整')
         code, size = struct.unpack('>II', raw[pos:pos + 8])
         msg = raw[pos + 8:pos + 8 + size]
         try:
@@ -398,15 +406,26 @@ def _parse_frame(raw: bytes):
         return 'error', flags, {'code': str(code), 'message': msg.decode('utf-8', 'replace')}
     if flags & 0x01:
         pos += 4  # sequence
+    if len(raw) < pos + 4:
+        raise AsrError('豆包流式识别返回的数据长度字段不完整')
     size = struct.unpack('>I', raw[pos:pos + 4])[0]
+    if len(raw) < pos + 4 + size:
+        raise AsrError('豆包流式识别返回的数据帧被截断')
     payload = raw[pos + 4:pos + 4 + size]
     if compress == 1:
-        payload = gzip.decompress(payload)
-    return 'response', flags, json.loads(payload.decode('utf-8') or '{}')
+        try:
+            payload = gzip.decompress(payload)
+        except OSError as e:
+            raise AsrError(f'豆包流式识别返回的数据解压失败：{e}')
+    try:
+        return 'response', flags, json.loads(payload.decode('utf-8') or '{}')
+    except ValueError as e:
+        raise AsrError(f'豆包流式识别返回的 JSON 无法解析：{e}')
 
 
 def doubao_stream(settings, wav: Path, start: float, end: float, language, cancel, context='', on_progress=None):
     """流式识别一段音频。on_progress(0~1)：这一段发送了多少。"""
+    import socket
     import websocket  # websocket-client
     p = settings['providers']['doubao']
     model = DOUBAO_MODELS[p['model']]
@@ -432,16 +451,35 @@ def doubao_stream(settings, wav: Path, start: float, end: float, language, cance
             if e.status_code in (401, 403):
                 raise doubao_denied(str(e), p['model'])
             last_err = str(e)[:200]
-            time.sleep(_retry_wait(attempt))
+            if cancel.wait(_retry_wait(attempt)):
+                raise Cancelled('已取消')
             continue
         except (OSError, websocket.WebSocketException) as e:
             last_err = str(e)[:200]
-            time.sleep(_retry_wait(attempt))
+            if cancel.wait(_retry_wait(attempt)):
+                raise Cancelled('已取消')
             continue
+        stop_send = threading.Event()
+        sender = None
+
+        def _recv_frame():
+            deadline = time.monotonic() + 60.0
+            while True:
+                if cancel.is_set():
+                    raise Cancelled('已取消')
+                try:
+                    return ws.recv()
+                except (websocket.WebSocketTimeoutException, socket.timeout):
+                    if time.monotonic() >= deadline:
+                        raise
+                    continue
+
         try:
+            if hasattr(ws, 'settimeout'):
+                ws.settimeout(2.0)  # 短超时轮询，确保 ws.recv() 及时响应取消
             latest = {}
             ws.send_binary(_frame(0x1, 0x0, 0x1, json.dumps(body).encode()))
-            kind, _, data = _parse_frame(ws.recv())
+            kind, _, data = _parse_frame(_recv_frame())
             if kind == 'error':
                 _stream_error(data['code'], data['message'])
             total = max(len(pcm), 1)
@@ -450,14 +488,15 @@ def doubao_stream(settings, wav: Path, start: float, end: float, language, cance
             def send():
                 try:
                     for i in range(0, total, step):
-                        if cancel.is_set():
+                        if cancel.is_set() or stop_send.is_set():
                             return
                         last = i + step >= len(pcm)
                         ws.send_binary(_frame(0x2, 0x2 if last else 0x0, 0x0, pcm[i:i + step]))
                         if on_progress:
                             on_progress(min(1.0, (i + step) / total))
                         if not last:
-                            time.sleep(packet_seconds / speed)
+                            if stop_send.wait(packet_seconds / speed) or cancel.is_set():
+                                return
                 except (OSError, websocket.WebSocketException):
                     pass  # 连接断了，接收那边会报错并重试
             sender = threading.Thread(target=send, daemon=True, name='doubao-send')
@@ -465,7 +504,7 @@ def doubao_stream(settings, wav: Path, start: float, end: float, language, cance
             while True:
                 if cancel.is_set():
                     raise Cancelled('已取消')
-                kind, flags, data = _parse_frame(ws.recv())
+                kind, flags, data = _parse_frame(_recv_frame())
                 if kind == 'error':
                     _stream_error(data['code'], data['message'])
                 if data.get('result'):
@@ -484,13 +523,17 @@ def doubao_stream(settings, wav: Path, start: float, end: float, language, cance
         except (OSError, websocket.WebSocketException) as e:
             last_err = str(e)[:200]
             if attempt < RETRIES:
-                time.sleep(_retry_wait(attempt))
+                if cancel.wait(_retry_wait(attempt)):
+                    raise Cancelled('已取消')
                 continue
         finally:
+            stop_send.set()
             try:
                 ws.close()
             except Exception:
                 pass
+            if sender is not None and sender.is_alive():
+                sender.join(timeout=2.0)
     raise AsrError('连接豆包流式识别失败：' + (last_err or '未知错误'))
 
 
@@ -518,14 +561,16 @@ def doubao_task(settings, mp3: Path, language, cancel, context=''):
                               proxies=proxies_for(settings, 'doubao'))
         except requests.RequestException as e:
             last = str(e)[:200]
-            time.sleep(_retry_wait(attempt))
+            if cancel.wait(_retry_wait(attempt)):
+                raise Cancelled('已取消')
             continue
         code, msg = r.headers.get('X-Api-Status-Code', ''), r.headers.get('X-Api-Message', '')
         if r.status_code in (401, 403):
             raise doubao_denied(msg or _error_detail(r), p['model'])
         if (code.startswith('55') or r.status_code in (429, 500, 502, 503, 504)) and attempt < RETRIES:
             last = f'{code} {msg}'
-            time.sleep(_retry_wait(attempt))
+            if cancel.wait(_retry_wait(attempt)):
+                raise Cancelled('已取消')
             continue
         doubao_check(code, msg or r.text[:200])
         if r.status_code >= 400:
@@ -535,10 +580,8 @@ def doubao_task(settings, mp3: Path, language, cancel, context=''):
         raise AsrError('连接豆包失败：' + (last or '未知错误'))
     started, wait, errors = time.time(), 3, 0
     while True:
-        for _ in range(int(wait * 10)):
-            if cancel.is_set():
-                raise Cancelled('已取消')
-            time.sleep(0.1)
+        if cancel.wait(wait):
+            raise Cancelled('已取消')
         wait = min(10, wait * 1.5)
         try:
             r = requests.post(base + model['query'], json={}, headers=doubao_headers(p, model['resource'], task_id, sequence=False),
@@ -549,12 +592,26 @@ def doubao_task(settings, mp3: Path, language, cancel, context=''):
                 raise AsrError('查询豆包识别结果失败：' + str(e)[:200])
             continue
         code, msg = r.headers.get('X-Api-Status-Code', ''), r.headers.get('X-Api-Message', '')
+        if r.status_code in (401, 403):
+            raise doubao_denied(msg or _error_detail(r), p['model'])
         if code == DOUBAO_OK:
             return doubao_utterances(r.json())
         if code == DOUBAO_SILENT:
             return '', None
-        if code not in (DOUBAO_RUNNING, DOUBAO_QUEUED):
+        if code in (DOUBAO_RUNNING, DOUBAO_QUEUED):
+            errors = 0
+        else:
             doubao_check(code, msg or r.text[:200])
+            if r.status_code >= 500 or r.status_code == 429:
+                errors += 1
+                if errors > RETRIES:
+                    raise AsrError(f'查询豆包识别结果失败（HTTP {r.status_code}）：' + _error_detail(r))
+            elif r.status_code >= 400:
+                raise AsrError(f'查询豆包识别结果失败（HTTP {r.status_code}）：' + _error_detail(r))
+            elif not code:
+                errors += 1
+                if errors > RETRIES:
+                    raise AsrError('查询豆包识别结果失败：服务端未返回状态码')
         if time.time() - started > 3 * 3600:
             raise AsrError('豆包 3 小时还没识别完，请稍后重新生成字幕')
 
@@ -601,6 +658,21 @@ class _Stop:
 
     def set(self):
         self.own.set()
+
+    def wait(self, timeout=None):
+        if self.is_set():
+            return True
+        if timeout is None:
+            while not self.is_set():
+                self.own.wait(0.2)
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while not self.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            self.own.wait(min(left, 0.2))
+        return True
 
 
 def recognise(media_path, duration, provider, language, settings, cancel, progress, on_cues, teacher=None, title=''):

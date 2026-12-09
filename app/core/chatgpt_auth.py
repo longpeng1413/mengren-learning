@@ -13,7 +13,6 @@
 import base64
 import hashlib
 import json
-import os
 import secrets
 import threading
 import time
@@ -70,24 +69,10 @@ def host_id() -> str:
 
 @contextmanager
 def _refresh_lock():
-    """跨进程的续期锁（界面、命令行同时用时排队）。"""
-    d = config.DATA_DIR / 'locks'
-    d.mkdir(parents=True, exist_ok=True)
-    f = open(d / 'chatgpt-login.lock', 'a+b')
-    locked = False
-    try:
-        if os.name == 'nt':
-            import msvcrt
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
-            locked = True
+    """跨进程的续期锁（循环 LK_NBLCK + 65 秒超时，根治 Windows LK_LOCK 10 秒硬崩溃）。"""
+    from . import store
+    with store.file_lock(config.DATA_DIR / 'locks' / 'chatgpt-login.lock', timeout=65.0):
         yield
-    finally:
-        if locked:
-            import msvcrt
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-        f.close()
 
 
 def _creds(tok: dict, base: dict, client_id: str) -> dict:
@@ -164,39 +149,18 @@ _current = None
 _lock = threading.Lock()
 
 
-def _free_port() -> int:
-    import socket
-    for port in (1455, 0):
-        s = socket.socket()
-        try:
-            s.bind(('127.0.0.1', port))
-            return s.getsockname()[1]
-        except OSError:
-            continue
-        finally:
-            s.close()
-    raise AuthError('找不到可用的本机端口，请稍后重试')
-
-
 def start() -> str:
     """打开浏览器授权页，同时在本机端口等回调。返回授权网址。"""
     global _current
-    with _lock:
-        if _current and _current.server:
-            try:
-                _current.server.server_close()
-            except OSError:
-                pass
-        old = config.load()['providers']['chatgpt'].get('oauth') or {}
-        login = _Login(_free_port(), old.get('client_id', ''))
-        _current = login
+    holder = [None]
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
         def do_GET(self):
-            if not self.path.startswith('/auth/callback'):
+            login = holder[0]
+            if not self.path.startswith('/auth/callback') or login is None:
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -210,14 +174,35 @@ def start() -> str:
             self.end_headers()
             self.wfile.write(body)
 
-    port = int(urlparse(login.redirect).port)
-    login.server = HTTPServer(('127.0.0.1', port), Handler)
-    login.server.timeout = 1
+    with _lock:
+        if _current and _current.server:
+            try:
+                _current.server.server_close()
+            except OSError:
+                pass
+        server = None
+        for port in (1455, 0):
+            try:
+                server = HTTPServer(('127.0.0.1', port), Handler)
+                break
+            except OSError:
+                continue
+        if server is None:
+            raise AuthError('找不到可用的本机端口，请稍后重试')
+        server.timeout = 1
+        old = config.load()['providers']['chatgpt'].get('oauth') or {}
+        login = _Login(server.server_address[1], old.get('client_id', ''))
+        login.server = server
+        holder[0] = login
+        _current = login
 
     def serve():
         deadline = time.time() + 600
         while time.time() < deadline and not (login.code or login.error) and _current is login:
-            login.server.handle_request()
+            try:
+                login.server.handle_request()
+            except OSError:
+                break
         try:
             login.server.server_close()
         except OSError:
@@ -229,23 +214,24 @@ def start() -> str:
 
 def finish(pasted_url: str = '') -> dict:
     """检查授权是否完成。pasted_url：用户从浏览器地址栏复制的回调网址。返回 {'status': 'waiting'|'done', ...}。"""
-    login = _current
-    if not login:
-        raise AuthError('请先点击「登录」')
-    if pasted_url and not login.accept(pasted_url.strip()):
-        raise AuthError('这个网址里没有授权结果。请复制授权完成后浏览器地址栏里以 http://127.0.0.1 开头的完整网址')
-    if login.error:
-        raise AuthError(login.error)
-    if not login.code:
-        return {'status': 'waiting'}
-    if not login.done:
-        tok = _post_token({'grant_type': 'authorization_code', 'client_id': login.client_id, 'code': login.code,
-                           'code_verifier': login.verifier, 'redirect_uri': login.redirect, 'resource': RESOURCE})
-        if not tok.get('refresh_token'):
-            raise AuthError('OpenAI 没有返回登录凭证')
-        with _refresh_lock():
-            config.set_oauth('chatgpt', _creds(tok, {}, login.client_id))
-        login.done = True
+    with _lock:
+        login = _current
+        if not login:
+            raise AuthError('请先点击「登录」')
+        if pasted_url and not login.accept(pasted_url.strip()):
+            raise AuthError('这个网址里没有授权结果。请复制授权完成后浏览器地址栏里以 http://127.0.0.1 开头的完整网址')
+        if login.error:
+            raise AuthError(login.error)
+        if not login.code:
+            return {'status': 'waiting'}
+        if not login.done:
+            tok = _post_token({'grant_type': 'authorization_code', 'client_id': login.client_id, 'code': login.code,
+                               'code_verifier': login.verifier, 'redirect_uri': login.redirect, 'resource': RESOURCE})
+            if not tok.get('refresh_token'):
+                raise AuthError('OpenAI 没有返回登录凭证')
+            with _refresh_lock():
+                config.set_oauth('chatgpt', _creds(tok, {}, login.client_id))
+            login.done = True
     o = config.load()['providers']['chatgpt']['oauth']
     return {'status': 'done', 'email': o.get('email', ''), 'plan': o.get('plan', '')}
 
