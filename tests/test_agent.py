@@ -1056,6 +1056,50 @@ except book.BookError as _be:
     _vd_cancelled = (_be.code == 'cancelled')
 check('book.verify_doubts：支持 cancel 立即抛 cancelled', _vd_cancelled and _verify_called[0] == 0)
 
+# 5. 通过 workflow.st_organize 真正测试：多章并行传 part_workers==1，且取消一章跳过 verify_doubts 不落盘半截笔记
+_pw_seen = []
+
+
+def _pw_org_ch(s, name, path, info, c, d, *a, **kw):
+    _pw_seen.append(kw.get('part_workers'))
+    return f'## 一、要点\n\n{c["title"]}并发'
+
+
+book.organize_chapter = _pw_org_ch
+book.verify_doubts = lambda s, n, path, info, c, md, *a, **k: (md, 0)
+try:
+    _tpw = wf.process(str(_cbook), steps=['organize'], redo=['organize'])
+finally:
+    book.organize_chapter = _orig_org_ch
+    book.verify_doubts = _orig_ver_d
+check('workflow.st_organize：多章并行时向 organize_chapter 传入 part_workers==1',
+      _tpw['status'] == 'completed' and len(_pw_seen) == 3 and all(x == 1 for x in _pw_seen), _pw_seen)
+
+docs.save(str(_cbook), _cdoc)  # 复位章节 md 为空
+_st_cancel_ev = threading.Event()
+_st_vd_calls = [0]
+_orig_call_comp_2 = llm._call_complete
+
+
+def _cancelling_st_call(settings, name, msgs, json_mode=False, cancel=None):
+    _st_cancel_ev.set()
+    return '## 半截未完成稿'
+
+
+book.organize_chapter = _REAL_ORG_CH
+book.verify_doubts = lambda *a, **k: (_st_vd_calls.__setitem__(0, _st_vd_calls[0] + 1), ('', 0))[1]
+llm._call_complete = _cancelling_st_call
+try:
+    _tc_cancel = wf.process(str(_cbook), steps=['organize'], redo=['organize'], cancel=_st_cancel_ev)
+    _after_cancel_chs = docs.load(str(_cbook))['chapters']
+finally:
+    llm._call_complete = _orig_call_comp_2
+    book.organize_chapter = _orig_org_ch
+    book.verify_doubts = _orig_ver_d
+check('workflow.st_organize：取消一章后跳过 verify_doubts 且不落盘半截笔记',
+      _tc_cancel['status'] == 'cancelled' and _st_vd_calls[0] == 0 and not (_after_cancel_chs[0].get('md') or '').strip(),
+      (_tc_cancel['status'], _st_vd_calls[0], _after_cancel_chs[0]))
+
 from core import index as _idx_cleanup  # noqa: E402
 _idx_cleanup.close_all()
 

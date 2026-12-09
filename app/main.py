@@ -16,7 +16,10 @@ if len(sys.argv) >= 2 and sys.argv[1] == '--ocr-worker':  # 截图认字的小�
         for a in sys.argv[2:]:
             if a.startswith('--idle='):
                 try:
-                    idle = max(0.1, float(a.split('=', 1)[1]))
+                    import math
+                    v = float(a.split('=', 1)[1])
+                    if math.isfinite(v):
+                        idle = max(0.1, v)
                 except ValueError:
                     pass
         sys.exit(ppocr.serve(idle_timeout=idle))
@@ -412,27 +415,11 @@ def main():
             except Exception:
                 log.exception('通知界面保存时出错')
 
-        def _force_exit():
+        def _hard_exit():
             try:
-                config.flush_positions()
+                logging_shutdown()
             except Exception:
                 pass
-            try:
-                from core import ppocr
-                ppocr.shutdown()
-            except Exception:
-                pass
-            try:
-                from core import store
-                store.wait_idle(1.5)
-            except Exception:
-                pass
-            try:
-                from core import index
-                index.close_all()
-            except Exception:
-                pass
-            logging_shutdown()
             os._exit(0)
 
         def finish():
@@ -440,6 +427,10 @@ def main():
             threading.Thread(target=notify, daemon=True, name='close-notify').start()
             if not api._quit.wait(4):
                 log.warning('界面 4 秒内没有保存完，直接关闭')
+            # 启动纯硬超时兜底：防止任意后台清理函数阻塞导致软件关不掉
+            t8 = threading.Timer(8, _hard_exit)
+            t8.daemon = True
+            t8.start()
             try:
                 config.flush_positions()
             except Exception:
@@ -461,7 +452,9 @@ def main():
                 pass
             with closing_lock:
                 closing['done'] = True
-            threading.Timer(3, _force_exit).start()  # 兜底：窗口关不掉（destroy 也卡住）时直接退出
+            t3 = threading.Timer(3, _hard_exit)  # 兜底：窗口关不掉（destroy 也卡住）时直接退出
+            t3.daemon = True
+            t3.start()
             tray.stop()
             log.info('关闭窗口')
             try:
@@ -469,7 +462,7 @@ def main():
             except Exception:
                 log.exception('关闭窗口出错')
             time.sleep(2)
-            _force_exit()
+            _hard_exit()
         threading.Thread(target=finish, daemon=True, name='closing').start()
         return False
 

@@ -2812,12 +2812,17 @@ _bnd_segs = [
 ]
 _bnd_wins = retriever.build_windows('S99', _bnd_segs, window_sec=45.0, step_sec=30.0)
 _tok_short = retriever.tokenize('market analysis', terms={'ma'})
-check('retriever：跨 45s 边界不丢句、英文段间补空格不粘连、纯英文短术语 ma 不误匹配 market',
+_pa_hits = retriever.rank('price action', [
+    {'id': 1, 'text': 'today we discuss price and other action items separately'},
+    {'id': 2, 'text': 'this lesson teaches Price Action setup in detail'},
+], lambda x: x['text'], 1, terms={'price action'})
+check('retriever：跨 45s 边界不丢句、英文段间补空格不粘连、多词英文术语 price action 命中且 ma 不误匹配 market',
       len(_bnd_wins) == 2
       and _bnd_wins[0]['text'] == 'Hello world.'
       and _bnd_wins[1]['text'] == 'Middle lost check. Final word.'
-      and 'ma' not in _tok_short and 'market' in _tok_short,
-      (_bnd_wins, _tok_short))
+      and 'ma' not in _tok_short and 'market' in _tok_short
+      and _pa_hits and _pa_hits[0]['id'] == 2,
+      (_bnd_wins, _tok_short, _pa_hits))
 
 _ocr_book_p = TMP / '《重跑OCR刷新》作者.pdf'
 _ocr_book_p.write_bytes(b'%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n')
@@ -2865,6 +2870,61 @@ for _t in _idx_threads:
     _t.join(2.0)
 check('index.py：多线程并发 close_all() 后旧线程平滑重建连接无异常', not _idx_errs, _idx_errs)
 
+# (4b) index.py：并发写(upsert_media_batch) + load_all_media + reset() 压测无 AB-BA 死锁
+_rst_errs = []
+_rst_stop = threading.Event()
+
+
+def _rst_writer(w_id):
+    try:
+        cnt = 0
+        while not _rst_stop.is_set():
+            cnt += 1
+            _idx_conc.upsert_media_batch([{
+                'path_key': f'rk_{w_id}_{cnt % 5}',
+                'media_path': f'C:/fake/rst_{w_id}.mp4',
+                'sidecar_path': '',
+                'sidecar_mtime_ns': cnt,
+                'sidecar_size': 20,
+                'status_json': '{}',
+            }])
+            _idx_conc.load_all_media()
+    except Exception as ex:  # noqa: BLE001
+        _rst_errs.append(repr(ex))
+
+
+def _rst_resetter():
+    try:
+        while not _rst_stop.is_set():
+            _idx_conc.reset()
+            time.sleep(0.015)
+    except Exception as ex:  # noqa: BLE001
+        _rst_errs.append(repr(ex))
+
+
+_rst_threads = [threading.Thread(target=_rst_writer, args=(i,)) for i in range(3)] + [threading.Thread(target=_rst_resetter)]
+for _t in _rst_threads:
+    _t.start()
+time.sleep(0.4)
+_rst_stop.set()
+_all_joined = True
+for _t in _rst_threads:
+    _t.join(5.0)
+    if _t.is_alive():
+        _all_joined = False
+_idx_conc.upsert_media_batch([{
+    'path_key': _idx_conc._key('C:/fake/rst_after.mp4'),
+    'media_path': 'C:/fake/rst_after.mp4',
+    'sidecar_path': '',
+    'sidecar_mtime_ns': 1,
+    'sidecar_size': 1,
+    'status_json': '{"ok":1}',
+}])
+_after_row = _idx_conc.get_media('C:/fake/rst_after.mp4')
+check('index.py：并发写与 reset() 压测 5 秒内全部完成无 AB-BA 死锁且库可读写',
+      _all_joined and not _rst_errs and _after_row is not None and _after_row['status_json'] == '{"ok":1}',
+      (_all_joined, _rst_errs, _after_row))
+
 # (5) events.py：bgqueue.changed 合并时直接覆盖而非拼接 items
 _bg_ev_calls = []
 
@@ -2899,31 +2959,124 @@ check('tasks.classify：MediaError/AuthError/BookError/OcrError 分类正确不�
       and _c_ocr_c[:2] == ('cancelled', False),
       (_c_ff, _c_ff_plain, _c_auth_net, _c_codex_net, _c_book_c, _c_ocr_c))
 
-# (7) llm.py：Claude 缓存 token 计入总输入 + cache_control + Gemini 分页与排序
-_cl_sink = []
+# (7) llm.py：Claude cache_control + final.usage 缓存 token + OpenAI 不泄漏 _cache_split + Gemini 排序分页
+_cl_captured = []
+_cl_stream_sink = []
+
+
+class _FakeClaudeClient:
+    def __init__(self, *a, **kw):
+        self.messages = self
+        self.beta = self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def stream(self, **kw):
+        _cl_captured.append(kw)
+        class _S:
+            text_stream = iter(['{"译文": {"0": "你好"}}'])
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def get_final_message(self):
+                u = type('U', (), {'input_tokens': 50, 'cache_creation_input_tokens': 300, 'cache_read_input_tokens': 650, 'output_tokens': 40})()
+                return type('M', (), {'usage': u, 'stop_reason': 'end_turn'})()
+        return _S()
+
+
+_fake_anth_mod = type(sys)('anthropic')
+_fake_anth_mod.Anthropic = _FakeClaudeClient
+_fake_anth_mod.DefaultHttpxClient = lambda **kw: None
+_fake_anth_mod.AuthenticationError = type('AuthenticationError', (Exception,), {})
+_fake_anth_mod.PermissionDeniedError = type('PermissionDeniedError', (Exception,), {})
+_fake_anth_mod.NotFoundError = type('NotFoundError', (Exception,), {})
+_fake_anth_mod.RateLimitError = type('RateLimitError', (Exception,), {})
+_fake_anth_mod.APIStatusError = type('APIStatusError', (Exception,), {})
+_fake_anth_mod.APIConnectionError = type('APIConnectionError', (Exception,), {})
+_orig_anth_mod = sys.modules.get('anthropic')
+sys.modules['anthropic'] = _fake_anth_mod
 _cl_cfg = copy.deepcopy(config.load())
-_cl_cfg['_usage'] = _cl_sink
-_llm._record_usage(_cl_cfg, 'claude', {'input_tokens': 50, 'cache_creation_input_tokens': 300, 'cache_read_input_tokens': 650, 'output_tokens': 40})
-_tr_prefix_sample = _llm._batch_prefix('课', {'name': '师', 'terms': 'Alpha'})
-_tr_user_sample = _tr_prefix_sample + '---\n请翻译'
-check('llm._record_usage：Claude 缓存创建与命中 token 计入总输入',
-      len(_cl_sink) == 1 and _cl_sink[0]['input'] == 1000 and _cl_sink[0]['cached'] == 650, _cl_sink)
+_cl_cfg['providers']['claude']['key'] = 'sk-ant-fake-test-key-123456'
+_cl_cfg['providers']['claude']['chat_model'] = 'claude-sonnet-4'
+_cl_cfg['_usage'] = _cl_stream_sink
+try:
+    _tr_res_cl = _llm.translate_batch(_cl_cfg, 'claude', [(0, 'Hello')], '测试课', {'name': '师', 'terms': 'Alpha'})
+finally:
+    if _orig_anth_mod is None:
+        sys.modules.pop('anthropic', None)
+    else:
+        sys.modules['anthropic'] = _orig_anth_mod
+
+_cl_msg_blocks = _cl_captured[0]['messages'][0]['content'] if _cl_captured else []
+check('llm(claude)：translate_batch 注入 cache_control 且 final.usage 缓存 token 计入总输入',
+      _tr_res_cl == {0: '你好'}
+      and isinstance(_cl_msg_blocks, list)
+      and _cl_msg_blocks[0].get('cache_control') == {'type': 'ephemeral'}
+      and len(_cl_stream_sink) == 1
+      and _cl_stream_sink[0]['input'] == 1000
+      and _cl_stream_sink[0]['cached'] == 650,
+      (_cl_captured, _cl_stream_sink))
+
+_oai_bodies = []
+_oai_sink = []
+_orig_post_stream = _llm._post_stream
+
+
+def _fake_oai_post(url, name, settings, **kw):
+    _oai_bodies.append(kw.get('json'))
+    lines = [
+        'data: ' + json.dumps({'choices': [{'delta': {'content': '{"译文": {"0": "嗨"}}'}}], 'usage': {'prompt_tokens': 120, 'completion_tokens': 15}}),
+        'data: ' + json.dumps({'choices': [], 'usage': {}}),  # 空 usage 绝不能覆盖前面的有效 usage
+        'data: [DONE]',
+    ]
+    class _Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def iter_lines(self, decode_unicode=True): return iter(lines)
+    return _Resp()
+
+
+_llm._post_stream = _fake_oai_post
+_oai_cfg = copy.deepcopy(config.load())
+_oai_cfg['providers']['openai']['key'] = 'sk-fake-openai-123456'
+_oai_cfg['_usage'] = _oai_sink
+try:
+    _llm.translate_batch(_oai_cfg, 'openai', [(0, 'Hi')], '测试课', {'name': '师', 'terms': 'Alpha'})
+finally:
+    _llm._post_stream = _orig_post_stream
+check('llm(openai)：请求体不泄漏 _cache_split 且流式空 usage 不覆盖有效用量',
+      len(_oai_bodies) == 1
+      and all('_cache_split' not in m for m in _oai_bodies[0]['messages'])
+      and len(_oai_sink) == 1 and _oai_sink[0]['input'] == 120 and _oai_sink[0]['output'] == 15,
+      (_oai_bodies, _oai_sink))
 
 _orig_req_get = _llm.requests.get
+_gem_reqs = []
 _gem_pages = [
     {'models': [
+        {'name': 'models/gemma-3-27b-it', 'displayName': 'Gemma 3', 'supportedGenerationMethods': ['generateContent']},
         {'name': 'models/gemini-1.5-pro', 'displayName': 'Gemini 1.5 Pro', 'supportedGenerationMethods': ['generateContent']},
-        {'name': 'models/gemini-2.5-flash-preview-04-17', 'displayName': 'Gemini 2.5 Flash Preview', 'supportedGenerationMethods': ['generateContent']},
+        {'name': 'models/gemini-2.0-flash-exp', 'displayName': 'Gemini 2.0 Flash Exp', 'supportedGenerationMethods': ['generateContent']},
+        {'name': 'models/gemini-flash-latest', 'displayName': 'Gemini Flash Latest', 'supportedGenerationMethods': ['generateContent']},
+        {'name': 'models/gemini-pro-latest', 'displayName': 'Gemini Pro Latest', 'supportedGenerationMethods': ['generateContent']},
     ], 'nextPageToken': 'page2'},
     {'models': [
         {'name': 'models/gemini-2.5-pro', 'displayName': 'Gemini 2.5 Pro', 'supportedGenerationMethods': ['generateContent']},
-        {'name': 'models/gemini-3-flash-latest', 'displayName': 'Gemini 3 Flash Latest', 'supportedGenerationMethods': ['generateContent']},
-    ]},
+        {'name': 'models/gemini-3.8-flash', 'displayName': 'Gemini 3.8 Flash', 'supportedGenerationMethods': ['generateContent']},
+        {'name': 'models/gemini-4-hydrogen', 'displayName': 'Gemini 4 Hydrogen', 'supportedGenerationMethods': ['generateContent']},
+        {'name': 'models/gemini-4-neon', 'displayName': 'Gemini 4 Neon', 'supportedGenerationMethods': ['generateContent']},
+        {'name': 'models/gemini-4-carbon', 'displayName': 'Gemini 4 Carbon', 'supportedGenerationMethods': ['generateContent']},
+    ], 'nextPageToken': 'page2'},  # 故意返回重复 nextPageToken 验证防空转
 ]
 
 
 def _fake_gem_get(url, **kw):
-    payload = _gem_pages[1] if 'pageToken=page2' in url else _gem_pages[0]
+    _gem_reqs.append(kw.get('params') or {})
+    tok = (kw.get('params') or {}).get('pageToken')
+    payload = _gem_pages[1] if tok == 'page2' else _gem_pages[0]
     return type('R', (), {'status_code': 200, 'json': lambda self=None, p=payload: p, 'text': ''})()
 
 
@@ -2934,35 +3087,73 @@ try:
     _gem_models = _llm.list_models(_gem_cfg, 'gemini')
 finally:
     _llm.requests.get = _orig_req_get
-check('llm.list_models(gemini)：支持 nextPageToken 分页合并且最新主力模型排在前面',
-      len(_gem_models) == 4 and _gem_models[0]['id'] == 'gemini-3-flash-latest' and _gem_models[-1]['id'] == 'gemini-1.5-pro',
-      _gem_models)
+_gem_ids = [m['id'] for m in _gem_models]
+check('llm.list_models(gemini)：params 分页防重复空转，4代/3.8/-latest 主力排前且 exp/gemma 靠后',
+      len(_gem_reqs) == 2
+      and _gem_ids[:6] == ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-pro-latest', 'gemini-flash-latest']
+      and _gem_ids.index('gemini-2.5-pro') < _gem_ids.index('gemini-1.5-pro') < _gem_ids.index('gemini-2.0-flash-exp') < _gem_ids.index('gemma-3-27b-it'),
+      (_gem_reqs, _gem_ids))
 
-# (8) ocr._WinOcrSession：大量 stderr 不死锁 + 坏 JSON 包装为 OcrError
-class _NoisyBadProc:
-    def __init__(self):
-        self.stdin = _io.StringIO()
-        self.stdout = _io.StringIO('NOT-JSON\n')
-        self.stderr = _io.StringIO('WARN line\n' * 1000)
+# (8) ocr._WinOcrSession：真实 Python 子进程管道（stderr >16KB 不死锁、null JSON 包装为 OcrError 并回收、close(kill=True) 回收）
+_ocr_sub_code = (
+    "import json, sys\n"
+    "while True:\n"
+    "    line = sys.stdin.readline()\n"
+    "    if not line or line.strip() == '__QUIT__':\n"
+    "        break\n"
+    "    sys.stderr.write('STDERR_NOISE_CHUNK_' + 'X' * 1024 + '\\n') * 20\n"
+    "    sys.stderr.flush()\n"
+    "    if 'page1' in line:\n"
+    "        sys.stdout.write(json.dumps({'ok': True, 'w': 100, 'h': 50, 'lines': [{'text': '好', 'words': [{'x': 1, 'y': 1, 'w': 5, 'h': 5}]}]}) + '\\n')\n"
+    "    else:\n"
+    "        sys.stdout.write('null\\n')\n"
+    "    sys.stdout.flush()\n"
+)
+# 上面写错的 *20 换成循环避免 TypeError
+_ocr_sub_code = (
+    "import json, sys\n"
+    "while True:\n"
+    "    line = sys.stdin.readline()\n"
+    "    if not line or line.strip() == '__QUIT__':\n"
+    "        break\n"
+    "    for _ in range(20):\n"
+    "        sys.stderr.write('STDERR_NOISE_' + 'X' * 1000 + '\\n')\n"
+    "    sys.stderr.flush()\n"
+    "    if 'page1' in line:\n"
+    "        sys.stdout.write(json.dumps({'ok': True, 'w': 100, 'h': 50, 'lines': [{'text': '好', 'words': [{'x': 1, 'y': 1, 'w': 5, 'h': 5}]}]}) + '\\n')\n"
+    "    else:\n"
+    "        sys.stdout.write('null\\n')\n"
+    "    sys.stdout.flush()\n"
+)
+_real_ocr_procs = []
 
-    def poll(self):
-        return None
 
-    def wait(self, timeout=None):
-        return 0
+def _real_ocr_factory(_lang):
+    p = subprocess.Popen(
+        [sys.executable, '-u', '-c', _ocr_sub_code],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding='utf-8', errors='replace',
+    )
+    _real_ocr_procs.append(p)
+    return p
 
-    def kill(self):
-        pass
 
-
-_bad_sess = ocr._WinOcrSession('zh-Hans-CN', proc_factory=lambda lang: _NoisyBadProc())
-_bad_ocr_err = False
+_real_sess = ocr._WinOcrSession('zh-Hans-CN', proc_factory=_real_ocr_factory)
+_r_ok_ocr = _real_sess.recognize_page(Path('page1.png'))
+_null_ocr_err = False
 try:
-    _bad_sess.recognize_page(Path('bad.png'))
+    _real_sess.recognize_page(Path('page2.png'))
 except ocr.OcrError:
-    _bad_ocr_err = True
-_bad_sess.close()
-check('ocr._WinOcrSession：坏 JSON 包装为 OcrError 且排空 stderr 不阻塞', _bad_ocr_err)
+    _null_ocr_err = True
+_proc_after_null = _real_ocr_procs[0].poll()
+
+_kill_sess = ocr._WinOcrSession('zh-Hans-CN', proc_factory=_real_ocr_factory)
+_kill_sess.start()
+_kill_sess.close(kill=True)
+_proc_after_kill = _real_ocr_procs[1].poll()
+check('ocr._WinOcrSession 真实管道：stderr >16KB 不死锁、null JSON 抛 OcrError 且 kill 后 wait 回收进程',
+      _r_ok_ocr['w'] == 100 and _null_ocr_err and _proc_after_null is not None and _proc_after_kill is not None,
+      (_r_ok_ocr, _null_ocr_err, _proc_after_null, _proc_after_kill))
 
 # (9) bridge.Api.call：实例打桩 do_xxx 优先生效
 _stub_api = Api()

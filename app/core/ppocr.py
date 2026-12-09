@@ -90,6 +90,7 @@ def serve(idle_timeout: float = IDLE_TIMEOUT, stdin=None, stdout=None, engine_fa
     if stdout is not None:
         proto_out = stdout
     else:
+        proto_out = None
         try:
             proto_fd = os.dup(1)
             proto_out = os.fdopen(proto_fd, 'w', encoding='utf-8', buffering=1)
@@ -106,6 +107,12 @@ def serve(idle_timeout: float = IDLE_TIMEOUT, stdin=None, stdout=None, engine_fa
                     os.close(devnull_fd)
             sys.stdout = sys.stderr
         except OSError:
+            if proto_out is not None and owns_proto_out:
+                try:
+                    proto_out.close()
+                except Exception:
+                    pass
+            owns_proto_out = False
             if sys.stdout is None:
                 return 0
             proto_out = sys.stdout
@@ -146,7 +153,10 @@ def serve(idle_timeout: float = IDLE_TIMEOUT, stdin=None, stdout=None, engine_fa
                         return rest
                     return None
                 if avail.value > 0:
-                    chunk = os.read(in_fd, min(int(avail.value), 65536))
+                    try:
+                        chunk = os.read(in_fd, min(int(avail.value), 65536))
+                    except OSError:
+                        chunk = b''
                     if not chunk:
                         if in_buf:
                             rest = bytes(in_buf).decode('utf-8', errors='replace')
@@ -158,15 +168,33 @@ def serve(idle_timeout: float = IDLE_TIMEOUT, stdin=None, stdout=None, engine_fa
                 if timeout_val is not None and time.monotonic() - last_active >= timeout_val:
                     return None
                 time.sleep(0.02)
-        if os.name != 'nt' and stdin is None and timeout_val is not None:
+        if os.name != 'nt' and stdin is None:
             try:
                 import select
-                left = timeout_val - (time.monotonic() - last_active)
-                if left <= 0:
-                    return None
-                rlist, _, _ = select.select([proto_in], [], [], left)
-                if not rlist:
-                    return None
+                posix_fd = proto_in.fileno()
+                while True:
+                    nl = in_buf.find(b'\n')
+                    if nl >= 0:
+                        line_bytes = bytes(in_buf[:nl + 1])
+                        del in_buf[:nl + 1]
+                        return line_bytes.decode('utf-8', errors='replace')
+                    left = None if timeout_val is None else (timeout_val - (time.monotonic() - last_active))
+                    if left is not None and left <= 0:
+                        return None
+                    rlist, _, _ = select.select([posix_fd], [], [], left)
+                    if not rlist:
+                        return None
+                    try:
+                        chunk = os.read(posix_fd, 65536)
+                    except OSError:
+                        chunk = b''
+                    if not chunk:
+                        if in_buf:
+                            rest = bytes(in_buf).decode('utf-8', errors='replace')
+                            in_buf.clear()
+                            return rest
+                        return None
+                    in_buf.extend(chunk)
             except Exception:
                 pass
         raw = proto_in.readline()

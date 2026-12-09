@@ -59,7 +59,7 @@ def update_known_secrets(settings_obj) -> None:
                     found.append(a['key'])
             oauth = p.get('oauth')
             if isinstance(oauth, dict):
-                for ok in ('access', 'refresh'):
+                for ok in ('access', 'refresh', 'id_token'):
                     ov = oauth.get(ok)
                     if isinstance(ov, str) and len(ov) >= 8:
                         found.append(ov)
@@ -137,6 +137,8 @@ class _MaskingFormatter(logging.Formatter):
         if getattr(_mask_guard, 'active', False):
             return super().format(record)
         if getattr(record, '_mr_msg_masked', False):
+            if record.exc_text:
+                record.exc_text = mask_secrets(record.exc_text, self.extra_secrets)
             return super().format(record)
         return mask_secrets(super().format(record), self.extra_secrets)
 

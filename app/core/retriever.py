@@ -38,7 +38,7 @@ STOPWORDS_EN = {
 }
 
 _CHUNK_RE = re.compile(r'[\u4e00-\u9fff]+|[a-z0-9]+(?:[._-][a-z0-9]+)*')
-_TERM_SPLIT_RE = re.compile(r'[\s,，、;；/|]+')
+_TERM_SPLIT_RE = re.compile(r'[,，、;；/|\r\n]+')
 
 _lock = threading.RLock()
 _window_cache = OrderedDict()  # (norm_path, mtime_ns, size, win_sec, step_sec) -> list[dict]
@@ -48,7 +48,7 @@ _MAX_IDX_CACHE = 64
 
 
 def normalize_terms(terms) -> set:
-    """将术语集合/列表/文本规范化为小写去空词集合。"""
+    """将术语集合/列表/文本规范化为小写去空词集合（保留多词英文术语空格）。"""
     out = set()
     if not terms:
         return out
@@ -57,7 +57,10 @@ def normalize_terms(terms) -> set:
     else:
         parts = terms
     for t in parts:
-        s = re.sub(r'\s+', '', str(t or '').strip().lower())
+        raw = str(t or '').strip().lower()
+        if not raw:
+            continue
+        s = re.sub(r'\s+', ' ', raw) if raw.isascii() else re.sub(r'\s+', '', raw)
         if len(s) >= 2:
             out.add(s)
     return out
@@ -131,9 +134,13 @@ def tokenize(text: str, *, terms=None, drop_stopwords: bool = True) -> Counter:
     if term_set:
         compact = re.sub(r'\s+', '', s)
         for t in term_set:
-            if t.isascii():  # 纯英文/数字术语已由 _CHUNK_RE 完整切词，禁止子串误匹配（如 ma 误匹配 market）
-                continue
-            if t in compact:
+            if t.isascii():
+                # 纯英文/数字术语（含多词如 price action）用词边界精确匹配，防止短词 ma 误匹配 market
+                pat = r'(?<![a-z0-9])' + r'\s+'.join(re.escape(w) for w in t.split()) + r'(?![a-z0-9])'
+                c = len(re.findall(pat, s))
+                if c:
+                    counts[t] = max(counts[t], float(c))
+            elif t in compact:
                 c = compact.count(t)
                 counts[t] = max(counts[t], float(c))
     return counts

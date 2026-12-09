@@ -916,8 +916,7 @@ def st_organize(ctx):
                     if ok:
                         with prog_lock:
                             done += 1
-                            cur_done = done
-                        ctx.progress(cur_done / len(todo), f'已完成 {cur_done}/{len(todo)} 章')
+                            ctx.progress(done / len(todo), f'已完成 {done}/{len(todo)} 章')
                         ready[k] = dict(new, kind='chapter', i=i, title=key[0], start=key[1], end=key[2])
                     else:
                         ready[k] = None

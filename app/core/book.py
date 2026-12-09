@@ -1037,7 +1037,7 @@ def verify_doubts(settings, name, path, info, chapter, md, meta, teacher=None, v
         content.append({'type': 'text', 'text': f'\n【PDF 第 {n} 页｜锚点写作（{page_ref(n, shift)}）】'})
         content.append({'type': 'image', 'path': str(render_page(path, n, width=1400))})
     try:
-        raw = llm.complete(settings, name, [{'role': 'user', 'content': content}], json_mode=True, cancel=cancel)
+        raw = llm._call_complete(settings, name, [{'role': 'user', 'content': content}], json_mode=True, cancel=cancel)
         if cancel is not None and cancel.is_set():
             raise BookError('已取消', code='cancelled')
         data = llm.parse_json(raw)
@@ -1135,10 +1135,15 @@ def chat_messages(info, doc, scope, idx, history):
             if t and t.get('terms'):
                 t_terms = retriever.extract_mentor_terms(t['terms'])
         pages_pool = [p for p in info['pages'] if len((p.get('text') or '').strip()) >= 80]
-        try:
-            st = Path(doc.get('media') or '').stat()
-            file_sig = (st.st_mtime_ns, st.st_size)
-        except OSError:
+        media = (doc.get('media') or '').strip()
+        file_sig = None
+        if media:
+            try:
+                st = Path(media).stat()
+                file_sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                file_sig = None
+        if file_sig is None:
             file_sig = (len(info['pages']), sum(len(p.get('text') or '') for p in info['pages']))
         hits = sorted(retriever.rank(query, pages_pool, lambda p: p['text'], CHAT_PAGES, terms=t_terms,
                                      cache_key=('book', doc.get('media'), file_sig)),

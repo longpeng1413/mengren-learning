@@ -145,24 +145,25 @@ def _init_schema(conn: sqlite3.Connection) -> None:
 
 
 def _open_conn(p: Path):
-    p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p), timeout=5.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    try:
-        _init_schema(conn)
-    except Exception:
-        _close_conn(conn)
-        raise
-    cur_t = threading.current_thread()
-    tid = threading.get_ident()
-    conn_lock = threading.Lock()
-    with _conns_lock:
-        ep = _epoch
-        dead = _reap_dead_conns_unlocked()
-        old = _all_conns.pop(tid, None)
-        if old is not None:
-            dead.append((old[1], old[2]))
-        _all_conns[tid] = (weakref.ref(cur_t), conn, conn_lock)
+    with _write_lock:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(p), timeout=5.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            _init_schema(conn)
+        except Exception:
+            _close_conn(conn)
+            raise
+        cur_t = threading.current_thread()
+        tid = threading.get_ident()
+        conn_lock = threading.Lock()
+        with _conns_lock:
+            ep = _epoch
+            dead = _reap_dead_conns_unlocked()
+            old = _all_conns.pop(tid, None)
+            if old is not None:
+                dead.append((old[1], old[2]))
+            _all_conns[tid] = (weakref.ref(cur_t), conn, conn_lock)
     for c, lk in dead:
         _close_conn(c, lk)
     return conn, conn_lock, ep
@@ -213,22 +214,30 @@ def _rebuild_and_retry(fn):
     return fn()
 
 
-def _exec_with_retry(fn, fallback, log_msg=''):
+def _exec_with_retry(fn, fallback, log_msg='', write: bool = False):
     def _call():
+        if write:
+            with _write_lock:
+                c, clk = _conn_and_lock()
+                with clk:
+                    return fn(c)
         c, clk = _conn_and_lock()
         with clk:
             return fn(c)
 
-    for attempt in range(2):
+    for attempt in range(4):
         try:
             return _call()
-        except sqlite3.ProgrammingError:
-            _local.conn = None
-            _local.conn_lock = None
-            _local.epoch = -1
-            if attempt == 0:
-                continue
-            break
+        except sqlite3.ProgrammingError as e:
+            if 'closed database' in str(e).lower():
+                _local.conn = None
+                _local.conn_lock = None
+                _local.epoch = -1
+                if attempt < 3:
+                    continue
+                return fallback
+            log.warning('index.db SQL 异常：%s', e)
+            return fallback
         except (sqlite3.DatabaseError, OSError):
             if log_msg:
                 log.warning(log_msg, exc_info=True)
@@ -236,10 +245,7 @@ def _exec_with_retry(fn, fallback, log_msg=''):
                 return _rebuild_and_retry(_call)
             except Exception:
                 return fallback
-    try:
-        return _rebuild_and_retry(_call)
-    except Exception:
-        return fallback
+    return fallback
 
 
 def reset() -> None:
@@ -306,25 +312,24 @@ def upsert_media_batch(rows: list) -> None:
     ]
 
     def _run(c):
-        with _write_lock:
-            c.executemany(
-                '''
-                INSERT INTO media_index (path_key, media_path, media_mtime_ns, sidecar_path, sidecar_mtime_ns, sidecar_size, rev, env_sig, status_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(path_key) DO UPDATE SET
-                    media_path = excluded.media_path,
-                    media_mtime_ns = excluded.media_mtime_ns,
-                    sidecar_path = excluded.sidecar_path,
-                    sidecar_mtime_ns = excluded.sidecar_mtime_ns,
-                    sidecar_size = excluded.sidecar_size,
-                    rev = excluded.rev,
-                    env_sig = excluded.env_sig,
-                    status_json = excluded.status_json
-                ''',
-                params,
-            )
-            c.commit()
-    _exec_with_retry(_run, None, '写入 media_index 失败，自动重建')
+        c.executemany(
+            '''
+            INSERT INTO media_index (path_key, media_path, media_mtime_ns, sidecar_path, sidecar_mtime_ns, sidecar_size, rev, env_sig, status_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(path_key) DO UPDATE SET
+                media_path = excluded.media_path,
+                media_mtime_ns = excluded.media_mtime_ns,
+                sidecar_path = excluded.sidecar_path,
+                sidecar_mtime_ns = excluded.sidecar_mtime_ns,
+                sidecar_size = excluded.sidecar_size,
+                rev = excluded.rev,
+                env_sig = excluded.env_sig,
+                status_json = excluded.status_json
+            ''',
+            params,
+        )
+        c.commit()
+    _exec_with_retry(_run, None, '写入 media_index 失败，自动重建', write=True)
 
 
 def invalidate_media(media_path: str) -> None:
@@ -333,10 +338,9 @@ def invalidate_media(media_path: str) -> None:
     k = _key(media_path)
 
     def _run(c):
-        with _write_lock:
-            c.execute('DELETE FROM media_index WHERE path_key = ?', (k,))
-            c.commit()
-    _exec_with_retry(_run, None)
+        c.execute('DELETE FROM media_index WHERE path_key = ?', (k,))
+        c.commit()
+    _exec_with_retry(_run, None, write=True)
 
 
 def get_note(mkey: str, vault_root: str):
@@ -355,29 +359,27 @@ def get_note(mkey: str, vault_root: str):
 
 def put_note(mkey: str, vault_root: str, note_path: str, note_mtime_ns: int = 0) -> None:
     def _run(c):
-        with _write_lock:
-            c.execute(
-                '''
-                INSERT INTO note_index (media_key, vault_root, note_path, note_mtime_ns, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(media_key) DO UPDATE SET
-                    vault_root = excluded.vault_root,
-                    note_path = excluded.note_path,
-                    note_mtime_ns = excluded.note_mtime_ns,
-                    updated_at = excluded.updated_at
-                ''',
-                (str(mkey), str(vault_root), str(note_path), int(note_mtime_ns or 0), time.time()),
-            )
-            c.commit()
-    _exec_with_retry(_run, None)
+        c.execute(
+            '''
+            INSERT INTO note_index (media_key, vault_root, note_path, note_mtime_ns, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(media_key) DO UPDATE SET
+                vault_root = excluded.vault_root,
+                note_path = excluded.note_path,
+                note_mtime_ns = excluded.note_mtime_ns,
+                updated_at = excluded.updated_at
+            ''',
+            (str(mkey), str(vault_root), str(note_path), int(note_mtime_ns or 0), time.time()),
+        )
+        c.commit()
+    _exec_with_retry(_run, None, write=True)
 
 
 def delete_note(mkey: str) -> None:
     def _run(c):
-        with _write_lock:
-            c.execute('DELETE FROM note_index WHERE media_key = ?', (str(mkey),))
-            c.commit()
-    _exec_with_retry(_run, None)
+        c.execute('DELETE FROM note_index WHERE media_key = ?', (str(mkey),))
+        c.commit()
+    _exec_with_retry(_run, None, write=True)
 
 
 atexit.register(close_all)

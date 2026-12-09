@@ -344,7 +344,7 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
             for d in _sse_lines(r):
                 if cancel is not None and cancel.is_set():
                     return
-                if isinstance(d.get('usage'), dict):
+                if isinstance(d.get('usage'), dict) and d['usage']:
                     last_usage = d['usage']
                 try:
                     piece = (d['choices'][0].get('delta') or {}).get('content')
@@ -469,24 +469,33 @@ def complete(settings, name, messages, json_mode=False, cancel=None):
 
 
 def _gemini_model_sort_key(item: dict):
-    """Gemini 模型排序：最新主版本 Pro/Flash 及 -latest 主力模型靠前，实验版/专用/旧版靠后。"""
+    """Gemini 模型排序：最新主版本（含第 4 代 carbon/neon/hydrogen 与 -latest 别名）主力模型靠前，实验/专用/旧版靠后。"""
     mid = (item.get('id') or '').lower()
     is_gemma = 1 if mid.startswith('gemma') else 0
+    special = 1 if re.search(
+        r'(?:^|[-_])(tts|image|audio|embedding|robotics|computer-use|live|veo|imagen|learnlm|aqa|deep-research)(?:$|[-_])',
+        mid,
+    ) else 0
+    is_exp = bool(re.search(r'(?:^|[-_])exp(?:$|[-_])|experimental', mid))
+    is_preview = bool(re.search(r'(?:^|[-_])preview(?:$|[-_])', mid))
+    stability = 2 if is_exp else (1 if is_preview else 0)
     m = re.search(r'gemini-(\d+)(?:\.(\d+))?', mid)
-    maj = int(m.group(1)) if m else 0
-    min_v = int(m.group(2) or 0) if m else 0
-    latest_rank = 0 if mid.endswith('-latest') else 1
-    if 'pro' in mid:
+    if m:
+        maj = int(m.group(1))
+        min_v = int(m.group(2) or 0)
+    elif mid.endswith('-latest'):
+        maj, min_v = 3, 0  # 官方 -latest 别名放在稳定主力区靠前位置，不沉底
+    else:
+        maj, min_v = 0, 0
+    if 'carbon' in mid or ('pro' in mid and 'flash' not in mid):
         tier = 0
-    elif 'flash-lite' in mid:
+    elif 'flash-lite' in mid or 'hydrogen' in mid:
         tier = 2
-    elif 'flash' in mid:
+    elif 'neon' in mid or 'flash' in mid:
         tier = 1
     else:
         tier = 3
-    special = 1 if any(x in mid for x in ('tts', 'image', 'audio', 'embedding', 'robotics', 'computer-use')) else 0
-    stability = 0 if ('exp' not in mid and 'preview' not in mid) else (1 if 'preview' in mid else 2)
-    return (is_gemma, special, -maj, -min_v, latest_rank, tier, stability, mid)
+    return (is_gemma, special, stability, -maj, -min_v, tier, mid)
 
 
 def list_models(settings, name):
@@ -513,21 +522,30 @@ def list_models(settings, name):
                 return [{'id': m.id, 'name': m.display_name} for m in client.models.list(limit=100)]
         if name == 'gemini':
             seen = {}
+            seen_tokens = set()
             page_token = ''
             for _ in range(10):
-                url = 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200'
+                params = {'pageSize': 200}
                 if page_token:
-                    url += '&pageToken=' + requests.utils.quote(page_token, safe='')
-                r = requests.get(url, headers={'x-goog-api-key': p['key']}, timeout=30, proxies=px)
+                    params['pageToken'] = page_token
+                r = requests.get(
+                    'https://generativelanguage.googleapis.com/v1beta/models',
+                    params=params,
+                    headers={'x-goog-api-key': p['key']},
+                    timeout=30,
+                    proxies=px,
+                )
                 _raise_for(r, name)
                 payload = r.json()
                 for m in payload.get('models', []):
                     if 'generateContent' in (m.get('supportedGenerationMethods') or []):
                         mid = m['name'].split('/', 1)[-1]
                         seen.setdefault(mid, {'id': mid, 'name': m.get('displayName') or m['name']})
-                page_token = payload.get('nextPageToken') or ''
-                if not page_token:
+                next_tok = payload.get('nextPageToken') or ''
+                if not next_tok or next_tok in seen_tokens:
                     break
+                seen_tokens.add(next_tok)
+                page_token = next_tok
             return sorted(seen.values(), key=_gemini_model_sort_key)
         url = p['base_url'].rstrip('/') + '/models' + ('?type=text&sub_type=chat' if name == 'siliconflow' else '')
         r = requests.get(url, headers={'Authorization': 'Bearer ' + p['key']}, timeout=30, proxies=px)

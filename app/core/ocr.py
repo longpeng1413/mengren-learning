@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -143,13 +144,18 @@ class _WinOcrSession:
         self._proc = None
         self._q = None
         self._stderr_tail = deque(maxlen=20)
+        self._stderr_lock = threading.Lock()
+
+    def _stderr_text(self) -> str:
+        with self._stderr_lock:
+            return ''.join(self._stderr_tail).strip()[-300:]
 
     def start(self):
         import queue
-        import threading
         if os.name != 'nt' and self._proc_factory is None:
             raise OcrError('只有 Windows 能用自带的文字识别')
-        self._stderr_tail.clear()
+        with self._stderr_lock:
+            self._stderr_tail.clear()
         if self._proc_factory is not None:
             self._proc = self._proc_factory(self.lang)
         else:
@@ -174,7 +180,8 @@ class _WinOcrSession:
             try:
                 if proc.stderr is not None:
                     for line in proc.stderr:
-                        self._stderr_tail.append(line)
+                        with self._stderr_lock:
+                            self._stderr_tail.append(line)
             except Exception:
                 pass
 
@@ -192,7 +199,7 @@ class _WinOcrSession:
             self._proc.stdin.write(str(img_path) + '\n')
             self._proc.stdin.flush()
         except (OSError, ValueError) as e:
-            err = ''.join(self._stderr_tail).strip()[-300:]
+            err = self._stderr_text()
             self.close(kill=True)
             raise OcrError('Windows 文字识别出错：' + (err or str(e)))
         deadline = time.monotonic() + float(timeout)
@@ -209,7 +216,7 @@ class _WinOcrSession:
             except queue.Empty:
                 continue
             if raw is None:
-                err = ''.join(self._stderr_tail).strip()[-300:]
+                err = self._stderr_text()
                 self.close(kill=True)
                 raise OcrError('Windows 文字识别出错：' + (err or '进程意外退出'))
             line = raw.strip()
@@ -217,9 +224,13 @@ class _WinOcrSession:
                 continue
             try:
                 data = json.loads(line.lstrip('\ufeff'))
+                if not isinstance(data, dict):
+                    raise ValueError('非对象 JSON')
                 if data.get('ok') is False:
                     raise OcrError('Windows 文字识别出错：' + str(data.get('error') or '未知错误'))
                 return {'w': data['w'], 'h': data['h'], 'lines': data.get('lines') or []}
+            except OcrError:
+                raise
             except (ValueError, KeyError, TypeError) as e:
                 self.close(kill=True)
                 raise OcrError(f'Windows 文字识别返回格式出错：{e}')
@@ -233,6 +244,10 @@ class _WinOcrSession:
         try:
             if kill:
                 proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
             else:
                 try:
                     proc.stdin.write('__QUIT__\n')
@@ -240,6 +255,10 @@ class _WinOcrSession:
                     proc.wait(timeout=2)
                 except Exception:
                     proc.kill()
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
         except Exception:
             pass
         for s in (proc.stdin, proc.stdout, proc.stderr):

@@ -29,7 +29,7 @@ def recognise(path, duration, provider, language, settings, cancel, progress, on
     return cues
 
 
-def complete(settings, name, messages, json_mode=False):
+def complete(settings, name, messages, json_mode=False, cancel=None):
     system = str(messages[0].get('content')) if messages else ''
     if system == llm.CORRECT_SYSTEM:
         keys = list(_payload(messages))

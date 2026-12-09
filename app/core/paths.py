@@ -187,14 +187,20 @@ def topic_dir() -> Path:
 
 
 def _writable(d: Path) -> bool:
+    probe = None
     try:
         d.mkdir(parents=True, exist_ok=True)
         probe = d / f'.write-test-{os.getpid()}-{uuid.uuid4().hex[:8]}'
         probe.write_text('ok', encoding='utf-8')
-        probe.unlink()
         return True
     except OSError:
         return False
+    finally:
+        if probe is not None:
+            try:
+                probe.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def storage_root() -> Path:
@@ -259,11 +265,14 @@ def old_webview_dir() -> Path:
 
 def set_overrides(**kw) -> None:
     """测试或 CLI 覆写路径并同步刷新模块常量。"""
-    for k, v in kw.items():
-        if v is None:
-            _overrides.pop(k, None)
-        else:
-            _overrides[k] = Path(v)
+    global _cached_storage_root
+    with _root_lock:
+        for k, v in kw.items():
+            if v is None:
+                _overrides.pop(k, None)
+            else:
+                _overrides[k] = Path(v)
+        _cached_storage_root = None
     refresh()
 
 
