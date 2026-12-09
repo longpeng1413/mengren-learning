@@ -109,7 +109,7 @@ def canonical_path(path) -> str:
     s = str(path or '')
     if os.name == 'nt':
         sl = s.replace('/', '\\')
-        if sl.lower().startswith('\\\\localhost\\') and len(sl) >= 15 and sl[13] == '$' and (len(sl) == 14 or sl[14] == '\\'):
+        if sl.lower().startswith('\\\\localhost\\') and len(sl) >= 14 and sl[12].isalpha() and sl[13] == '$' and (len(sl) == 14 or sl[14] == '\\'):
             drive = sl[12]
             rest = sl[14:] or '\\'
             s = f'{drive}:{rest}'

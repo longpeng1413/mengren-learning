@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import store
 from .config import DATA_DIR
-from .llm import fmt
+from .paths import format_ts as fmt
 
 SUFFIX = '.猛人学习.json'
 OLD_SUFFIX = '.猛人字幕.json'
@@ -230,6 +230,11 @@ def save(media_path: str, doc: dict, base_rev=None) -> dict:
                 raise
             _write(fallback(media_path), data)
             where = fallback(media_path)
+    try:
+        from . import index as idx_mod
+        idx_mod.invalidate_media(media_path)
+    except Exception:
+        pass
     return {'updated': data['updated'], 'rev': data['rev'], 'stored': str(where), 'stale': clip_stale(data),
             'summary_changes': summary_changes(data), 'summary_outdated': summary_outdated(data),
             'summary_stale_dismissed_src': data.get('summary_stale_dismissed_src')}
@@ -526,7 +531,24 @@ def _hidden(p, vault) -> bool:
 def find_note(vault: Path, media: str, prefer: Path = None, also=()):
     """找已经剪藏过的笔记（用户可能在 Obsidian 里移动或改了名）：按笔记属性里的「视频文件」找。
     also：这个视频以前的路径（在软件里改过名、移动过文件夹），笔记里写的可能还是旧路径。"""
+    from . import index as idx_mod
     medias = [media] + [x for x in also or () if x]
+    mkey = media_key(media)
+    hit = idx_mod.get_note(mkey, str(vault))
+    if hit:
+        note_p, saved_mtime = Path(hit[0]), hit[1]
+        if note_p.is_file() and not _hidden(note_p, vault):
+            try:
+                cur_mtime = note_p.stat().st_mtime_ns
+            except OSError:
+                cur_mtime = 0
+            if cur_mtime == saved_mtime:
+                return note_p
+            m = note_media(note_p)
+            if m and any(_same_media(m, x) for x in medias):
+                idx_mod.put_note(mkey, str(vault), str(note_p), cur_mtime)
+                return note_p
+        idx_mod.delete_note(mkey)
     roots = [p for p in (prefer, vault) if p and p.is_dir() and not _hidden(p, vault)]
     seen = set()
     for root in roots:
@@ -541,6 +563,10 @@ def find_note(vault: Path, media: str, prefer: Path = None, also=()):
                 seen.add(p)
                 m = note_media(p)
                 if m and any(_same_media(m, x) for x in medias):
+                    try:
+                        idx_mod.put_note(mkey, str(vault), str(p), p.stat().st_mtime_ns)
+                    except OSError:
+                        pass
                     return p
     return None
 
@@ -948,6 +974,12 @@ def clip(doc, vault: str, folder: str, teacher=None, series='', teacher_subfolde
         text, moved = merge_note(path.read_text(encoding='utf-8', errors='replace'), text,
                                  ((doc.get('clip') or {}).get('tags') if isinstance(doc.get('clip'), dict) else None), legacy)
     store.atomic_write_text(path, text)
+    if doc.get('media'):
+        try:
+            from . import index as idx_mod
+            idx_mod.put_note(media_key(doc['media']), str(vault), str(path), path.stat().st_mtime_ns)
+        except OSError:
+            pass
     vault_name = Path(vault).name
     rel = path.relative_to(Path(vault)).as_posix()
     from urllib.parse import quote

@@ -3,93 +3,68 @@
 - 缓存和日志（会变大，可以随时删除）：默认放在软件所在文件夹，
   「缓存（可随时删除）」和「日志（可随时删除）」；也可以在设置里换到别的位置（重启后生效）。"""
 import copy
-import json
 import logging
 import os
-import shutil
-import sys
 import threading
 import time
 import uuid
 from pathlib import Path
 
-from . import store
+from . import paths, store
 
-APP_NAME = '猛人学习'
-OLD_APP_NAME = '猛人字幕'  # 1.6 以前的名字
+APP_NAME = paths.APP_NAME
+OLD_APP_NAME = paths.OLD_APP_NAME  # 1.6 以前的名字
 _APPDATA = Path(os.environ.get('APPDATA') or Path.home())
-DATA_DIR = _APPDATA / APP_NAME
-OLD_DATA_DIR = _APPDATA / OLD_APP_NAME
+DATA_DIR = paths.data_dir()
+OLD_DATA_DIR = paths.old_data_dir()
+_DATA_DIR_INITIAL = DATA_DIR
 
 
 def _migrate_data_dir():
     """改名后第一次启动：把旧名字下的设置、老师档案、媒体库、播放进度整个搬过来。"""
-    if DATA_DIR.exists() or not OLD_DATA_DIR.is_dir():
-        return
-    try:
-        os.replace(OLD_DATA_DIR, DATA_DIR)
-    except OSError:
-        try:
-            shutil.copytree(OLD_DATA_DIR, DATA_DIR)
-        except OSError:
-            pass
+    paths.migrate_data_dir()
 
 
 _migrate_data_dir()
-SETTINGS_FILE = DATA_DIR / 'settings.json'
-POSITIONS_FILE = DATA_DIR / 'positions.json'
-TEACHERS_FILE = DATA_DIR / 'teachers.json'
-LIBRARY_FILE = DATA_DIR / 'library.json'
-CACHE_NAME = '缓存（可随时删除）'
-LOG_NAME = '日志（可随时删除）'
+SETTINGS_FILE = paths.settings_file()
+POSITIONS_FILE = paths.positions_file()
+TEACHERS_FILE = paths.teachers_file()
+LIBRARY_FILE = paths.library_file()
+CACHE_NAME = paths.CACHE_NAME
+LOG_NAME = paths.LOG_NAME
 # 旧版本放在 C 盘的位置（启动时会清掉）
-OLD_CACHE_DIR = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / OLD_APP_NAME / 'cache'
-OLD_LOG_DIR = DATA_DIR / 'logs'
-OLD_WEBVIEW_DIR = DATA_DIR / 'webview'
+OLD_CACHE_DIR = paths.old_cache_dir()
+OLD_LOG_DIR = paths.old_log_dir()
+OLD_WEBVIEW_DIR = paths.old_webview_dir()
 
 
 def app_dir() -> Path:
     """软件所在文件夹（打包后是 exe 所在文件夹，开发时是项目文件夹）。"""
-    if getattr(sys, 'frozen', False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parents[2]
+    return paths.app_dir()
 
 
 def _writable(d: Path) -> bool:
-    try:
-        d.mkdir(parents=True, exist_ok=True)
-        probe = d / '.write-test'
-        probe.write_text('ok', encoding='utf-8')
-        probe.unlink()
-        return True
-    except OSError:
-        return False
+    return paths._writable(d)
 
 
 def default_storage_root() -> Path:
-    return app_dir()
+    return paths.default_storage_root()
 
 
 def _storage_root() -> Path:
-    try:
-        custom = (json.loads(SETTINGS_FILE.read_text(encoding='utf-8')) or {}).get('storage_dir')
-    except (OSError, ValueError, AttributeError):
-        custom = None
-    for root in ([Path(custom)] if custom else []) + [default_storage_root()]:
-        if _writable(root / CACHE_NAME):
-            return root
-    return Path(os.environ.get('LOCALAPPDATA') or Path.home()) / APP_NAME  # 软件装在不能写的地方时
+    return paths.storage_root()
 
 
 STORAGE_ROOT = _storage_root()
 CACHE_DIR = STORAGE_ROOT / CACHE_NAME
 LOG_DIR = STORAGE_ROOT / LOG_NAME
+_CACHE_DIR_INITIAL = CACHE_DIR
+_LOG_DIR_INITIAL = LOG_DIR
 
 
 def resource_dir() -> Path:
     """打包成 exe 后，web 等资源在 PyInstaller 的解包目录里。"""
-    base = getattr(sys, '_MEIPASS', None)
-    return Path(base) if base else Path(__file__).resolve().parent.parent
+    return paths.resource_dir()
 
 
 # 能做翻译、校对、总结和对话的 AI 服务（顺序即界面里的顺序）
@@ -202,20 +177,28 @@ PROVIDER_NAMES = {'chatgpt': 'ChatGPT（官方登录）', 'codex': 'ChatGPT（�
 _lock = threading.RLock()
 
 
-def _merge(base, extra):
+def merge_dict(base, extra):
     out = copy.deepcopy(base)
     if not isinstance(extra, dict):
         return out
     for k, v in extra.items():
         if k in out and isinstance(out[k], dict) and isinstance(v, dict):
-            out[k] = copy.deepcopy(v) if not out[k] else _merge(out[k], v)  # 空字典（如登录凭证）整体保留
+            out[k] = copy.deepcopy(v) if not out[k] else merge_dict(out[k], v)  # 空字典（如登录凭证）整体保留
         elif k in out:
             out[k] = v
     return out
 
 
-class DataError(Exception):
+_merge = merge_dict
+
+
+from .errors import AppError  # noqa: E402
+
+
+class DataError(AppError):
     """设置、老师档案、媒体库文件读不出来。不能当成空的继续用，否则一保存就把真数据冲掉。"""
+    default_code = 'data'
+    strict_code = True
 
 
 _log = logging.getLogger('mengren')
@@ -322,6 +305,8 @@ def save(settings: dict) -> None:
                         out[k].setdefault(kk, vv)
         return out
     SETTINGS_STORE.mutate(_apply)
+    from . import log as _log_mod
+    _log_mod.invalidate_secret_cache()
 
 
 def mask(key: str) -> str:
@@ -406,7 +391,10 @@ def update(patch: dict) -> dict:
                 continue
             current[k] = _merge(current[k] if k == 'text_styles' else DEFAULTS[k], v) if isinstance(DEFAULTS[k], dict) else v
         return current
-    return SETTINGS_STORE.mutate(_apply)
+    out = SETTINGS_STORE.mutate(_apply)
+    from . import log as _log_mod
+    _log_mod.invalidate_secret_cache()
+    return out
 
 
 def set_oauth(name: str, oauth: dict) -> None:
@@ -416,6 +404,8 @@ def set_oauth(name: str, oauth: dict) -> None:
         s['providers'][name]['oauth'] = oauth or {}
         return s
     SETTINGS_STORE.mutate(_apply)
+    from . import log as _log_mod
+    _log_mod.invalidate_secret_cache()
 
 
 def update_doubao_spent(key: str, day: str) -> None:
@@ -527,9 +517,49 @@ def add_recent(path: str, title: str) -> None:
 
 
 # ------------------------------------------------------------------ 播放进度 ----
+_pos_lock = threading.Lock()
+_pos_pending = {}  # lower_abs_path -> {'t': ..., 'd': ..., 'at': ...}
+_pos_timer = None
+POS_FLUSH_DELAY = 3.5
+
+
+def _merge_positions_dict(data: dict, pending: dict) -> dict:
+    out = dict(data) if isinstance(data, dict) else {}
+    if pending:
+        out.update(pending)
+    if len(out) > 2000:
+        out = dict(sorted(out.items(), key=lambda kv: kv[1].get('at', 0))[-2000:])
+    return out
+
+
+def flush_positions() -> None:
+    """将防抖缓冲区中的播放进度原子合并落盘。"""
+    global _pos_timer
+    with _pos_lock:
+        if _pos_timer is not None:
+            _pos_timer.cancel()
+            _pos_timer = None
+        pending = dict(_pos_pending)
+        _pos_pending.clear()
+    if not pending:
+        return
+    try:
+        POSITIONS_STORE.mutate(lambda raw: _merge_positions_dict(raw, pending))
+    except Exception:
+        with _pos_lock:
+            for k, v in pending.items():
+                _pos_pending.setdefault(k, v)
+        raise
+
+
 def get_positions() -> dict:
     data = POSITIONS_STORE.read()
-    return data if isinstance(data, dict) else {}
+    out = data if isinstance(data, dict) else {}
+    with _pos_lock:
+        if _pos_pending:
+            out = dict(out)
+            out.update(_pos_pending)
+    return out
 
 
 def get_position(path: str) -> float:
@@ -540,18 +570,29 @@ def get_position(path: str) -> float:
 
 
 def set_position(path: str, t: float, duration: float = 0) -> None:
-    """记住每个视频播放到哪里（最多记 2000 个）。"""
-    def _apply(raw):
-        data = raw if isinstance(raw, dict) else {}
-        data[os.path.abspath(path).lower()] = {'t': round(max(0.0, t), 2), 'd': round(duration or 0, 1), 'at': int(time.time())}
-        if len(data) > 2000:
-            data = dict(sorted(data.items(), key=lambda kv: kv[1].get('at', 0))[-2000:])
-        return data
-    POSITIONS_STORE.mutate(_apply)
+    """记住每个视频播放到哪里（最多记 2000 个）。内存合并 + 3.5 秒防抖落盘。"""
+    global _pos_timer
+    key = os.path.abspath(path).lower()
+    rec = {'t': round(max(0.0, t), 2), 'd': round(duration or 0, 1), 'at': int(time.time())}
+    with _pos_lock:
+        _pos_pending[key] = rec
+        if _pos_timer is not None:
+            _pos_timer.cancel()
+        _pos_timer = threading.Timer(POS_FLUSH_DELAY, lambda: _safe_flush_positions())
+        _pos_timer.daemon = True
+        _pos_timer.start()
+
+
+def _safe_flush_positions() -> None:
+    try:
+        flush_positions()
+    except Exception:
+        _log.warning('防抖保存播放进度失败', exc_info=True)
 
 
 def move_paths(old: str, new: str) -> None:
     """文件或文件夹在软件里改了名：播放进度、最近打开里的路径跟着改（文件夹的话，里面所有文件都改）。"""
+    flush_positions()
     o, n = os.path.abspath(old), os.path.abspath(new)
     ol = o.lower()
 

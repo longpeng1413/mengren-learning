@@ -16,14 +16,15 @@ import requests
 
 from . import chatgpt_auth, codex_auth, config
 from .config import PROVIDER_NAMES
+from .errors import AppError
 
 OPENAI_COMPAT = ('openai', 'deepseek', 'ark', 'siliconflow')
 # 额度用完（包括 ChatGPT 账号的 5 小时用量限额 usage_limit_reached）：报「额度不足」，任务马上停、不重试
 QUOTA_RE = r'balance|quota|insufficient|余额|额度|usage[ _]limit'
 
 
-class LlmError(Exception):
-    pass
+class LlmError(AppError):
+    default_code = 'service'
 
 
 def _proxies(settings, name):
@@ -33,16 +34,16 @@ def _proxies(settings, name):
 
 def check(settings, name):
     if name not in PROVIDER_NAMES or name == 'doubao':
-        raise LlmError('未知的 AI 服务：' + str(name))
+        raise LlmError('config', '未知的 AI 服务：' + str(name))
     p = settings['providers'][name]
     label = PROVIDER_NAMES[name]
     if name in ('codex', 'chatgpt'):
         if not (p.get('oauth') or {}).get('refresh'):
-            raise LlmError(f'还没有登录{label}，请到「设置 → AI 服务 → ChatGPT 账号」登录')
+            raise LlmError('config', f'还没有登录{label}，请到「设置 → AI 服务 → ChatGPT 账号」登录')
     elif not p.get('key'):
-        raise LlmError(f'还没有填写{label}的 API Key，请到「设置 → AI 服务」填写')
+        raise LlmError('config', f'还没有填写{label}的 API Key，请到「设置 → AI 服务」填写')
     if not p.get('chat_model'):
-        raise LlmError(f'还没有选择{label}的模型，请到「设置 → AI 服务」选择')
+        raise LlmError('config', f'还没有选择{label}的模型，请到「设置 → AI 服务」选择')
 
 
 def _raise_for(r, name):
@@ -57,14 +58,18 @@ def _raise_for(r, name):
     msg = str(msg)[:240]
     label = PROVIDER_NAMES[name]
     if 'subscription_sharing_user_not_eligible' in r.text:
-        raise LlmError(f'{label}：这个账号（或工作区）现在不能在别的软件里用 ChatGPT 会员额度：{msg}')
+        raise LlmError('auth', f'{label}：这个账号（或工作区）现在不能在别的软件里用 ChatGPT 会员额度：{msg}')
     if r.status_code in (401, 403):
-        raise LlmError(f'{label}鉴权失败：{msg}')
+        raise LlmError('auth', f'{label}鉴权失败：{msg}')
     if r.status_code == 402 or re.search(QUOTA_RE, msg, re.I):
-        raise LlmError(f'{label}额度不足：{msg}')
+        raise LlmError('quota', f'{label}额度不足：{msg}')
     if r.status_code == 404:
-        raise LlmError(f'{label}找不到这个模型，请在设置里换一个：{msg}')
-    raise LlmError(f'{label}出错（HTTP {r.status_code}）：{msg}')
+        raise LlmError('model', f'{label}找不到这个模型，请在设置里换一个：{msg}')
+    if r.status_code in (429, 502, 503, 504, 529):
+        raise LlmError('overloaded', f'{label}出错（HTTP {r.status_code}）：{msg}', retryable=True)
+    if r.status_code >= 500:
+        raise LlmError('network', f'{label}出错（HTTP {r.status_code}）：{msg}', retryable=True)
+    raise LlmError('service', f'{label}出错（HTTP {r.status_code}）：{msg}')
 
 
 def _split_system(messages):
@@ -168,13 +173,13 @@ def _post_stream(url, name, settings, cancel=None, **kw):
     sess = _session()
     for attempt in range(3):
         if cancel is not None and cancel.is_set():
-            raise LlmError('已取消')
+            raise LlmError('cancelled', '已取消')
         try:
             r = sess.post(url, stream=True, timeout=(20, 300), proxies=_proxies(settings, name), **kw)
         except requests.RequestException as e:
             last = str(e)[:200]
             if cancel is not None and cancel.wait(2 ** attempt):
-                raise LlmError('已取消')
+                raise LlmError('cancelled', '已取消')
             elif cancel is None:
                 time.sleep(2 ** attempt)
             continue
@@ -188,7 +193,7 @@ def _post_stream(url, name, settings, cancel=None, **kw):
             r.close()
             wait_s = 2 ** attempt + 1
             if cancel is not None and cancel.wait(wait_s):
-                raise LlmError('已取消')
+                raise LlmError('cancelled', '已取消')
             elif cancel is None:
                 time.sleep(wait_s)
             continue
@@ -198,7 +203,7 @@ def _post_stream(url, name, settings, cancel=None, **kw):
             r.close()
             raise
         return r
-    raise LlmError(f'连接{PROVIDER_NAMES[name]}失败：{last}')
+    raise LlmError('network', f'连接{PROVIDER_NAMES[name]}失败：{last}', retryable=True)
 
 
 def _codex_error(d):
@@ -211,8 +216,10 @@ def _codex_error(d):
         msg, code = str(err), ''
     text = (f'{msg}（{code}）' if code and code not in msg else msg or code)[:240]
     if re.search(QUOTA_RE, f'{msg} {code}', re.I):
-        return LlmError('ChatGPT 额度不足：' + text)
-    return LlmError('ChatGPT 出错：' + text)
+        return LlmError('quota', 'ChatGPT 额度不足：' + text)
+    if re.search(r'overload|try again later|temporarily unavailable|server_is_overloaded', f'{msg} {code}', re.I):
+        return LlmError('overloaded', 'ChatGPT 出错：' + text, retryable=True)
+    return LlmError('service', 'ChatGPT 出错：' + text)
 
 
 # ------------------------------------------------------------------ 每项工作的设置、用量 ----
@@ -249,10 +256,19 @@ def _record_usage(settings, name, usage):
     sink = settings.get('_usage')
     if not isinstance(sink, list) or not isinstance(usage, dict):
         return
-    inp = int(usage.get('input_tokens') or usage.get('prompt_tokens') or 0)
-    out = int(usage.get('output_tokens') or usage.get('completion_tokens') or 0)
-    cached = int(((usage.get('input_tokens_details') or usage.get('prompt_tokens_details') or {}).get('cached_tokens')) or 0)
-    reason = int(((usage.get('output_tokens_details') or usage.get('completion_tokens_details') or {}).get('reasoning_tokens')) or 0)
+    inp = int(usage.get('input_tokens') or usage.get('prompt_tokens') or usage.get('promptTokenCount') or 0)
+    out = int(usage.get('output_tokens') or usage.get('completion_tokens') or usage.get('candidatesTokenCount') or 0)
+    cached = int(
+        ((usage.get('input_tokens_details') or usage.get('prompt_tokens_details') or {}).get('cached_tokens'))
+        or usage.get('cache_read_input_tokens')
+        or usage.get('cachedContentTokenCount')
+        or 0
+    )
+    reason = int(
+        ((usage.get('output_tokens_details') or usage.get('completion_tokens_details') or {}).get('reasoning_tokens'))
+        or usage.get('thoughtsTokenCount')
+        or 0
+    )
     p = settings['providers'].get(name) or {}
     with _usage_lock:
         sink.append({'task': settings.get('_task', ''), 'provider': name, 'model': p.get('chat_model', ''), 'effort': p.get('effort', ''),
@@ -362,7 +378,10 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
                                      http_client=DefaultHttpxClient(proxy=px['https']) if px else None)
         kwargs = dict(model=model, max_tokens=32000, messages=[dict(m, content=_to_claude(m['content'])) for m in rest])
         if system:
-            kwargs['system'] = system
+            if len(system) >= 1024:
+                kwargs['system'] = [{'type': 'text', 'text': system, 'cache_control': {'type': 'ephemeral'}}]
+            else:
+                kwargs['system'] = system
         try:
             if model in ('claude-opus-5-5', 'claude-opus-5', 'claude-fable-5-1', 'claude-sonnet-5-5'):
                 ctx = client.beta.messages.stream(betas=['server-side-fallback-2026-07-01'], fallbacks='default', **kwargs)
@@ -374,20 +393,28 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
                         return
                     yield text
                 final = s.get_final_message()
+                u = getattr(final, 'usage', None)
+                if u is not None:
+                    _record_usage(settings, name, {
+                        'input_tokens': getattr(u, 'input_tokens', 0) or 0,
+                        'output_tokens': getattr(u, 'output_tokens', 0) or 0,
+                        'cache_read_input_tokens': getattr(u, 'cache_read_input_tokens', 0) or 0,
+                    })
                 if final.stop_reason == 'refusal':
                     yield '\n\n（Claude 拒绝回答这个请求）'
         except anthropic.AuthenticationError:
-            raise LlmError('Claude 鉴权失败，请检查 API Key')
+            raise LlmError('auth', 'Claude 鉴权失败，请检查 API Key')
         except anthropic.PermissionDeniedError as e:
-            raise LlmError('Claude 拒绝访问：' + str(e.message)[:200])
+            raise LlmError('auth', 'Claude 拒绝访问：' + str(e.message)[:200])
         except anthropic.NotFoundError:
-            raise LlmError('Claude 找不到这个模型，请在设置里换一个')
+            raise LlmError('model', 'Claude 找不到这个模型，请在设置里换一个')
         except anthropic.RateLimitError:
-            raise LlmError('Claude 请求太频繁或额度用完，请稍后再试')
+            raise LlmError('quota', 'Claude 请求太频繁或额度用完，请稍后再试')
         except anthropic.APIStatusError as e:
-            raise LlmError(f'Claude 出错（{e.status_code}）：{str(e.message)[:200]}')
+            retry = e.status_code in (429, 500, 502, 503, 504, 529)
+            raise LlmError('overloaded' if retry else 'service', f'Claude 出错（{e.status_code}）：{str(e.message)[:200]}', retryable=retry)
         except anthropic.APIConnectionError:
-            raise LlmError('连接 Claude 失败，请检查网络和代理设置')
+            raise LlmError('network', '连接 Claude 失败，请检查网络和代理设置', retryable=True)
         return
 
     if name == 'gemini':
@@ -398,14 +425,19 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
         if json_mode:
             body['generationConfig'] = {'responseMimeType': 'application/json'}
         url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse'
+        last_usage = None
         with _post_stream(url, name, settings, cancel=cancel, json=body, headers={'x-goog-api-key': p['key']}) as r:
             for d in _sse_lines(r):
                 if cancel is not None and cancel.is_set():
                     return
+                if isinstance(d.get('usageMetadata'), dict):
+                    last_usage = d['usageMetadata']
                 for c in d.get('candidates') or []:
                     for part in (c.get('content') or {}).get('parts') or []:
                         if part.get('text') and not part.get('thought'):
                             yield part['text']
+        if last_usage:
+            _record_usage(settings, name, last_usage)
         return
     raise LlmError('未知的 AI 服务：' + name)
 
@@ -878,7 +910,7 @@ def review_summary(settings, name, doc, teacher, summary):
     return out, len(adds), before, after
 
 
-def _json_from(raw):
+def parse_json(raw):
     text = str(raw or '').strip()
     if not text:
         raise ValueError('empty json')
@@ -914,6 +946,9 @@ def _json_from(raw):
             continue
     i, j = cleaned.find('{'), cleaned.rfind('}')
     return json.loads(cleaned[i:j + 1] if i >= 0 and j > i else cleaned)
+
+
+_json_from = parse_json
 
 
 class _BatchCancel:
@@ -1002,12 +1037,18 @@ def _call_complete(settings, name, msgs, json_mode=True, cancel=None):
         return complete(settings, name, msgs, json_mode=json_mode)
 
 
-def translate_batch(settings, name, items, title, teacher, context_before='', cancel=None):
-    payload = {str(i): t for i, t in items}
+def _batch_prefix(title, teacher) -> str:
+    """跨批完全字节一致的静态前缀（课程标题 + 术语表），放于消息最前以命中 Prompt Caching。"""
     tb = teacher_block(teacher)
-    user = (f'课程标题：{title}\n' + (tb + '\n' if tb else '') +
-            (f'前文（仅供参考，不要翻译）：{context_before}\n' if context_before else '') +
-            '请翻译下面的字幕（JSON，键是编号）：\n' + json.dumps(payload, ensure_ascii=False))
+    return f'课程标题：{title}\n' + (tb + '\n' if tb else '')
+
+
+def translate_batch(settings, name, items, title, teacher, context_before='', cancel=None, _prefix=None):
+    payload = {str(i): t for i, t in items}
+    prefix = _prefix if _prefix is not None else _batch_prefix(title, teacher)
+    dynamic = ((f'前文（仅供参考，不要翻译）：{context_before}\n' if context_before else '') +
+               '请翻译下面的字幕（JSON，键是编号）：\n' + json.dumps(payload, ensure_ascii=False))
+    user = prefix + '---\n' + dynamic
     msgs = [{'role': 'system', 'content': TRANSLATE_SYSTEM}, {'role': 'user', 'content': user}]
     for _ in range(3):
         if cancel is not None and cancel.is_set():
@@ -1023,16 +1064,18 @@ def translate_batch(settings, name, items, title, teacher, context_before='', ca
                 return out
         except (ValueError, AttributeError):
             pass
-    raise LlmError('翻译结果格式不对，请重试或换一个 AI 服务')
+    raise LlmError('bad_output', '翻译结果格式不对，请重试或换一个 AI 服务', retryable=True)
 
 
 def translate_all(settings, name, segments, title, teacher, cancel, progress, on_part):
+    prefix = _batch_prefix(title, teacher)
+
     def work(b, stop):
         if stop.is_set():
             return {}
         first = b[0][0]
         before = ' '.join(t for i, t in segments if first - 3 <= i < first)
-        return translate_batch(settings, name, b, title, teacher, before, cancel=stop)
+        return translate_batch(settings, name, b, title, teacher, before, cancel=stop, _prefix=prefix)
     _batches(segments, 30, 3, work, cancel, progress, on_part, '翻译中')
 
 
@@ -1047,14 +1090,15 @@ CORRECT_SYSTEM = (
 )
 
 
-def correct_batch(settings, name, items, title, teacher, before='', after='', visual='', cancel=None):
+def correct_batch(settings, name, items, title, teacher, before='', after='', visual='', cancel=None, _prefix=None):
     """返回 (改动 {编号: 新句子}, 存疑 {编号: 原因})。visual：同一时间段的画面记录。"""
     payload = {str(i): t for i, t in items}
-    user = (f'课程标题：{title}\n' + teacher_block(teacher) + '\n' +
-            (f'同一时间段的画面（一句话说明，仅供参考）：\n{visual}\n' if visual else '') +
-            (f'前文（仅供参考，不要输出）：{before}\n' if before else '') +
-            (f'后文（仅供参考，不要输出）：{after}\n' if after else '') +
-            '请校对下面的字幕（JSON，键是编号）：\n' + json.dumps(payload, ensure_ascii=False))
+    prefix = _prefix if _prefix is not None else _batch_prefix(title, teacher)
+    dynamic = ((f'同一时间段的画面（一句话说明，仅供参考）：\n{visual}\n' if visual else '') +
+               (f'前文（仅供参考，不要输出）：{before}\n' if before else '') +
+               (f'后文（仅供参考，不要输出）：{after}\n' if after else '') +
+               '请校对下面的字幕（JSON，键是编号）：\n' + json.dumps(payload, ensure_ascii=False))
+    user = prefix + '---\n' + dynamic
     msgs = [{'role': 'system', 'content': CORRECT_SYSTEM}, {'role': 'user', 'content': user}]  # noqa: E501
     for _ in range(3):
         if cancel is not None and cancel.is_set():
@@ -1076,7 +1120,7 @@ def correct_batch(settings, name, items, title, teacher, before='', after='', vi
             return fixed, flagged
         except (ValueError, AttributeError):
             pass
-    raise LlmError('校对结果格式不对，请重试或换一个 AI 服务')
+    raise LlmError('bad_output', '校对结果格式不对，请重试或换一个 AI 服务', retryable=True)
 
 
 def apply_fixes(text, fixes):
@@ -1090,6 +1134,7 @@ def apply_fixes(text, fixes):
 def correct_all(settings, name, segments, title, teacher, cancel, progress, on_part, times=None, frames=None):
     texts = dict(segments)
     times = times or {}
+    prefix = _batch_prefix(title, teacher)
     from .frames import notes_text
 
     def work(b, stop):
@@ -1101,7 +1146,7 @@ def correct_all(settings, name, segments, title, teacher, cancel, progress, on_p
         visual = ''
         if frames and first in times and last in times:
             visual = notes_text(frames, times[first] - 20, times[last] + 20, 6000)
-        return correct_batch(settings, name, b, title, teacher, before, after, visual, cancel=stop)
+        return correct_batch(settings, name, b, title, teacher, before, after, visual, cancel=stop, _prefix=prefix)
     _batches(segments, CORRECT_BATCH, 3, work, cancel, progress, on_part, 'AI 校对中')
 
 

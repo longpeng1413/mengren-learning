@@ -1466,12 +1466,14 @@ mp3.unlink()
 import ast, re  # noqa: E402,E401
 from webview.util import parse_file_type  # noqa: E402
 bad = []
-for node in ast.walk(ast.parse((ROOT / 'app' / 'bridge.py').read_text(encoding='utf-8'))):
-    if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.search(r'\(\*\.[^)]*\)$', node.value):
-        try:
-            parse_file_type(node.value)
-        except ValueError:
-            bad.append(node.value)
+_dlg_files = [ROOT / 'app' / 'bridge.py'] + sorted((ROOT / 'app' / 'api').glob('*.py'))
+for _df in _dlg_files:
+    for node in ast.walk(ast.parse(_df.read_text(encoding='utf-8'))):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.search(r'\(\*\.[^)]*\)$', node.value):
+            try:
+                parse_file_type(node.value)
+            except ValueError:
+                bad.append(node.value)
 check('选择文件对话框的筛选写法都是对的', not bad, bad)
 
 # 老师工作台（core/mentor.py）：导入蒸馏好的老师文件夹，按老师画像对话，收藏到 Obsidian
@@ -2432,6 +2434,316 @@ try:
 finally:
     update.work_dir = _uw_keep
     update._clean_cancel.clear()
+
+# ------------------------------------------------------------ 里程碑 2 专项测试 ----
+# 1. 里程碑 1 遗留 3 个边角点修复验证
+from core import store as _store, chatgpt_auth as _cg_auth, codex_auth as _cx_auth  # noqa: E402
+check('canonical_path：支持 \\\\localhost\\C$ 且不误转非字母盘符',
+      _store.canonical_path(r'\\localhost\C$') == _store.canonical_path('C:\\')
+      and _store.canonical_path(r'\\localhost\1$\abc') != _store.canonical_path('1:\\abc'))
+_cg_login = _cg_auth._Login(1455)
+_cg_login.code, _cg_login.done = 'ok_code', True
+check('chatgpt_auth._Login.accept：done 时跳过写入防止误覆盖',
+      _cg_login.accept('/auth/callback?error=access_denied') is True and _cg_login.error is None and _cg_login.code == 'ok_code')
+_cx_login = _cx_auth._Login()
+_cx_login.code, _cx_login.exchanging = 'ok_code2', True
+check('codex_auth._Login.accept：exchanging 时跳过写入防止误覆盖',
+      _cx_login.accept('/auth/callback?error=access_denied') is True and _cx_login.error is None and _cx_login.code == 'ok_code2')
+
+# 2. retriever 本地检索引擎：术语加权、停用词抗干扰、英文完整匹配、追问衰减、重叠滑窗合并、缓存命中
+from core import retriever  # noqa: E402
+_r_items = [
+    {'id': 1, 'text': '今天我们来讲一下怎么看天气和心情的变化，其实大家不用太在意'},
+    {'id': 2, 'text': '这是关于 峰级线 和 ema20 的核心战法，突破后回踩确认'},
+    {'id': 3, 'text': '普通趋势线也可以作为辅助参考'},
+]
+_r_hits = mentor.rank('请问老师怎么用 ema20 和峰级线', _r_items, lambda x: x['text'], 2, terms={'峰级线', 'ema20'})
+check('retriever：术语加权 + 停用词过滤 + 英文完整词匹配',
+      bool(_r_hits) and _r_hits[0]['id'] == 2, _r_hits)
+_r_decay = mentor.rank([('均线斜率', 1.0), ('天气心情', 0.3)], [
+    {'id': 'a', 'text': '天气心情很好'},
+    {'id': 'b', 'text': '均线斜率决定趋势强弱'},
+], lambda x: x['text'], 1)
+check('retriever：多轮追问权重衰减（1.0 vs 0.3）优先命中当前问题', _r_decay and _r_decay[0]['id'] == 'b', _r_decay)
+_r_segs = [{'start': float(i * 10), 'end': float(i * 10 + 9), 'text': f'第{i}句。'} for i in range(8)]
+_r_wins = retriever.build_windows('S01', _r_segs, window_sec=45.0, step_sec=30.0)
+_r_merged = retriever.merge_windows(_r_wins[:2])
+check('retriever：45s/30s 重叠滑窗切片与合并去重',
+      len(_r_wins) >= 2 and _r_wins[1]['start'] >= 30.0 and len(_r_merged) == 1 and _r_merged[0]['text'].count('第3句。') == 1,
+      (_r_wins, _r_merged))
+_t_bm0 = time.perf_counter()
+_ = retriever.rank('峰级线 ema20', _r_items, lambda x: x['text'], 2, terms={'峰级线'}, cache_key='bm25_test')
+_t_bm1 = (time.perf_counter() - _t_bm0) * 1000.0
+check(f'retriever：倒排表缓存检索耗时 < 10ms（{_t_bm1:.2f}ms）', _t_bm1 < 10.0)
+
+# 3. jobs TTL 回收与 poll_grace 保护 + distill/roundtable _running 清理
+_j1 = jobs.start('test_ttl', lambda j: {'ok': 1})
+_j2 = jobs.start('test_grace', lambda j: {'ok': 2})
+time.sleep(0.15)
+with _j1.lock:
+    _j1.finished_at = time.monotonic() - 700.0
+    _j1.last_polled_at = time.monotonic() - 100.0
+with _j2.lock:
+    _j2.finished_at = time.monotonic() - 700.0
+    _j2.last_polled_at = time.monotonic()  # 刚被轮询过，受 poll_grace 保护
+jobs.prune(ttl=600.0, max_finished=100, poll_grace=30.0)
+check('jobs.prune：过期未轮询任务被回收，刚轮询过的终态任务保留',
+      jobs.get(_j1.id) is None and jobs.get(_j2.id) is not None)
+
+# 4. config.set_position 防抖 + flush_positions 落盘
+_pos_p = str(MEDIA / '演示视频.mp4')
+config.flush_positions()
+_pos_before = config.POSITIONS_FILE.read_text(encoding='utf-8') if config.POSITIONS_FILE.exists() else '{}'
+config.set_position(_pos_p, 77.5, 120.0)
+check('config.set_position：写入后内存立即生效、防抖期未立即重写磁盘',
+      config.get_position(_pos_p) == 77.5
+      and (config.POSITIONS_FILE.read_text(encoding='utf-8') if config.POSITIONS_FILE.exists() else '{}') == _pos_before)
+config.flush_positions()
+check('config.flush_positions：强制落盘后磁盘已保存最新进度',
+      json.loads(config.POSITIONS_FILE.read_text(encoding='utf-8'))[os.path.abspath(_pos_p).lower()]['t'] == 77.5)
+
+# 5. log.SecretMaskFilter & _MaskingFormatter 密钥打码（含 traceback）
+import logging as _logging, io as _io  # noqa: E402,E401
+from core.log import SecretMaskFilter, _MaskingFormatter  # noqa: E402
+_sio = _io.StringIO()
+_sh = _logging.StreamHandler(_sio)
+_sh.setFormatter(_MaskingFormatter('%(message)s', extra_secrets=('my-custom-secret-998877',)))
+_sh.addFilter(SecretMaskFilter(extra_secrets=('my-custom-secret-998877',)))
+_tlog = _logging.getLogger('mengren.mask_test')
+_tlog.propagate = False
+_tlog.handlers[:] = [_sh]
+_tlog.setLevel(_logging.INFO)
+_tlog.info('key=sk-1234567890abcdef12345678 custom=my-custom-secret-998877')
+try:
+    raise RuntimeError('Bearer secret_token_abcdef1234567890')
+except RuntimeError:
+    _tlog.exception('异常含密钥')
+_masked_out = _sio.getvalue()
+check('log.SecretMaskFilter：普通日志与异常堆栈里的密钥均已脱敏',
+      'sk-1234567890abcdef12345678' not in _masked_out
+      and 'my-custom-secret-998877' not in _masked_out
+      and 'secret_token_abcdef1234567890' not in _masked_out
+      and '••••' in _masked_out, _masked_out)
+
+# 6. events.py 150ms 节流合并、mark_closing 停推、异常静默降级
+from core import events  # noqa: E402
+_ev_calls = []
+
+
+class _FakeWin:
+    def evaluate_js(self, js):
+        _ev_calls.append(js)
+
+
+events.attach(_FakeWin())
+events.emit('job.items', {'id': 'j1', 'items': ['a']}, key='j1')
+events.emit('job.items', {'id': 'j1', 'items': ['b', 'c']}, key='j1')
+time.sleep(0.28)
+check('events：150ms 节流合并同 key 的 items 列表',
+      len(_ev_calls) == 1 and '"items": ["a", "b", "c"]' in _ev_calls[0], _ev_calls)
+events.mark_closing()
+_ev_before = len(_ev_calls)
+events.emit('job.progress', {'id': 'j1', 'progress': 0.9}, key='j1', immediate=True)
+time.sleep(0.1)
+check('events.mark_closing：置位后立即停止推送', len(_ev_calls) == _ev_before)
+events.stop()
+
+# 7. media.silences numpy 实现与取消 + frames.grab(crop) Pillow 裁剪不调 ffmpeg
+import wave as _wave, numpy as _np  # noqa: E402,E401
+_sil_wav = TMP / 'sil_test.wav'
+_sr = 16000
+_tone = (_np.sin(2 * _np.pi * 440 * _np.arange(_sr) / _sr) * 12000).astype(_np.int16)
+_zero = _np.zeros(_sr, dtype=_np.int16)
+_pcm = _np.concatenate([_tone, _zero, _tone])
+with _wave.open(str(_sil_wav), 'wb') as _wf:
+    _wf.setnchannels(1)
+    _wf.setsampwidth(2)
+    _wf.setframerate(_sr)
+    _wf.writeframes(_pcm.tobytes())
+_mids = media.silences(_sil_wav)
+check('media.silences：numpy 检出中间静音段中点约 1.5s', bool(_mids) and any(1.2 <= m <= 1.8 for m in _mids), _mids)
+_sil_cancel = threading.Event()
+_sil_cancel.set()
+_sil_cancelled = False
+try:
+    media.silences(_sil_wav, cancel=_sil_cancel)
+except media.MediaError as _e:
+    _sil_cancelled = _e.code == 'cancelled' or '取消' in str(_e)
+check('media.silences：支持 cancel 立即中断', _sil_cancelled)
+
+_orig_media_run = media.run
+_ff_called = [0]
+
+
+def _no_ff_run(*a, **k):
+    _ff_called[0] += 1
+    return _orig_media_run(*a, **k)
+
+
+_full_shot = frames.grab(mp4, 3.0)  # 先确保整图已缓存
+media.run = _no_ff_run
+try:
+    _crop_pil = frames.grab(mp4, 3.0, crop=[0.1, 0.1, 0.6, 0.6])
+finally:
+    media.run = _orig_media_run
+check('frames.grab(crop)：Pillow 直接裁剪已缓存整图，0 次调用 ffmpeg',
+      _crop_pil.is_file() and _crop_pil.stat().st_size > 0 and _ff_called[0] == 0, (_crop_pil, _ff_called[0]))
+
+# 8. ppocr 常驻 worker JSONL 协议 & 异常退出自动拉起重试（mock）
+from core import ppocr  # noqa: E402
+_pp_in = _io.StringIO(json.dumps({'cmd': 'ping'}) + '\n' + json.dumps({'img': 'fake.png'}) + '\n' + json.dumps({'cmd': 'quit'}) + '\n')
+_pp_out = _io.StringIO()
+ppocr.serve(idle_timeout=0, stdin=_pp_in, stdout=_pp_out, engine_factory=lambda: (lambda p: type('O', (), {'txts': ['测试'], 'boxes': [[[1, 2], [10, 2], [10, 8], [1, 8]]], 'scores': [0.99]})()))
+_pp_lines = [json.loads(x) for x in _pp_out.getvalue().strip().splitlines()]
+check('ppocr.serve：JSONL 协议正常响应 ping / img / quit',
+      len(_pp_lines) == 3 and _pp_lines[0].get('pong') and _pp_lines[1]['lines'][0]['text'] == '测试' and _pp_lines[2].get('bye'), _pp_lines)
+
+_spawn_cnt = [0]
+
+
+class _CrashOnceClient(ppocr._WorkerClient):
+    def _request_once(self, img_path, timeout):
+        _spawn_cnt[0] += 1
+        if _spawn_cnt[0] == 1:
+            raise RuntimeError('认字进程意外退出')
+        return [{'text': '恢复成功', 'box': [0, 0, 10, 10]}]
+
+
+_cc = _CrashOnceClient()
+_cc_res = _cc.recognize(Path('x.png'))
+check('ppocr._WorkerClient：子进程意外退出时自动拉起重试 1 次成功', _spawn_cnt[0] == 2 and _cc_res[0]['text'] == '恢复成功')
+
+# 9. ocr._WinOcrSession 长驻管道协议（mock 进程）
+class _MockPipeProc:
+    def __init__(self):
+        self.stdin = _io.StringIO()
+        self.stdout = _io.StringIO(json.dumps({'ok': True, 'w': 100, 'h': 50, 'lines': [{'text': '一页', 'words': [{'x': 1, 'y': 1, 'w': 10, 'h': 10}]}]}) + '\n')
+        self.stderr = _io.StringIO()
+
+    def poll(self):
+        return None
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        pass
+
+
+_sess = ocr._WinOcrSession('zh-Hans-CN', proc_factory=lambda lang: _MockPipeProc())
+_sess_r = _sess.recognize_page(Path('p0001.png'))
+_sess.close()
+check('ocr._WinOcrSession：单次长驻管道识别单页 JSON 返回正确', _sess_r['w'] == 100 and _sess_r['lines'][0]['text'] == '一页', _sess_r)
+
+# 10. llm Prompt Caching 跨批前缀一致 & Claude/Gemini _record_usage
+_seen_users = []
+_orig_complete = _llm.complete
+
+
+def _cap_complete(settings, name, messages, json_mode=False, cancel=None):
+    _seen_users.append(messages[1]['content'])
+    return json.dumps({'译文': {str(i): f'译{i}' for i in range(60)}}, ensure_ascii=False)
+
+
+_llm.complete = _cap_complete
+try:
+    _segs_pc = [(i, f'Line {i}') for i in range(45)]
+    _llm.translate_all(config.load(), 'openai', _segs_pc, '缓存课', {'name': '测试老师', 'terms': 'Alpha, Beta'}, threading.Event(), lambda *a: None, lambda *a: None)
+finally:
+    _llm.complete = _orig_complete
+check('llm Prompt Caching：跨批消息静态前缀完全字节一致',
+      len(_seen_users) == 2 and _seen_users[0].split('---\n', 1)[0] == _seen_users[1].split('---\n', 1)[0], _seen_users)
+
+_u_sink = []
+_us_cfg = copy.deepcopy(config.load())
+_us_cfg['_usage'] = _u_sink
+_us_cfg['_task'] = 'summary'
+_llm._record_usage(_us_cfg, 'claude', {'input_tokens': 100, 'output_tokens': 25, 'cache_read_input_tokens': 40})
+_llm._record_usage(_us_cfg, 'gemini', {'promptTokenCount': 200, 'candidatesTokenCount': 30, 'cachedContentTokenCount': 50, 'thoughtsTokenCount': 10})
+check('llm._record_usage：补齐 Claude 与 Gemini 用量及缓存命中记录',
+      len(_u_sink) == 2 and _u_sink[0]['cached'] == 40 and _u_sink[1]['input'] == 200 and _u_sink[1]['reasoning'] == 10 and _u_sink[1]['cached'] == 50, _u_sink)
+
+# 11. distill / roundtable / book 并发不丢写且按序输出
+from core import distill as _distill, roundtable as _rt  # noqa: E402
+_orig_ext = _distill.extract_lesson
+
+
+def _fake_ext_fast(job, s, name, x, d, frac):
+    time.sleep({'S01': 0.12, 'S02': 0.04, 'S03': 0.01}.get(x['sid'], 0.02))
+    return {'说明': '', '观点': [{'内容': x['sid'] + '观点', '条件': '—', '出处': '00:01', '类型': '观点', '说得很满': False}],
+            '自述': [], '术语': [], '实践': [], '存疑': []}
+
+
+_distill.extract_lesson = _fake_ext_fast
+library.add_files([str(MEDIA / '演示视频.mp4')])
+_dm = _distill.create('并发老师', [str(MEDIA / '演示视频.mp4')])
+_dm2_v = TMP / 'distill_v2.mp4'
+_dm3_v = TMP / 'distill_v3.mp4'
+shutil.copy(MEDIA / '演示视频.mp4', _dm2_v)
+shutil.copy(MEDIA / '演示视频.mp4', _dm3_v)
+for _dv in (_dm2_v, _dm3_v):
+    docs.save(str(_dv), {'version': 1, 'media': str(_dv), 'title': _dv.stem, 'duration': 40,
+                         'segments': [{'start': 0.0, 'end': 2.0, 'text': '讲了一个核心观点', 'tr': ''}]})
+    library.add_files([str(_dv)])
+_distill.add_lessons(_dm['id'], [str(_dm2_v), str(_dm3_v)])
+_orig_stream_d = _llm.stream
+_llm.stream = lambda *a, **k: iter(['## 一、一句话\n\n测试\n## 二、他是谁\n\n测试（S01-01）'])
+try:
+    _dj = jobs.start('distill_conc', lambda j: _distill.run(_dm['id'], j))
+    _t_dj = time.time() + 15.0
+    while _dj.status == 'running' and time.time() < _t_dj:
+        time.sleep(0.05)
+    _dst = _distill.load_state(_dm['id'])
+finally:
+    _distill.extract_lesson = _orig_ext
+    _llm.stream = _orig_stream_d
+check('distill：3节并发提取不丢写且保持 S01/S02/S03 顺序',
+      _dj.status == 'done' and [x['sid'] for x in _dst['lessons'] if x.get('data')] == ['S01', 'S02', 'S03'], _dj.error)
+
+# roundtable 主题蒸馏并发按原老师顺序合并
+_dm_b = _distill.create('并发老师B', [str(_dm2_v)])
+for _m_item in (_dm, _dm_b):
+    _f_item = Path(_m_item['folder'])
+    _f_item.mkdir(parents=True, exist_ok=True)
+    (_f_item / '01、观点库（逐节提取）.md').write_text(
+        '| 编号 | 课程 | 笔记 |\n| --- | --- | --- |\n| S01 | 课 | [[课]] |\n\n'
+        '| 编号 | 观点 | 条件 / 边界 | 出处 | 类型 |\n| --- | --- | --- | --- | --- |\n'
+        '| S01-01 | 风险控制是交易第一原则。 | — | S01 00:01 | 观点 |\n', encoding='utf-8')
+    (_f_item / '03、老师画像（对话用）.md').write_text('# 画像\n', encoding='utf-8')
+_orig_stream_rt = _llm.stream
+_llm.stream = lambda s, n, msgs, *a, **kw: iter([
+    '### 他的主要观点\n\n- 风险控制［S01-01］' if '主题蒸馏」的第一步' in str(msgs[0]['content']) else '## 一、一句话\n\n主题合并结论。\n\n## 二、每位老师怎么说\n\n### 并发老师\n\n好'
+])
+try:
+    _rt_res = _rt.start_topic('风险控制', [_dm['id'], _dm_b['id']], _rt.TOPIC_FOLDERS[0])
+    _t_rt = time.time() + 15.0
+    while _rt.running(_rt_res['topic']['id']) and time.time() < _t_rt:
+        time.sleep(0.05)
+    _rt_doc = _rt.get_topic(_rt_res['topic']['id'])
+finally:
+    _llm.stream = _orig_stream_rt
+check('roundtable：主题蒸馏多老师并发整理并按原顺序合并完成',
+      _rt_doc['topic']['done'] is True and '主题合并结论' in _rt_doc['text'], _rt_doc)
+
+# 12. AppError 结构化错误分类 + bridge 懒加载与非 dict 入参兜底
+from core.errors import AppError  # noqa: E402
+_err_c = tasks.classify(AppError('quota', '自定义限额', retryable=False))
+check('AppError：tasks.classify 优先读取结构化 code 与 retryable', _err_c[:2] == ('quota', False))
+_bad_body_res = api.call('settings', ['not', 'a', 'dict'])
+check('Api.call：非 dict 入参返回友好中文错误而非崩溃', _bad_body_res['ok'] is False and '参数' in _bad_body_res['error'], _bad_body_res)
+
+_lazy_probe = subprocess.run(
+    [sys.executable, '-c',
+     'import sys; sys.path.insert(0, r"' + str(ROOT / 'app') + '"); import bridge; '
+     'heavy = [m for m in ("requests", "PIL", "core.book", "core.distill", "core.roundtable", "core.local_asr", "core.ocr", "core.shotedit") if m in sys.modules]; '
+     'print(",".join(heavy))'],
+    capture_output=True, text=True, encoding='utf-8',
+)
+check('bridge 懒加载：导入 bridge 后未加载任何重型核心模块',
+      _lazy_probe.returncode == 0 and _lazy_probe.stdout.strip() == '', _lazy_probe.stdout)
+
+from core import index as _idx_end  # noqa: E402
+_idx_end.close_all()
 
 print(f'\n全部通过：{passed} 项')
 import logging  # noqa: E402

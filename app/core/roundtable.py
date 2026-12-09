@@ -22,6 +22,7 @@ import uuid
 from pathlib import Path
 
 from . import config, distill, llm, mentor, tasks
+from .errors import AppError
 
 ROUND_DIR = config.DATA_DIR / 'roundtables'
 TOPIC_DIR = config.DATA_DIR / 'topics'
@@ -30,6 +31,7 @@ TOPIC_FOLDERS = ['01、交易认知相关资料', '02、交易系统相关资料
                  '05、执行力管理相关资料', '06、跨主题综合资料']
 TOPIC_ATOMS = 80        # 主题蒸馏时每位老师最多带上多少条相关观点
 TOPIC_WINDOWS = 8       # 和相关的课程原文片段
+TOPIC_WORKERS = 3       # 主题蒸馏多老师安全并发路数
 BACKUP_KEEP = 30
 REF_RE = re.compile(r'[［\[]\s*([^\s［\]］\[]{1,20})\s+(S\d{2,3}-[A-Za-z0-9]+|S\d{2,3}\s+\d{1,2}:\d{2}(?::\d{2})?)')
 
@@ -37,8 +39,8 @@ _running = {}           # 圆桌讨论id / 主题蒸馏id → job
 _lock = threading.Lock()
 
 
-class RoundError(Exception):
-    pass
+class RoundError(AppError):
+    default_code = 'service'
 
 
 # ------------------------------------------------------------- 提示词 ----
@@ -145,7 +147,7 @@ def _safe(s, n=24):
 
 def _uri(path):
     vault = (config.load().get('obsidian') or {}).get('vault') or ''
-    if not vault or not mentor._norm(path).startswith(mentor._norm(vault).rstrip('\\/') + '\\'):
+    if not vault or not mentor.norm_path(path).startswith(mentor.norm_path(vault).rstrip('\\/') + '\\'):
         return ''
     from urllib.parse import quote
     import os
@@ -192,7 +194,7 @@ def _atoms_link(m):
     vault = (config.load().get('obsidian') or {}).get('vault') or ''
     if not a:
         return m['name']
-    if vault and mentor._norm(a).startswith(mentor._norm(vault).rstrip('\\/') + '\\'):
+    if vault and mentor.norm_path(a).startswith(mentor.norm_path(vault).rstrip('\\/') + '\\'):
         rel = os.path.relpath(a, vault).replace('\\', '/')[:-3]
         return f'[[{rel}|{m["name"]}的观点库]]'
     return f'{m["name"]}的观点库'
@@ -211,7 +213,7 @@ def bad_refs(text, mentors_by_name):
             ov = mentor.overview(m['id'])
             cache[m['id']] = (set(ov['atoms']), {s['sid'] for s in ov['mentor'].get('sources') or []})
         atoms, sids = cache[m['id']]
-        ok = ref in atoms or distill._norm_id(ref) in atoms if '-' in ref else ref.split()[0] in sids
+        ok = ref in atoms or distill.norm_id(ref) in atoms if '-' in ref else ref.split()[0] in sids
         if not ok:
             bad.append(f'{name} {ref}')
     return sorted(set(bad))
@@ -220,16 +222,31 @@ def bad_refs(text, mentors_by_name):
 def running(key):
     with _lock:
         job = _running.get(key)
-        return job.id if job and job.status == 'running' else None
+        if job and job.status == 'running':
+            return job.id
+        if job is not None:
+            _running.pop(key, None)
+        return None
 
 
 def _start(key, kind, fn):
     from . import jobs
     with _lock:
+        for k in [k for k, v in _running.items() if v.status != 'running']:
+            _running.pop(k, None)
         job = _running.get(key)
         if job and job.status == 'running':
             raise RoundError('上一次还没做完，请等它做完或先停止')
-        job = jobs.start(kind, fn)
+
+        def _wrapped(j):
+            try:
+                return fn(j)
+            finally:
+                with _lock:
+                    if _running.get(key) is j:
+                        _running.pop(key, None)
+
+        job = jobs.start(kind, _wrapped)
         _running[key] = job
     return job
 
@@ -245,7 +262,7 @@ def list_rounds():
     out = []
     if ROUND_DIR.is_dir():
         for p in ROUND_DIR.glob('*.json'):
-            c = mentor._load_json(p)
+            c = mentor.load_json(p)
             if c:
                 out.append({'id': c['id'], 'title': c.get('title') or '新的圆桌讨论', 'updated': c.get('updated', ''),
                             'names': [x['name'] for x in c.get('people') or []], 'count': len(c.get('messages') or []),
@@ -254,7 +271,7 @@ def list_rounds():
 
 
 def load_round(cid):
-    c = mentor._load_json(_rpath(cid))
+    c = mentor.load_json(_rpath(cid))
     if not c:
         raise RoundError('这个圆桌讨论不见了')
     return c
@@ -262,7 +279,7 @@ def load_round(cid):
 
 def _save_round(c):
     c['updated'] = _now()
-    mentor._save_json(_rpath(c['id']), c)
+    mentor.save_json(_rpath(c['id']), c)
 
 
 def new_round(mids):
@@ -318,7 +335,7 @@ def _say(job, s, name, messages, label, who, c, msg):
             job.push([{'kind': 'text', 'who': who, 'text': p}])
     stopped = False
     try:
-        distill._ask(job, s, name, messages, label, on_piece=piece)
+        distill.ask_ai(job, s, name, messages, label, on_piece=piece)
     except tasks.WorkError as e:
         if e.code != 'cancelled':
             raise
@@ -326,7 +343,7 @@ def _say(job, s, name, messages, label, who, c, msg):
     text = ''.join(parts).strip()
     if text:
         cur = load_round(c['id'])
-        cur['messages'].append(dict(msg, content=text + ('\n\n（已停止）' if stopped else ''), model=distill._model(s, name), time=_now()))
+        cur['messages'].append(dict(msg, content=text + ('\n\n（已停止）' if stopped else ''), model=distill.model_label(s, name), time=_now()))
         _save_round(cur)
     job.push([{'kind': 'done', 'who': who}])
     return stopped
@@ -451,7 +468,7 @@ def save_round(cid, folder):
     c = load_round(cid)
     if not any(x['role'] != 'user' for x in c['messages']):
         raise RoundError('还没有老师回答，没有可收藏的')
-    base = Path(distill._vault()) / distill.KB_DIR / TOPIC_SUB / folder
+    base = Path(distill.require_vault()) / distill.KB_DIR / TOPIC_SUB / folder
     old = (c.get('saved') or {}).get('path') or ''
     path = Path(old) if old and Path(old).parent == base else base / f'{time.strftime("%Y%m%d")}、{_safe(c["title"])}、多位老师讨论.md'
     _write_md(path, round_md(c), '圆桌讨论')
@@ -471,18 +488,18 @@ def list_topics():
     out = []
     if TOPIC_DIR.is_dir():
         for p in TOPIC_DIR.glob('*.json'):
-            t = mentor._load_json(p)
+            t = mentor.load_json(p)
             if t:
                 out.append(dict(t, running=running(t['id'])))
     return sorted(out, key=lambda t: t.get('created', ''), reverse=True)
 
 
 def get_topic(tid):
-    t = mentor._load_json(_tpath(tid))
+    t = mentor.load_json(_tpath(tid))
     if not t:
         raise RoundError('这个主题蒸馏的记录不见了')
     f = t.get('file') or ''
-    text = mentor._read(f) if f and Path(f).is_file() else ''
+    text = mentor.read_text(f) if f and Path(f).is_file() else ''
     names = {p['name']: p['mid'] for p in t.get('people') or []}
     return {'topic': dict(t, running=running(tid)), 'text': text, 'uri': _uri(f) if text else '', 'names': names}
 
@@ -496,7 +513,7 @@ def delete_topic(tid):
 
 def _reviewed(m):
     a = mentor.files_of(m['folder']).get('atoms')
-    hit = re.search(r'^来源人工校对:\s*(\d+)/(\d+)', mentor._read(a)[:2000], re.M) if a else None
+    hit = re.search(r'^来源人工校对:\s*(\d+)/(\d+)', mentor.read_text(a)[:2000], re.M) if a else None
     return f'{hit.group(1)}/{hit.group(2)} 节人工校对过' if hit else '人工校对情况未记录'
 
 
@@ -508,25 +525,35 @@ def start_topic(topic, mids, folder, note='', tid=None):
     if folder not in TOPIC_FOLDERS:
         raise RoundError('请选结果放在哪个主题文件夹')
     mids = _check_mids(mids)
-    distill._vault()
+    distill.require_vault()
     s, name = llm.for_task(config.load(), 'distill')
     llm.check(s, name)
-    t = mentor._load_json(_tpath(tid)) if tid else None
+    t = mentor.load_json(_tpath(tid)) if tid else None
     t = t or {'id': uuid.uuid4().hex[:12], 'created': _now()}
     t.update(topic=topic, folder=folder, note=str(note or '').strip(), people=[{'mid': m, 'name': mentor.get(m)['name']} for m in mids],
              done=False, updated=_now())
-    mentor._save_json(_tpath(t['id']), t)
+    mentor.save_json(_tpath(t['id']), t)
 
     def run(job):
-        per, n = [], len(mids)
+        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+        n = len(mids)
+        per = [None] * n
         q = topic + ' ' + t['note']
-        for k, mid in enumerate(mids):
+        abort = threading.Event()
+        sub_job = type('SubJob', (), {
+            'cancel': llm._BatchCancel(job.cancel, abort),
+            'progress': job.progress,
+            'report': lambda self, f, msg=None: job.report(f, msg),
+        })()
+
+        def _one_teacher(idx, mid):
             m = mentor.get(mid)
-            job.report(0.8 * k / n, f'整理「{m["name"]}」关于「{topic}」讲了什么（{k + 1}/{n}）…')
             f = mentor.files_of(m['folder'])
-            atoms = list(mentor.parse_atoms(mentor._read(f['atoms'])).values())
-            picked = mentor.rank(q, atoms, lambda a: a['text'] + a['cond'], TOPIC_ATOMS)
-            wins = sorted(mentor.rank(q, mentor._windows(m), lambda w: w['text'], TOPIC_WINDOWS), key=lambda w: (w['sid'], w['start']))
+            atoms = list(mentor.parse_atoms(mentor.read_text(f['atoms'])).values())
+            terms = mentor._mentor_terms(m, mentor.read_text(f['atoms']))
+            picked = mentor.rank(q, atoms, lambda a: a['text'] + a['cond'], TOPIC_ATOMS, terms=terms)
+            wins = sorted(mentor.rank(q, mentor.lesson_windows(m), lambda w: w['text'], TOPIC_WINDOWS, terms=terms),
+                          key=lambda w: (w['sid'], w['start']))
             srcs = m.get('sources') or []
             info = f'{len(srcs)} 节课，{_reviewed(m)}'
             if not picked and not wins:
@@ -535,17 +562,44 @@ def start_topic(topic, mids, folder, note='', tid=None):
                 user = (f'主题：{topic}\n' + (f'用户想重点看：{t["note"]}\n' if t['note'] else '') + f'老师：{m["name"]}（{info}）\n课程：\n'
                         + '\n'.join(f'- {x["sid"]}：{x["title"]}' for x in srcs)
                         + '\n\n# 观点库里和主题相关的条目\n' + ('\n'.join(f'- [{a["id"]}]（{a["src"]}，{a["kind"]}）{a["text"]}' + (f'　条件：{a["cond"]}' if a['cond'] else '') for a in picked) or '（没有）')
-                        + '\n\n# 和主题相关的课程原文（字幕片段）\n' + ('\n'.join(f'- [{w["sid"]} {mentor._ts(w["start"])}–{mentor._ts(w["end"])}] {w["text"]}' for w in wins) or '（没有）'))
-                text = distill._ask(job, s, name, [{'role': 'system', 'content': TOPIC_TEACHER_SYSTEM}, {'role': 'user', 'content': user}], f'整理「{m["name"]}」')
-            per.append((m, text, info))
+                        + '\n\n# 和主题相关的课程原文（字幕片段）\n' + ('\n'.join(f'- [{w["sid"]} {mentor.format_ts(w["start"])}–{mentor.format_ts(w["end"])}] {w["text"]}' for w in wins) or '（没有）'))
+                text = distill.ask_ai(sub_job, s, name, [{'role': 'system', 'content': TOPIC_TEACHER_SYSTEM}, {'role': 'user', 'content': user}], f'整理「{m["name"]}」')
+            return idx, (m, text, info)
+
+        workers = min(TOPIC_WORKERS, max(1, n))
+        done_cnt = 0
+        job.report(0.02, f'正在整理 {n} 位老师关于「{topic}」的内容…')
+        pool = ThreadPoolExecutor(max_workers=workers)
+        pending = {pool.submit(_one_teacher, k, mid) for k, mid in enumerate(mids)}
+        try:
+            while pending:
+                if sub_job.cancel.is_set():
+                    abort.set()
+                    raise tasks.WorkError('cancelled', '已取消')
+                finished, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                for fut in finished:
+                    idx, item = fut.result()
+                    if sub_job.cancel.is_set():
+                        abort.set()
+                        raise tasks.WorkError('cancelled', '已取消')
+                    per[idx] = item
+                    done_cnt += 1
+                    job.report(0.8 * done_cnt / max(1, n), f'已整理「{item[0]["name"]}」（{done_cnt}/{n}）…')
+        except BaseException:
+            abort.set()
+            for fut in pending:
+                fut.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
         job.report(0.8, '合并成比较几位老师的文档…')
         user = (f'主题：{topic}\n' + (f'用户想重点看：{t["note"]}\n' if t['note'] else '')
                 + '\n# 资料情况\n' + '\n'.join(f'- {m["name"]}：{info}' for m, _, info in per)
                 + '\n\n# 每位老师关于这个主题的整理\n\n' + '\n\n---\n\n'.join(f'## {m["name"]}\n\n{text}' for m, text, _ in per))
-        body = distill._from_heading(distill._ask(job, s, name, [{'role': 'system', 'content': TOPIC_MERGE_SYSTEM}, {'role': 'user', 'content': user}], '合并主题蒸馏'), '## 一')
+        body = distill.strip_preamble(distill.ask_ai(job, s, name, [{'role': 'system', 'content': TOPIC_MERGE_SYSTEM}, {'role': 'user', 'content': user}], '合并主题蒸馏'), '## 一')
         people = [m for m, _, _ in per]
         bad = bad_refs(body, {m['name']: m for m in people})
-        model = distill._model(s, name)
+        model = distill.model_label(s, name)
         md = (f'---\n类型: 主题蒸馏\n主题: {topic}\n老师:\n' + ''.join(f'  - {m["name"]}\n' for m in people)
               + '状态: AI 蒸馏，待作者审核\n来源人工校对:\n' + ''.join(f'  - {m["name"]}：{info}\n' for m, _, info in per)
               + f'生成: 猛人学习「主题蒸馏」{time.strftime("%Y-%m-%d")} · {model}\ntags:\n  - 课程蒸馏\n  - 主题蒸馏\n---\n\n'
@@ -554,13 +608,13 @@ def start_topic(topic, mids, folder, note='', tid=None):
               '出处 ［老师名 S02-21］ 是那位老师观点库的编号，［老师名 S02 19:54］ 是他第几节课第几分几秒。\n'
               '> 这里写的是「几位老师怎么说」，不是正确答案，也不是你的结论。\n\n' + body.strip() + '\n'
               + (f'\n---\n\n> 程序检查：上面有 {len(bad)} 处出处在那位老师的资料里找不到（可能是 AI 写错了），审核时留意：' + '、'.join(bad[:30]) + '\n' if bad else ''))
-        base = Path(distill._vault()) / distill.KB_DIR / TOPIC_SUB / folder
+        base = Path(distill.require_vault()) / distill.KB_DIR / TOPIC_SUB / folder
         old = Path(t['file']) if t.get('file') and Path(t['file']).parent == base else None
         path = old or base / f'{time.strftime("%Y%m%d")}、{_safe(topic)}、跨来源蒸馏.md'
         _write_md(path, md, '主题蒸馏')
-        cur = mentor._load_json(_tpath(t['id'])) or t
+        cur = mentor.load_json(_tpath(t['id'])) or t
         cur.update(file=str(path), done=True, updated=_now(), model=model, bad_refs=len(bad))
-        mentor._save_json(_tpath(t['id']), cur)
+        mentor.save_json(_tpath(t['id']), cur)
         return {'topic': cur, 'file': str(path), 'uri': _uri(path), 'bad_refs': len(bad)}
     job = _start(t['id'], 'topic', run)
     return {'job': job.id, 'topic': t}

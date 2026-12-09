@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 
 from . import config, doc as docs
-from .book import LIB_EXT
+from .paths import BOOK_LIB_EXT as LIB_EXT
 from .log import log
 from .media import AUDIO_EXT, MEDIA_EXT
 
@@ -125,12 +125,164 @@ def _mutate(fn):
     return config.mutate_library(lambda raw: fn(_norm_lib(raw)))
 
 
-def _status(path, positions, env=None):
+def _env_sig(path, env) -> str:
+    if env is None:
+        return ''
+    tid = _nearest(env['binds'], path) or ''
+    has_teacher = '1' if (tid and tid in env['facts']['teachers']) else '0'
+    no_sum = '1' if _nearest(env['summary'], path) == 'off' else '0'
+    s = env['facts']['settings']
+    auto_rev = '1' if s.get('auto_review', True) else '0'
+    last_lang = str(s.get('last_lang') or 'zh')
+    return f'{tid}|{has_teacher}|{no_sum}|{auto_rev}|{last_lang}'
+
+
+def _wf_stub(d: dict) -> dict:
+    """提取用于 workflow.pending_steps 判断的极简摘要，避免把整份字幕存入 SQLite。"""
+    if d.get('kind') == 'book':
+        chs = [{'title': c.get('title') or '', 'md': '1' if (c.get('md') or '').strip() else ''}
+               for c in (d.get('chapters') or []) if isinstance(c, dict)]
+        return {'kind': 'book', 'teacher': str(d.get('teacher') or ''), 'chapters': chs,
+                'overview': '1' if (d.get('overview') or '').strip() else '',
+                'steps': d.get('steps') if isinstance(d.get('steps'), dict) else {}}
+    segs = [s for s in (d.get('segments') or []) if isinstance(s, dict)]
+    has_seg = bool(segs)
+    has_nonempty = any(str(s.get('text') or '').strip() for s in segs)
+    has_missing_tr = any(str(s.get('text') or '').strip() and not str(s.get('tr') or '').strip() for s in segs)
+    stub_segs = []
+    if has_seg:
+        if has_missing_tr:
+            stub_segs.append({'start': 0, 'end': 1, 'text': 'x', 'tr': ''})
+        elif has_nonempty:
+            stub_segs.append({'start': 0, 'end': 1, 'text': 'x', 'tr': 'x'})
+        else:
+            stub_segs.append({'start': 0, 'end': 1, 'text': '', 'tr': ''})
+    return {
+        'teacher': str(d.get('teacher') or ''),
+        'lang': d.get('lang'),
+        'corrected': bool(d.get('corrected')),
+        'summary': 'x' if str(d.get('summary') or '').strip() else '',
+        'steps': d.get('steps') if isinstance(d.get('steps'), dict) else {},
+        'terms_pending': bool(d.get('terms_pending')),
+        'segments': stub_segs,
+    }
+
+
+def cached_wf_doc(path: str, idx_map: dict):
+    """从 index.load_all_media() 中按 sidecar (path, mtime_ns, size) 命中恢复轻量 doc 供 workflow.todo_for 使用。"""
+    if not idx_map:
+        return None
+    row = idx_map.get(_key(path))
+    if not row:
+        return None
+    side = docs.stored_file(path)
+    if side is None:
+        return None
+    try:
+        st = side.stat()
+        sig = (str(side), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    if sig != (row['sidecar_path'], row['sidecar_mtime_ns'], row['sidecar_size']):
+        return None
+    try:
+        cached = json.loads(row['status_json'])
+        return cached.get('_wf') if isinstance(cached, dict) else None
+    except ValueError:
+        return None
+
+
+def prepare_scan_env():
+    """供 do_bg_add_folder 等批量扫描外部调用：一次加载设置、老师和文件夹绑定。"""
+    return _scan_env(load())
+
+
+def sync_index_entry(path: str, d: dict) -> None:
+    """在 do_open 等已读取 doc 的场景下同步更新单课 SQLite 索引（不增加额外磁盘读取）。"""
+    if not path or not isinstance(d, dict):
+        return
+    side = docs.stored_file(path)
+    if side is None:
+        return
+    try:
+        st = side.stat()
+        m_mtime = os.stat(path).st_mtime_ns if os.path.exists(path) else 0
+    except OSError:
+        return
+    env = _scan_env(load())
+    parsed = {}
+    if d.get('kind') == 'book':
+        chs = [c for c in (d.get('chapters') or []) if isinstance(c, dict)]
+        parsed['book'] = {'done': sum(1 for c in chs if (c.get('md') or '').strip()), 'total': len(chs)}
+        parsed['clipped'] = bool(d.get('clip'))
+        parsed['teacher'] = str(d.get('teacher') or '')
+    else:
+        segs = d.get('segments')
+        parsed['subs'] = len(segs) if isinstance(segs, list) else 0
+        parsed['summary'] = bool(str(d.get('summary') or '').strip())
+        parsed['clipped'] = bool(d.get('clip'))
+        parsed['stale'] = docs.clip_stale(d)
+        parsed['summary_changes'] = docs.summary_changes(d)
+        parsed['summary_outdated'] = docs.summary_outdated(d)
+        parsed['reviewed'] = bool(d.get('reviewed'))
+        doubts = d.get('doubts')
+        parsed['doubts'] = len(doubts) if isinstance(doubts, list) else 0
+        parsed['teacher'] = str(d.get('teacher') or '')
+        parsed['duration'] = d.get('duration') or 0
+    if env is not None:
+        from . import workflow
+        no_sum = _nearest(env['summary'], path) == 'off'
+        parsed['no_summary'] = no_sum
+        try:
+            parsed['pending'] = workflow.pending_in_scan(path, d, env['facts'], _nearest(env['binds'], path), no_sum)
+        except Exception:
+            parsed['pending'] = []
+    parsed['_wf'] = _wf_stub(d)
+    from . import index as idx_mod
+    idx_mod.upsert_media_batch([{
+        'path_key': _key(path),
+        'media_path': path,
+        'media_mtime_ns': m_mtime,
+        'sidecar_path': str(side),
+        'sidecar_mtime_ns': st.st_mtime_ns,
+        'sidecar_size': st.st_size,
+        'rev': int(d.get('rev') or 0),
+        'env_sig': _env_sig(path, env),
+        'status_json': json.dumps(parsed, ensure_ascii=False),
+    }])
+
+
+def _status(path, positions, env=None, idx_map=None, dirty=None):
     """一个文件在列表里要显示的状态：有没有字幕、剪藏过没有、看到哪里。
-    给了 env（_scan_env）时还算出 pending：按一键整理默认的步骤还要做哪几步（用已经读出来的字幕文件，不多读文件）。"""
+    命中 SQLite 索引（sidecar mtime_ns/size/env_sig 均未变化）时直接复用缓存，免去读 JSON 与算哈希。"""
     item = {'path': path, 'name': Path(path).stem, 'ext': Path(path).suffix.lower()[1:],
             'kind': 'book' if Path(path).suffix.lower() in LIB_EXT else 'media'}  # 左栏「书籍 / 课程」分开列（2026-10-29）
     side = docs.stored_file(path)
+    side_sig = ('', 0, -1)
+    if side is not None:
+        try:
+            st = side.stat()
+            side_sig = (str(side), st.st_mtime_ns, st.st_size)
+        except OSError:
+            side = None
+
+    pkey = _key(path)
+    esig = _env_sig(path, env)
+    cached_row = idx_map.get(pkey) if idx_map is not None else None
+    if cached_row is not None and (cached_row['sidecar_path'], cached_row['sidecar_mtime_ns'], cached_row['sidecar_size'], cached_row['env_sig']) == (*side_sig, esig):
+        try:
+            cached = json.loads(cached_row['status_json'])
+            if isinstance(cached, dict):
+                cached.pop('_wf', None)
+                item.update(cached)
+                pos = positions.get(os.path.abspath(path).lower())
+                if isinstance(pos, dict):
+                    item['pos'] = pos.get('t', 0)
+                    item['duration'] = item.get('duration') or pos.get('d', 0)
+                return item
+        except ValueError:
+            pass
+
     d = None
     if side is not None:
         try:
@@ -138,9 +290,9 @@ def _status(path, positions, env=None):
             d = raw if isinstance(raw, dict) else None
         except (OSError, ValueError):
             d = None
+    parsed = {}
     if d:
         try:
-            parsed = {}
             if d.get('kind') == 'book':
                 chs = [c for c in (d.get('chapters') or []) if isinstance(c, dict)]
                 parsed['book'] = {'done': sum(1 for c in chs if (c.get('md') or '').strip()), 'total': len(chs)}
@@ -166,11 +318,32 @@ def _status(path, positions, env=None):
     if env is not None:
         from . import workflow  # workflow 也用 library，放这里免得互相引用
         item['no_summary'] = _nearest(env['summary'], path) == 'off'
+        parsed['no_summary'] = item['no_summary']
         try:
             item['pending'] = workflow.pending_in_scan(path, d, env['facts'], _nearest(env['binds'], path), item['no_summary'])
         except Exception:  # noqa: BLE001
             log.warning('计算单课待整理步骤失败：%s', path, exc_info=True)
             item['pending'] = []
+        parsed['pending'] = item['pending']
+    if dirty is not None:
+        cache_obj = dict(parsed)
+        if d:
+            cache_obj['_wf'] = _wf_stub(d)
+        try:
+            m_mtime = os.stat(path).st_mtime_ns
+        except OSError:
+            m_mtime = 0
+        dirty.append({
+            'path_key': pkey,
+            'media_path': path,
+            'media_mtime_ns': m_mtime,
+            'sidecar_path': side_sig[0],
+            'sidecar_mtime_ns': side_sig[1],
+            'sidecar_size': side_sig[2],
+            'rev': int((d or {}).get('rev') or 0) if d else 0,
+            'env_sig': esig,
+            'status_json': json.dumps(cache_obj, ensure_ascii=False),
+        })
     pos = positions.get(os.path.abspath(path).lower())
     if isinstance(pos, dict):
         item['pos'] = pos.get('t', 0)
@@ -216,7 +389,7 @@ def _ctime(path):
         return 0
 
 
-def _tree(path, lib, positions, budget, top=False, env=None, inherit=''):
+def _tree(path, lib, positions, budget, top=False, env=None, inherit='', idx_map=None, dirty=None):
     """一个文件夹的树：{type, path, name, top, teacher, collapsed, summary, no_summary, missing, count, num, children}。
     summary 是这一层自己的设置（'on' / 'off' / 空），no_summary 是算上上层之后的结果；inherit 是上层的结果。没有任何可列文件的子文件夹不显示。"""
     k = _key(path)
@@ -232,14 +405,14 @@ def _tree(path, lib, positions, budget, top=False, env=None, inherit=''):
     for d in dirs:
         if budget[0] <= 0:
             break
-        child = _tree(d.path, lib, positions, budget, env=env, inherit=own or inherit)
+        child = _tree(d.path, lib, positions, budget, env=env, inherit=own or inherit, idx_map=idx_map, dirty=dirty)
         if child['count']:
             entries.append(dict(child, ctime=_ctime(d.path), fname=d.name))
     for f in files:
         if budget[0] <= 0:
             break
         budget[0] -= 1
-        entries.append(dict(_status(f['path'], positions, env), type='file', ctime=f['ctime'], fname=f['name']))
+        entries.append(dict(_status(f['path'], positions, env, idx_map=idx_map, dirty=dirty), type='file', ctime=f['ctime'], fname=f['name']))
     ordered = arrange([dict(e, name=e['fname'], label=e['name']) for e in entries], lib['orders'].get(k))
     node['children'] = [dict(e, name=e['label'], num=bool(number_key(e['fname']))) for e in ordered]
     for e in node['children']:
@@ -250,10 +423,13 @@ def _tree(path, lib, positions, budget, top=False, env=None, inherit=''):
 
 def view():
     """整个媒体库（树）：最上层是加进来的文件夹和单个文件，按 order 排。"""
+    from . import index as idx_mod
     lib = load()
     positions = config.get_positions()
     budget = [MAX_FILES]
     env = _scan_env(lib)
+    idx_map = idx_mod.load_all_media()
+    dirty = []
     by_key = {_key(f['path']): f for f in lib['folders']}
     files = {_key(p): p for p in lib['files']}
     out = []
@@ -261,11 +437,14 @@ def view():
         k = _key(p)
         if k in by_key:
             f = by_key[k]
-            node = _tree(f['path'], lib, positions, budget, top=True, env=env, inherit=_nearest(env['summary'], f['path']) if env else '')
+            node = _tree(f['path'], lib, positions, budget, top=True, env=env,
+                         inherit=_nearest(env['summary'], f['path']) if env else '', idx_map=idx_map, dirty=dirty)
             node.update(name=f.get('name') or node['name'], teacher=f.get('teacher') or '', collapsed=bool(f.get('collapsed')))
             out.append(node)
         elif k in files and os.path.isfile(files[k]):
-            out.append(dict(_status(files[k], positions, env), type='file', top=True, fname=Path(files[k]).name, num=False))
+            out.append(dict(_status(files[k], positions, env, idx_map=idx_map, dirty=dirty), type='file', top=True, fname=Path(files[k]).name, num=False))
+    if dirty:
+        idx_mod.upsert_media_batch(dirty)
     return out
 
 
@@ -599,6 +778,12 @@ def rename(path, new_name):
                 pass
     _moved_library(path, new, is_dir)
     config.move_paths(path, new)
+    try:
+        from . import index as idx_mod
+        idx_mod.invalidate_media(path)
+        idx_mod.invalidate_media(new)
+    except Exception:
+        pass
     return new
 
 

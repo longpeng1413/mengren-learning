@@ -35,8 +35,11 @@ MAX_CHARS = 400  # 界面按句子送来，一句很少超过 80 字；防止误
 TIME_RE = re.compile(r'\[\s*(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d+)?\s*\](?:\s*[-–—~～至到]\s*\[\s*(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d+)?\s*\])?')
 
 
-class TtsError(Exception):
-    pass
+from .errors import AppError
+
+
+class TtsError(AppError):
+    default_code = 'service'
 
 
 def clean(text):

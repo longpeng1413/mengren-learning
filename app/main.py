@@ -9,19 +9,25 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-if len(sys.argv) >= 4 and sys.argv[1] == '--ocr-worker':  # 截图认字的小进程（core/ppocr.py）：不开窗口、不读设置，认完就退出
+if len(sys.argv) >= 2 and sys.argv[1] == '--ocr-worker':  # 截图认字的小进程（core/ppocr.py）：不开窗口、不读设置
     from core import ppocr
-    sys.exit(ppocr.worker(sys.argv[2], sys.argv[3]))
+    if '--serve' in sys.argv[2:]:
+        idle = 180.0
+        for a in sys.argv[2:]:
+            if a.startswith('--idle='):
+                try:
+                    idle = max(10.0, float(a.split('=', 1)[1]))
+                except ValueError:
+                    pass
+        sys.exit(ppocr.serve(idle_timeout=idle))
+    if len(sys.argv) >= 4:
+        sys.exit(ppocr.worker(sys.argv[2], sys.argv[3]))
+    sys.exit(2)
 
 from core import config  # noqa: E402
 from core.log import dump_threads, log, setup as setup_log  # noqa: E402
 
 setup_log(debug='--debug' in sys.argv)
-
-import webview  # noqa: E402
-from webview.dom import _dnd_state  # noqa: E402
-
-from bridge import Api  # noqa: E402
 
 VERSION = '1.14.16'
 
@@ -223,6 +229,11 @@ def main():
     _save_window_pid()
     if not selftest and not appdata.is_virtualized():
         appdata.adopt_virtual()  # 以前被转存走的设置、媒体库搬回来
+
+    import webview
+    from webview.dom import _dnd_state
+    from bridge import Api
+
     try:
         for x in config.migrate():  # 一次性的设置调整（每项只做一次，见 config.migrate）
             log.info('设置调整：%s', x)
@@ -262,6 +273,11 @@ def main():
         if loaded_once[0]:
             return
         loaded_once[0] = True
+        try:
+            from core import events
+            events.attach(window)
+        except Exception:
+            log.warning('初始化事件推送失败', exc_info=True)
         update.mark_launched()  # 窗口与界面真正加载完成后再通知更新脚本成功启动（仅执行一次）
         # 从资源管理器拖文件进来：界面把文件交给浏览器内核（FilesDropped），pywebview 在这里记下完整路径，
         # 界面再用 api('dropped') 按文件名取。**不要再用 window.dom.document.events.dragover / drop**（DOMEventHandler）：
@@ -338,7 +354,7 @@ def main():
     from tray import Tray
     tray = Tray(on_open=lambda: show_window(), on_quit=lambda: on_closing(force=True))
     if '--selftest' not in ' '.join(sys.argv):
-        tray.start()
+        threading.Thread(target=tray.start, daemon=True, name='tray-init').start()
         if os.name == 'nt':
             def wait_quit():
                 import ctypes
@@ -383,6 +399,11 @@ def main():
                 threading.Thread(target=to_tray, daemon=True, name='to-tray').start()
                 return False
             closing['started'] = True
+        try:
+            from core import events
+            events.mark_closing()
+        except Exception:
+            pass
         log.info('收到关闭请求，先保存字幕和播放进度')
 
         def notify():
@@ -392,6 +413,15 @@ def main():
                 log.exception('通知界面保存时出错')
 
         def _force_exit():
+            try:
+                config.flush_positions()
+            except Exception:
+                pass
+            try:
+                from core import ppocr
+                ppocr.shutdown()
+            except Exception:
+                pass
             try:
                 from core import store
                 store.wait_idle(1.5)
@@ -405,6 +435,15 @@ def main():
             threading.Thread(target=notify, daemon=True, name='close-notify').start()
             if not api._quit.wait(4):
                 log.warning('界面 4 秒内没有保存完，直接关闭')
+            try:
+                config.flush_positions()
+            except Exception:
+                pass
+            try:
+                from core import ppocr
+                ppocr.shutdown()
+            except Exception:
+                pass
             try:
                 from core import store
                 store.wait_idle(2.0)
@@ -437,6 +476,20 @@ def main():
         log.exception('窗口出错')
         unblock.show_fail(e)  # 以前只写日志，用户看到的是「双击没反应」
     log.info('==== 退出 ====')
+    try:
+        from core import events
+        events.stop()
+    except Exception:
+        pass
+    try:
+        config.flush_positions()
+    except Exception:
+        pass
+    try:
+        from core import ppocr
+        ppocr.shutdown()
+    except Exception:
+        pass
     try:
         from core import store
         store.wait_idle(2.0)

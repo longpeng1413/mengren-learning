@@ -304,6 +304,103 @@ if os.name == 'nt':
     shutil.rmtree(_renamed_short, ignore_errors=True)
 library.remove('folder', str(_bad_dir))
 
+# 里程碑 2 专项测试：SQLite index.db 损坏重建、增量刷新、200课性能、Obsidian note_index 缓存
+from core import index as idx_mod  # noqa: E402
+_idx_dir = TMP / 'idx_perf_course'
+_idx_dir.mkdir()
+for _i in range(1, 201):
+    _mp = _idx_dir / f'{_i:03d}、第{_i}课.mp4'
+    _mp.write_bytes(b'0')
+    docs.sidecar(str(_mp)).write_text(json.dumps({
+        'version': 1, 'media': str(_mp), 'title': f'第{_i}课', 'duration': 60,
+        'segments': [{'start': 0.0, 'end': 2.0, 'text': f'第{_i}课内容', 'tr': ''}],
+        'summary': f'重点{_i}', 'steps': {'summary': '2026-12-01', 'review': '2026-12-01'},
+    }, ensure_ascii=False), encoding='utf-8')
+library.add_folder(str(_idx_dir))
+_v1 = library.view()  # 首次构建索引
+_node_idx = next(n for n in _v1 if Path(n['path']) == _idx_dir)
+check('index.db：首次扫描200节课完整返回且已写入缓存', _node_idx['count'] == 200 and idx_mod.db_path().is_file())
+
+# 统计二次 view() 的 sidecar 读取次数（应为 0）与耗时
+_read_cnt = [0]
+_orig_read_text = Path.read_text
+
+
+def _counting_read(self, *a, **k):
+    if self.name.endswith(docs.SUFFIX):
+        _read_cnt[0] += 1
+    return _orig_read_text(self, *a, **k)
+
+
+Path.read_text = _counting_read
+try:
+    _t0 = time.perf_counter()
+    _v2 = library.view()
+    _dt_ms = (time.perf_counter() - _t0) * 1000.0
+finally:
+    Path.read_text = _orig_read_text
+check(f'index.db：200节课二次刷新命中缓存（0次重读JSON，耗时 {_dt_ms:.1f}ms）',
+      _read_cnt[0] == 0 and len(_v2) == len(_v1) and _dt_ms < 500, (_read_cnt[0], _dt_ms))
+
+# 修改其中 1 节课的 sidecar：仅重读这一节
+_p_chg = _idx_dir / '005、第5课.mp4'
+_sc_chg = docs.sidecar(str(_p_chg))
+_sc_chg.write_text(json.dumps({
+    'version': 1, 'media': str(_p_chg), 'title': '第5课改', 'duration': 60,
+    'segments': [{'start': 0.0, 'end': 2.0, 'text': '改过的', 'tr': ''}],
+    'summary': '', 'steps': {},
+}, ensure_ascii=False), encoding='utf-8')
+_os_ut = os.stat(_sc_chg)
+os.utime(_sc_chg, ns=(_os_ut.st_atime_ns, _os_ut.st_mtime_ns + 1_000_000_000))
+_read_cnt[0] = 0
+Path.read_text = _counting_read
+try:
+    _v3 = library.view()
+finally:
+    Path.read_text = _orig_read_text
+_n3 = next(n for n in _v3 if Path(n['path']) == _idx_dir)
+_c5 = next(c for c in _n3['children'] if Path(c['path']) == _p_chg)
+check('index.db：仅修改1课 sidecar 时增量刷新（只读1次）且状态同步更新',
+      _read_cnt[0] == 1 and not _c5.get('summary'), (_read_cnt[0], _c5))
+
+# 损坏 index.db 后自动重建不报错
+idx_mod.close_all()
+idx_mod.db_path().write_bytes(b'CORRUPTED-SQLITE-HEADER-GARBAGE')
+_v4 = library.view()
+check('index.db：文件损坏时自动重建并正常返回媒体库',
+      next(n for n in _v4 if Path(n['path']) == _idx_dir)['count'] == 200)
+
+# Obsidian note_index 缓存命中与失效回退
+_nv = TMP / 'note_cache_vault'
+(_nv / '猛人学习').mkdir(parents=True)
+_nv_media = _idx_dir / '001、第1课.mp4'
+_nv_note = _nv / '猛人学习' / '第1课笔记.md'
+_nv_note.write_text(f'---\n视频文件: "{_nv_media.as_posix()}"\n剪藏: 猛人学习\n---\n\n# 第1课\n', encoding='utf-8')
+_f1 = docs.find_note(_nv, str(_nv_media))
+_walk_cnt = [0]
+_orig_walk = os.walk
+
+
+def _counting_walk(*a, **k):
+    _walk_cnt[0] += 1
+    return _orig_walk(*a, **k)
+
+
+os.walk = _counting_walk
+try:
+    _f2 = docs.find_note(_nv, str(_nv_media))
+finally:
+    os.walk = _orig_walk
+check('index.db：Obsidian note_index 命中缓存免 os.walk', _f1 == _nv_note and _f2 == _nv_note and _walk_cnt[0] == 0, (_f2, _walk_cnt[0]))
+_nv_note2 = _nv / '猛人学习' / '迁移目录' / '第1课笔记.md'
+_nv_note2.parent.mkdir()
+os.replace(_nv_note, _nv_note2)
+_f3 = docs.find_note(_nv, str(_nv_media))
+check('index.db：原笔记移动后缓存自动失效并回退 os.walk 找到新位置', _f3 == _nv_note2, _f3)
+
+library.remove('folder', str(_idx_dir))
+idx_mod.close_all()
+
 r = subprocess.run([sys.executable, '-m', 'pyflakes', str(ROOT / 'app' / 'core' / 'library.py'), str(ROOT / 'app' / 'core' / 'ebook.py')], capture_output=True, text=True)
 check('pyflakes', r.returncode == 0, r.stdout)
 print(f'\n全部通过：{passed} 项' + (f'（跳过 {skipped} 项）' if skipped else ''))

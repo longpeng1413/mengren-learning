@@ -25,8 +25,12 @@ VERSION = '0.159.0'
 MARGIN = 180  # 提前 3 分钟刷新
 
 
-class AuthError(Exception):
-    pass
+from .errors import AppError
+
+
+class AuthError(AppError):
+    default_code = 'auth'
+    strict_code = True
 
 
 def _b64url(b: bytes) -> str:
@@ -98,6 +102,8 @@ class _Login:
 
     def accept(self, url: str) -> bool:
         with self._lock:
+            if self.done or self.exchanging:
+                return True
             q = parse_qs(urlparse(url).query)
             if q.get('error'):
                 self.error = (q.get('error_description') or q['error'])[0]

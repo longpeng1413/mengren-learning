@@ -214,7 +214,7 @@ class _Retry(Exception):
     """保存时发现字幕文件刚被别的程序改过：重读最新的再合并。"""
 
 
-def _apply(path, change, tries=4):
+def apply_doc(path, change, tries=4):
     """读最新的字幕文件 → change(doc) 修改 → 保存；保存冲突就重来。change 返回的值原样返回。"""
     for _ in range(tries):
         d, rev = _load(path)
@@ -225,6 +225,9 @@ def _apply(path, change, tries=4):
         except _Retry:
             time.sleep(0.3)
     raise WorkError('busy', '字幕文件一直在被别的程序修改，保存不进去，请稍后再试')
+
+
+_apply = apply_doc
 
 
 def _steps(d):
@@ -271,9 +274,12 @@ def doubt_of(d, seg):
     return next((x for x in d.get('doubts') or [] if abs(float(x.get('t', 0)) - float(seg.get('start', 0))) < 0.02), None)
 
 
-def _model_of(s, name):
+def model_of(s, name):
     """「服务 · 模型 · 思考强度」。s 要用 llm.for_task 给的副本，才是这项工作选的模型。"""
     return llm.model_label(s, name)
+
+
+_model_of = model_of
 
 
 # ------------------------------------------------------------- 各个步骤 ----
@@ -455,10 +461,16 @@ def facts_for(path, d, settings=None, opts=None, probe=True):
                  no_summary=lambda: library.folder_no_summary(path))
 
 
-def todo_for(path, steps=None, opts=None):
+def todo_for(path, steps=None, opts=None, *, env=None, doc=None):
     """「整个文件夹排进后台整理」用：按 steps（不给就是一键整理默认的）这节课还要做哪几步。不探测视频、不读书，几百节也快。"""
-    d = docs.load(path) or {}
+    d = doc if doc is not None else (docs.load(path) or {})
     kind = 'book' if kind_of(path) == 'book' else 'video'
+    if env is not None:
+        tid = d.get('teacher') or library._nearest(env['binds'], path)
+        no_sum = library._nearest(env['summary'], path) == 'off'
+        f = Facts(env['facts']['settings'], opts, teacher=env['facts']['teachers'].get(tid) if tid else None,
+                  has_video=kind != 'audio', no_summary=no_sum)
+        return pending_steps(d, kind, f, stages_for(path, steps))[0]
     return pending_steps(d, kind, facts_for(path, d, opts=opts, probe=False), stages_for(path, steps))[0]
 
 
@@ -817,35 +829,105 @@ def st_organize(ctx):
         info = dict(info, shift=d['shift'])
     teacher = ctx.teacher(d)
     done = adds = 0
-    for k, i in enumerate(todo):
-        ctx.check_cancel()
-        d = ctx.doc()  # 每章都用最新的（用户可能在软件里改了章名、页码）
-        c = d['chapters'][i]
-        lo, hi = k / len(todo), (k + 1) / len(todo)
+    if len(todo) <= 1:
+        for k, i in enumerate(todo):
+            ctx.check_cancel()
+            d = ctx.doc()
+            c = d['chapters'][i]
+            lo, hi = k / max(1, len(todo)), (k + 1) / max(1, len(todo))
 
-        def prog(f, m=None):
-            ctx.progress(lo + (hi - lo) * float(f or 0), (m or '') + (f'（第 {k + 1}/{len(todo)} 章）' if len(todo) > 1 else ''))
-        md = book.organize_chapter(s, name, ctx.path, info, c, d, teacher, vision, prog, ctx.cancel, d['chapters'])
-        # 2026-10-29 停用「查漏」（把没引用到的页补进去）：现在的笔记是提炼（约原文 1/5），按页查漏只会越补越长
-        added = 0
-        prog(0.96, f'正在回页面核对「{c["title"]}」里需要确认的地方…')
-        md, verified = book.verify_doubts(s, name, ctx.path, info, c, md, d, teacher, vision)
-        ctx.check_cancel()
-        key = (c.get('title'), c.get('start'), c.get('end'))
-        new = {'md': md, 'updated': time.strftime('%Y/%m/%d %H:%M:%S'),
-               'note': f'提炼：{len(md)} 字' + (f'；回页面核对确认了 {verified} 处' if verified else '')}
+            def prog(f, m=None):
+                ctx.progress(lo + (hi - lo) * float(f or 0), (m or '') + (f'（第 {k + 1}/{len(todo)} 章）' if len(todo) > 1 else ''))
+            md = book.organize_chapter(s, name, ctx.path, info, c, d, teacher, vision, prog, ctx.cancel, d['chapters'])
+            added = 0
+            prog(0.96, f'正在回页面核对「{c["title"]}」里需要确认的地方…')
+            md, verified = book.verify_doubts(s, name, ctx.path, info, c, md, d, teacher, vision)
+            ctx.check_cancel()
+            key = (c.get('title'), c.get('start'), c.get('end'))
+            new = {'md': md, 'updated': time.strftime('%Y/%m/%d %H:%M:%S'),
+                   'note': f'提炼：{len(md)} 字' + (f'；回页面核对确认了 {verified} 处' if verified else '')}
 
-        def apply(doc):
-            cc = (doc.get('chapters') or [])[i] if i < len(doc.get('chapters') or []) else None
-            if not cc or (cc.get('title'), cc.get('start'), cc.get('end')) != key:
-                return False  # 这期间分章被改了，这一章不写
-            cc.update(new)
-            return True
-        if _apply(ctx.path, apply):  # 每章整理完就保存：中途失败，下次从没整理的那章接着做
-            done += 1
-            adds += added
-            # 界面边整理边显示这一章（2026-10-29 用户：整理了 20 章，界面要等全部做完才看得到）
-            ctx.emit([dict(new, kind='chapter', i=i, title=key[0], start=key[1], end=key[2])])
+            def apply(doc):
+                cc = (doc.get('chapters') or [])[i] if i < len(doc.get('chapters') or []) else None
+                if not cc or (cc.get('title'), cc.get('start'), cc.get('end')) != key:
+                    return False
+                cc.update(new)
+                return True
+            if _apply(ctx.path, apply):
+                done += 1
+                adds += added
+                ctx.emit([dict(new, kind='chapter', i=i, title=key[0], start=key[1], end=key[2])])
+    else:
+        import threading
+        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+        save_lock = threading.Lock()
+        prog_lock = threading.Lock()
+        abort = threading.Event()
+        stop = llm._BatchCancel(ctx.cancel, abort)
+        chapters_snap = list(d['chapters'])
+        ready = {}
+        next_emit = 0
+
+        def _org_one(k, i):
+            if stop.is_set():
+                return k, i, None, None, None
+            c = chapters_snap[i]
+            key = (c.get('title'), c.get('start'), c.get('end'))
+
+            def prog(f, m=None):
+                with prog_lock:
+                    ctx.progress(done / len(todo), (m or '') + f'（第 {k + 1}/{len(todo)} 章）')
+
+            md = book.organize_chapter(s, name, ctx.path, info, c, d, teacher, vision, prog, stop, chapters_snap)
+            prog(0.96, f'正在回页面核对「{c["title"]}」里需要确认的地方…')
+            md, verified = book.verify_doubts(s, name, ctx.path, info, c, md, d, teacher, vision)
+            if stop.is_set():
+                return k, i, None, None, None
+            new = {'md': md, 'updated': time.strftime('%Y/%m/%d %H:%M:%S'),
+                   'note': f'提炼：{len(md)} 字' + (f'；回页面核对确认了 {verified} 处' if verified else '')}
+            return k, i, key, new, verified
+
+        workers = min(2, len(todo))
+        pool = ThreadPoolExecutor(max_workers=workers)
+        pending = {pool.submit(_org_one, k, i) for k, i in enumerate(todo)}
+        try:
+            while pending:
+                if stop.is_set():
+                    abort.set()
+                    raise WorkError('cancelled', '已取消')
+                finished, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                for fut in finished:
+                    k, i, key, new, _verified = fut.result()
+                    if stop.is_set() or new is None:
+                        abort.set()
+                        raise WorkError('cancelled', '已取消')
+
+                    def apply(doc, _i=i, _key=key, _new=new):
+                        cc = (doc.get('chapters') or [])[_i] if _i < len(doc.get('chapters') or []) else None
+                        if not cc or (cc.get('title'), cc.get('start'), cc.get('end')) != _key:
+                            return False
+                        cc.update(_new)
+                        return True
+                    with save_lock:
+                        ok = _apply(ctx.path, apply)
+                    if ok:
+                        done += 1
+                        ctx.progress(done / len(todo), f'已完成 {done}/{len(todo)} 章')
+                        ready[k] = dict(new, kind='chapter', i=i, title=key[0], start=key[1], end=key[2])
+                    else:
+                        ready[k] = None
+                    while next_emit in ready:
+                        ev = ready.pop(next_emit)
+                        next_emit += 1
+                        if ev is not None:
+                            ctx.emit([ev])
+        except BaseException:
+            abort.set()
+            for fut in pending:
+                fut.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
     return {'chapters': done, 'added': adds}
 
 

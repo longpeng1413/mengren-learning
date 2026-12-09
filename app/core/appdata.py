@@ -10,48 +10,29 @@
 2. 正常启动时，如果 Packages 下面有转存的数据，比真正位置的新（或真正位置没有），先备份再搬回来，
    搬完把转存的文件夹改名「…（已搬回，可删除）」。
 """
-import os
 import shutil
 import subprocess
 import sys
 import time
-from pathlib import Path
 
-from . import config
+from . import config, paths
 from .log import log
 
 ADOPTED = '（已搬回，可删除）'
 
 
 def _packages():
-    return Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'Packages'
+    return paths.packages_dir()
 
 
 def virtual_dirs():
     """Packages 下面所有转存的「猛人学习」数据文件夹。"""
-    base = _packages()
-    if not base.is_dir():
-        return []
-    try:
-        return [p for p in base.glob(f'*/LocalCache/Roaming/{config.APP_NAME}') if p.is_dir()]
-    except OSError:
-        return []
+    return paths.virtual_dirs(config.APP_NAME)
 
 
 def is_virtualized() -> bool:
     """这个进程写 %APPDATA% 会不会被转存。"""
-    if os.name != 'nt' or not _packages().is_dir():
-        return False
-    probe = config.DATA_DIR / f'.转存探测-{os.getpid()}'
-    try:
-        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-        probe.write_text('1', encoding='utf-8')
-    except OSError:
-        return False
-    try:
-        return any((d / probe.name).exists() for d in virtual_dirs())
-    finally:
-        probe.unlink(missing_ok=True)
+    return paths.is_virtualized(paths.data_dir(), prefix='.转存探测', app_name=config.APP_NAME)
 
 
 def relaunch_outside() -> bool:

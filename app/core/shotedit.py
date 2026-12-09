@@ -34,8 +34,11 @@ FONT_FILES = [r'C:\Windows\Fonts\msyh.ttc', r'C:\Windows\Fonts\simhei.ttf', r'C:
 _HEX = re.compile(r'^#[0-9a-fA-F]{6}$')
 
 
-class ShotEditError(ValueError):
-    pass
+from .errors import AppError
+
+
+class ShotEditError(AppError, ValueError):
+    default_code = 'service'
 
 
 # ------------------------------------------------------------------ 数据 ----

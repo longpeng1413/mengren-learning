@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from .config import CACHE_DIR
+from .errors import AppError
 
 NO_WINDOW = 0x08000000 if os.name == 'nt' else 0  # 打包后调用 ffmpeg 不弹黑框
 
@@ -32,8 +33,9 @@ COPY_VIDEO = {'h264', 'av1', 'vp9'}
 COPY_AUDIO = {'aac', 'mp3', 'opus', 'flac'}
 
 
-class MediaError(Exception):
-    pass
+class MediaError(AppError):
+    default_code = 'media'
+    strict_code = True
 
 
 def tool(name: str) -> str:
@@ -264,7 +266,81 @@ def silence_threshold(wav: Path) -> float:
     return max(-45.0, min(-22.0, float(m.group(1)) - 13.0)) if m else -30.0
 
 
-def silences(wav: Path) -> list:
+def _silences_numpy(wav: Path, cancel=None):
+    """使用 numpy 分块流式计算 16-bit PCM WAV 音量与静音段中点，避免双遍 ffmpeg。"""
+    import wave
+    import numpy as np
+    with wave.open(str(wav), 'rb') as w:
+        sr = w.getframerate()
+        ch = w.getnchannels()
+        sw = w.getsampwidth()
+        total_frames = w.getnframes()
+        if sr <= 0 or sw != 2 or total_frames <= 0:
+            return None
+        win_frames = max(1, int(0.05 * sr))  # 50ms 能量窗
+        chunk_frames = win_frames * 400      # 每次读约 20 秒音频，控制内存峰值
+        frame_dbs = []
+        sum_sq = 0.0
+        total_samples = 0
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise MediaError('已取消')
+            raw = w.readframes(chunk_frames)
+            if not raw:
+                break
+            arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            if ch > 1:
+                usable = (len(arr) // ch) * ch
+                arr = arr[:usable].reshape(-1, ch).mean(axis=1)
+            if len(arr) == 0:
+                break
+            sum_sq += float(np.dot(arr, arr))
+            total_samples += len(arr)
+            n_win = len(arr) // win_frames
+            if n_win > 0:
+                blocks = arr[:n_win * win_frames].reshape(n_win, win_frames)
+                rms = np.sqrt(np.mean(blocks * blocks, axis=1) + 1e-12)
+                dbs = 20.0 * np.log10(rms)
+                frame_dbs.append(dbs)
+        if not frame_dbs or total_samples == 0:
+            return []
+        mean_rms = float(np.sqrt(sum_sq / total_samples + 1e-12))
+        mean_db = 20.0 * float(np.log10(mean_rms))
+        thresh = max(-45.0, min(-22.0, mean_db - 13.0))
+        all_dbs = np.concatenate(frame_dbs)
+        win_sec = win_frames / float(sr)
+        min_run = max(1, int(round(SILENCE_SECONDS / win_sec)))
+        silent = all_dbs <= thresh
+        mids = []
+        run_start = None
+        for idx, is_sil in enumerate(silent):
+            if is_sil:
+                if run_start is None:
+                    run_start = idx
+            elif run_start is not None:
+                if idx - run_start >= min_run:
+                    a = run_start * win_sec
+                    b = idx * win_sec
+                    mids.append((max(a, 0.0) + b) / 2.0)
+                run_start = None
+        if run_start is not None and len(silent) - run_start >= min_run:
+            a = run_start * win_sec
+            b = len(silent) * win_sec
+            mids.append((max(a, 0.0) + b) / 2.0)
+        return mids
+
+
+def silences(wav: Path, cancel=None) -> list:
+    if cancel is not None and cancel.is_set():
+        raise MediaError('已取消')
+    try:
+        res = _silences_numpy(Path(wav), cancel=cancel)
+        if res is not None:
+            return res
+    except MediaError:
+        raise
+    except Exception:
+        pass
     r = run([tool('ffmpeg'), '-hide_banner', '-nostats', '-i', str(wav), '-af',
              f'silencedetect=noise={silence_threshold(wav):.1f}dB:d={SILENCE_SECONDS}', '-f', 'null', '-'], timeout=900)
     starts = [float(x) for x in re.findall(r'silence_start:\s*(-?[0-9.]+)', r.stderr)]

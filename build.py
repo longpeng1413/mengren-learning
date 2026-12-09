@@ -17,6 +17,7 @@ args = [
     '--add-data', f'{ROOT / "app" / "web"};web',
     '--hidden-import', 'websocket',
     '--hidden-import', 'pystray._win32',
+    '--collect-submodules', 'api',
     '--collect-all', 'edge_tts',  # 朗读（Edge 在线声音），LGPLv3，许可证随包附上
     '--collect-all', 'pypdfium2', '--collect-all', 'pypdfium2_raw', '--collect-all', 'pypdfium2_cfg',
     # 本机识别（2026-11-10）：sherpa-onnx 连同它自带的 onnxruntime.dll 等运行库一起打包；它要用 numpy，所以不再排除 numpy

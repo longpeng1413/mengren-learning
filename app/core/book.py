@@ -17,6 +17,7 @@ from pathlib import Path
 
 from . import ebook
 from .config import CACHE_DIR
+from .errors import AppError
 from .media import cache_key
 
 # 媒体库里列出的文档：微信读书能导入的格式（TXT 除外：课程文件夹里的 txt 一般是说明文件），加上 PPT。txt / md 用「打开」
@@ -35,11 +36,12 @@ CHAPTER_RE = re.compile(r'^\s*(第[一二三四五六七八九十百零〇两\d]
 _cache = OrderedDict()
 _CACHE_MAX = 8  # 多槽位 LRU，避免 PDF 与同名 .docx 互相踩踏
 _lock = threading.Lock()
-_pdf_lock = threading.RLock()  # pdfium 不能几个线程同时用（2026-10-29 朗读原文时同时取几页的图，全都「Failed to load page」）
+pdf_lock = threading.RLock()  # pdfium 不能几个线程同时用（2026-10-29 朗读原文时同时取几页的图，全都「Failed to load page」）
+_pdf_lock = pdf_lock
 
 
-class BookError(Exception):
-    pass
+class BookError(AppError):
+    default_code = 'service'
 
 
 # ------------------------------------------------------------------ 读取 ----
@@ -109,7 +111,7 @@ def _read_pdf(path):
     return {'kind': 'pdf', 'pages': pages, 'toc': toc, 'title': (meta.get('Title') or '').strip(), 'author': (meta.get('Author') or '').strip()}
 
 
-def _pseudo_pages(blocks):
+def pseudo_pages(blocks):
     """把 [(文字, 是否标题, 标题级别, [图片])] 按 PSEUDO_PAGE 字切成「页」，标题尽量放在页首。"""
     pages, toc, cur, imgs = [], [], [], []
     size = 0
@@ -132,6 +134,9 @@ def _pseudo_pages(blocks):
             flush()
     flush()
     return pages, toc
+
+
+_pseudo_pages = pseudo_pages
 
 
 W_NS = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
@@ -610,7 +615,7 @@ def ai_chapters(settings, name, info):
         for p in info['pages'][:25]:
             head.append(f'【PDF 第 {p["n"]} 页｜{page_ref(p["n"], shift)}】\n{p["text"][:1500]}')
     try:
-        data = llm._json_from(llm.complete(settings, name, [{'role': 'user', 'content': TOC_PROMPT + '\n\n' + '\n\n'.join(head)}], json_mode=True))
+        data = llm.parse_json(llm.complete(settings, name, [{'role': 'user', 'content': TOC_PROMPT + '\n\n' + '\n\n'.join(head)}], json_mode=True))
     except ValueError:
         raise llm.LlmError('目录分章结果格式不对，请重试或换一个 AI 服务')
     if not isinstance(data, dict):
@@ -856,23 +861,53 @@ def organize_chapter(settings, name, path, info, chapter, meta, teacher=None, vi
         content = [{'type': 'text', 'text': head + '\n\n请提炼这一章。以下是这一章的全部页面：'}] + _content(path, info, parts[0], vision)
         if word:
             content.append({'type': 'text', 'text': WORD_NOTE + word})
-        md = llm.complete(settings, name, [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}])
+        md = llm._call_complete(settings, name, [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}], json_mode=False, cancel=cancel)
     else:
-        notes = []
-        for k, pages in enumerate(parts, 1):
-            if cancel is not None and cancel.is_set():
-                raise BookError('已取消')
-            progress(0.8 * (k - 1) / len(parts), f'正在整理「{chapter["title"]}」第 {k}/{len(parts)} 段…')
-            content = [{'type': 'text', 'text': head + f'\n\n这一章比较长，分 {len(parts)} 段读。这是第 {k} 段（{range_ref(pages[0]["n"], pages[-1]["n"], info.get("shift"))}）。'
+        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+        notes = [None] * len(parts)
+        abort = threading.Event()
+        stop = llm._BatchCancel(cancel, abort)
+
+        def _run_part(idx, pages):
+            if stop.is_set():
+                return idx, ''
+            content = [{'type': 'text', 'text': head + f'\n\n这一章比较长，分 {len(parts)} 段读。这是第 {idx + 1} 段（{range_ref(pages[0]["n"], pages[-1]["n"], info.get("shift"))}）。'
                         '请按原书顺序列出这一段的要点（观点和结论、方法步骤、关键概念的原话定义、代表性的例子），每条一两句、标页码，'
                         '篇幅约这一段原文的四分之一；不要写小标题框架和一句话，后面会把各段合成一章的提炼笔记。需要插原书图示的地方照样写插图标记。'}] + _content(path, info, pages, vision)
-            notes.append(llm.complete(settings, name, [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}]))
+            return idx, llm._call_complete(settings, name, [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}], json_mode=False, cancel=stop)
+
+        workers = min(2, len(parts))
+        done_cnt = 0
+        progress(0.05, f'正在整理「{chapter["title"]}」（共 {len(parts)} 段）…')
+        pool = ThreadPoolExecutor(max_workers=workers)
+        pending = {pool.submit(_run_part, k, pages) for k, pages in enumerate(parts)}
+        try:
+            while pending:
+                if stop.is_set():
+                    abort.set()
+                    raise BookError('已取消')
+                finished, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                for fut in finished:
+                    idx, part_md = fut.result()
+                    if stop.is_set():
+                        abort.set()
+                        raise BookError('已取消')
+                    notes[idx] = part_md
+                    done_cnt += 1
+                    progress(0.8 * done_cnt / len(parts), f'正在整理「{chapter["title"]}」已完成 {done_cnt}/{len(parts)} 段…')
+        except BaseException:
+            abort.set()
+            for fut in pending:
+                fut.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
         progress(0.85, f'正在合成「{chapter["title"]}」…')
         joined = '\n\n'.join(f'===== 第 {k} 段要点 =====\n{n}' for k, n in enumerate(notes, 1))
-        md = llm.complete(settings, name, [{'role': 'system', 'content': system}, {'role': 'user', 'content':
+        md = llm._call_complete(settings, name, [{'role': 'system', 'content': system}, {'role': 'user', 'content':
                           head + '\n\n下面是这一章分段读完后的要点。请把它们合成这一章的提炼笔记：按上面的写法和篇幅写，'
                           '同一个意思只留一次，挑最重要的，次要的删掉；插图标记挑最关键的 1～2 张留下。\n\n' + joined
-                          + (WORD_NOTE + word if word else '')}])
+                          + (WORD_NOTE + word if word else '')}], json_mode=False, cancel=cancel)
     return _strip_h1(md)
 
 
@@ -931,7 +966,7 @@ def review_chapter(settings, name, info, chapter, md, meta, teacher=None):
                        _book_head(meta, chapter, info, teacher) + '\n\n===== 整理稿 =====\n' + md + '\n\n===== 没有被引用到的页 =====\n' + pages_text}],
                        json_mode=True)
     try:
-        data = llm._json_from(raw)
+        data = llm.parse_json(raw)
     except ValueError:
         return md, 0, len(miss)
     adds = [a for a in (data.get('补充', []) if isinstance(data, dict) else []) if isinstance(a, dict)]
@@ -977,7 +1012,7 @@ def verify_doubts(settings, name, path, info, chapter, md, meta, teacher=None, v
         content.append({'type': 'text', 'text': f'\n【PDF 第 {n} 页｜锚点写作（{page_ref(n, shift)}）】'})
         content.append({'type': 'image', 'path': str(render_page(path, n, width=1400))})
     try:
-        data = llm._json_from(llm.complete(settings, name, [{'role': 'user', 'content': content}], json_mode=True))
+        data = llm.parse_json(llm.complete(settings, name, [{'role': 'user', 'content': content}], json_mode=True))
     except (ValueError, llm.LlmError):
         return md, 0
     if not isinstance(data, dict):
@@ -1056,11 +1091,21 @@ def chat_messages(info, doc, scope, idx, history):
                 f'===== 这一章的原文（每页前面标了页码）=====\n{pages_text(ps)[:CHAT_CHAPTER_CHARS]}\n\n'
                 f'===== 这一章的提炼笔记（只作导读，以原文为准）=====\n{(c.get("md") or "（还没整理）").strip()}')
     else:
-        from .mentor import rank
-        query = next((m['content'] for m in reversed(history) if m.get('role') == 'user'), '')
+        from . import retriever
+        user_msgs = [m['content'] for m in reversed(history) if m.get('role') == 'user' and m.get('content')]
+        cur_q = user_msgs[0] if user_msgs else ''
+        prev_q = user_msgs[1] if len(user_msgs) > 1 else ''
+        query = [(cur_q, 1.0), (prev_q, 0.3)] if prev_q else cur_q
         notes = '\n\n'.join(f'===== {c["title"]}' + (f'（{c["part"]}）' if c.get('part') else '') + f'，{rng(c)} =====\n'
                             + ((c.get('md') or '').strip() or '（还没整理）') for c in chs)[:CHAT_NOTES_CHARS]
-        hits = sorted(rank(query, [p for p in info['pages'] if len((p.get('text') or '').strip()) >= 80], lambda p: p['text'], CHAT_PAGES),
+        t_terms = None
+        if doc.get('teacher'):
+            from . import config
+            t = config.get_teacher(doc['teacher'])
+            if t and t.get('terms'):
+                t_terms = retriever.extract_mentor_terms(t['terms'])
+        hits = sorted(retriever.rank(query, [p for p in info['pages'] if len((p.get('text') or '').strip()) >= 80],
+                                     lambda p: p['text'], CHAT_PAGES, terms=t_terms, cache_key=('book', doc.get('media'))),
                       key=lambda p: p['n'])
         body = ((f'===== 全书总览 =====\n{doc["overview"].strip()}\n\n' if (doc.get('overview') or '').strip() else '')
                 + f'===== 各章提炼笔记（当作全书地图）=====\n{notes}\n\n'

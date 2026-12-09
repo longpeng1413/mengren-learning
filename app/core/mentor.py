@@ -14,7 +14,6 @@
 用户点「收藏」的回答追加到老师文件夹里的 `对话精选.md`，写之前备份到 `backups\\对话精选`（留 30 份）。
 """
 import json
-import math
 import os
 import re
 import shutil
@@ -23,6 +22,7 @@ import uuid
 from pathlib import Path
 
 from . import config, doc as docs
+from .errors import AppError
 
 MENTOR_DIR = config.DATA_DIR / 'mentors'
 FAVORITES = '对话精选.md'
@@ -36,14 +36,17 @@ ROW_RE = re.compile(r'^\|\s*(S\d{2,3}-[A-Za-z0-9]+)\s*\|(.+)\|\s*$', re.M)
 TIME_RE = re.compile(r'(S\d{2,3})\s+(\d{1,2}:\d{2}(?::\d{2})?)')
 
 
-class MentorError(Exception):
-    pass
+class MentorError(AppError):
+    default_code = 'service'
 
 
 # ------------------------------------------------------------------ 工具 ----
-def _ts(t):
+def format_ts(t):
     t = int(t)
     return f'{t // 3600}:{t % 3600 // 60:02d}:{t % 60:02d}' if t >= 3600 else f'{t // 60:02d}:{t % 60:02d}'
+
+
+_ts = format_ts
 
 
 def parse_time(s):
@@ -51,17 +54,26 @@ def parse_time(s):
     return parts[0] * 3600 + parts[1] * 60 + parts[2] if len(parts) == 3 else parts[0] * 60 + parts[1]
 
 
-def _norm(p):
+def norm_path(p):
     s = str(p or '')
     return os.path.normcase(os.path.realpath(s)) if s else ''
 
 
-def _same(a, b):
-    return _norm(a) == _norm(b)
+_norm = norm_path
 
 
-def _read(path):
+def same_path(a, b):
+    return norm_path(a) == norm_path(b)
+
+
+_same = same_path
+
+
+def read_text(path):
     return config.read_text_file(path) if path and Path(path).is_file() else ''
+
+
+_read = read_text
 
 
 def _pick_file(folder, word):
@@ -145,22 +157,31 @@ def _vault_of(folder):
 
 
 # ----------------------------------------------------------------- 老师 ----
-def _mdir(mid):
+def mentor_dir(mid):
     if not re.fullmatch(r'[0-9a-f]{10}', str(mid or '')):
         raise MentorError('没有这位老师')
     return MENTOR_DIR / mid
 
 
-def _save_json(path, data):
+_mdir = mentor_dir
+
+
+def save_json(path, data):
     from . import store
     store.atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1))
 
 
-def _load_json(path, default=None):
+_save_json = save_json
+
+
+def load_json(path, default=None):
     try:
         return json.loads(Path(path).read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return default
+
+
+_load_json = load_json
 
 
 KB_DIR, MENTOR_SUB = '04、外部知识转化库', '01、老师分身蒸馏资料'
@@ -294,50 +315,27 @@ def _grams(text):
     return {t[i:i + 2] for i in range(len(t) - 1)} or ({t} if t else set())
 
 
-def _windows(m):
-    """字幕切成约 45 秒一段的原文片段：[{sid, start, end, text}]"""
+def lesson_windows(m):
+    """字幕切成 45 秒窗口 / 30 秒步长（15 秒重叠滑窗）的原文片段：[{sid, start, end, text}]"""
+    from . import retriever
     out = []
     for s in m.get('sources') or []:
         if not s.get('path'):
             continue
         try:
-            d = docs.load(s['path']) or {}
+            out.extend(retriever.cached_file_windows(s['sid'], s['path'], docs.load))
         except Exception:  # noqa: BLE001  某节课字幕读不出就跳过
             continue
-        cur = None
-        for seg in d.get('segments') or []:
-            if cur is None:
-                cur = {'sid': s['sid'], 'start': float(seg['start']), 'end': float(seg['end']), 'text': seg['text']}
-            else:
-                cur['end'] = float(seg['end'])
-                cur['text'] += seg['text']
-            if cur['end'] - cur['start'] >= WINDOW_SECONDS:
-                out.append(cur)
-                cur = None
-        if cur:
-            out.append(cur)
     return out
 
 
-def rank(query, items, key, k):
-    """按和问题的字词重合打分，取前 k 个（常见的字词权重低）。"""
-    q = _grams(query)
-    if not q or not items:
-        return []
-    grams = [_grams(key(x)) for x in items]
-    n = len(items)
-    df = {}
-    for g in grams:
-        for w in g & q:
-            df[w] = df.get(w, 0) + 1
-    scored = []
-    for x, g in zip(items, grams):
-        hit = g & q
-        if hit:
-            s = sum(math.log(1 + n / df[w]) for w in hit) / (1 + math.log(1 + len(g)))
-            scored.append((s, x))
-    scored.sort(key=lambda p: -p[0])
-    return [x for _, x in scored[:k]]
+_windows = lesson_windows
+
+
+def rank(query, items, key, k, *, terms=None, cache_key=None):
+    """本地 BM25 + 中英文混合分词 + 术语加权排序，取前 k 个。"""
+    from . import retriever
+    return retriever.rank(query, items, key, k, terms=terms, cache_key=cache_key)
 
 
 CHAT_RULES = (
@@ -349,19 +347,39 @@ CHAT_RULES = (
 )
 
 
+def _mentor_terms(m, atoms_md: str) -> set:
+    from . import retriever
+    t_terms = ''
+    try:
+        for s in m.get('sources') or []:
+            if s.get('path'):
+                d = docs.load(s['path']) or {}
+                tid = d.get('teacher')
+                if tid:
+                    t = config.get_teacher(tid)
+                    if t and t.get('terms'):
+                        t_terms = t['terms']
+                        break
+    except Exception:
+        pass
+    return retriever.extract_mentor_terms(t_terms, atoms_md)
+
+
 def build_messages(m, history, question, extra=''):
     """交给 AI 的资料和对话。返回 (messages, 用了哪些资料的说明)。extra：圆桌讨论时追加的说明（只代表这一位老师等）。"""
+    from . import retriever
     f = files_of(m['folder'])
     persona, distill, atoms_md = _read(f['persona']), _read(f['distill']), _read(f['atoms'])
     if not persona or not atoms_md:
         raise MentorError('老师文件夹里的「老师画像」或「观点库」不见了，请检查 Obsidian 里的文件')
     atoms = list(parse_atoms(atoms_md).values())
     last_q = next((h['content'] for h in reversed(history or []) if h.get('role') == 'user'), '')
-    query = question + ' ' + last_q
+    query = [(question, 1.0), (last_q, 0.3)] if last_q else question
+    terms = _mentor_terms(m, atoms_md)
     total = sum(len(a['text']) + len(a['cond']) for a in atoms)
-    picked = atoms if total <= ATOMS_ALL_LIMIT else rank(query, atoms, lambda a: a['text'] + a['cond'], ATOMS_PICK)
-    wins = rank(query, _windows(m), lambda w: w['text'], WINDOWS_PICK)
-    wins.sort(key=lambda w: (w['sid'], w['start']))
+    picked = atoms if total <= ATOMS_ALL_LIMIT else rank(query, atoms, lambda a: a['text'] + a['cond'], ATOMS_PICK, terms=terms)
+    wins = rank(query, lesson_windows(m), lambda w: w['text'], WINDOWS_PICK, terms=terms)
+    wins = retriever.merge_windows(wins)
     names = '\n'.join(f'- {s["sid"]}：{s["title"]}' for s in m.get('sources') or [])
     atom_lines = '\n'.join(f'- [{a["id"]}]（{a["src"]}，{a["kind"]}）{a["text"]}' + (f'　条件：{a["cond"]}' if a['cond'] else '') for a in picked)
     win_lines = '\n'.join(f'- [{w["sid"]} {_ts(w["start"])}–{_ts(w["end"])}] {w["text"]}' for w in wins) or '（没有找到特别相关的原文）'

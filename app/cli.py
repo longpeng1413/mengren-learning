@@ -18,7 +18,6 @@
 """
 import argparse
 import json
-import os
 import sys
 import threading
 import time
@@ -33,10 +32,8 @@ EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_DATA = 0, 1, 2, 3
 
 def unc_of(path):
     r"""C:\Users\x\AppData\Roaming → \\localhost\C$\Users\x\AppData\Roaming"""
-    p = str(path)
-    if len(p) >= 2 and p[1] == ':':
-        return '\\\\localhost\\' + p[0].upper() + '$' + p[2:]
-    return p
+    from core import paths
+    return paths.unc_of(path)
 
 
 def use_real_appdata():
@@ -44,32 +41,8 @@ def use_real_appdata():
     （见 core/appdata.py，2026-10 出过「媒体库空白」）。命令行必须读写软件界面看到的那份真实数据，
     所以发现被转存时，改用 \\localhost\C$\… 访问真实位置（走文件共享，不经过转存）。
     返回：None（没被转存）/ 改用的路径 / 'unreachable'（被转存而且访问不到真实位置）。"""
-    if os.name != 'nt':
-        return None
-    appdata = os.environ.get('APPDATA') or ''
-    packages = Path(os.environ.get('LOCALAPPDATA') or '') / 'Packages'
-    if not appdata or appdata.startswith('\\\\') or not packages.is_dir():
-        return None
-    d = Path(appdata) / '猛人学习'
-    probe = d / f'.转存探测-cli-{os.getpid()}'
-    try:
-        d.mkdir(parents=True, exist_ok=True)
-        probe.write_text('1', encoding='utf-8')
-    except OSError:
-        return None
-    try:
-        virtual = any((x / probe.name).exists() for x in packages.glob('*/LocalCache/Roaming/猛人学习'))
-    except OSError:
-        virtual = False
-    finally:
-        probe.unlink(missing_ok=True)
-    if not virtual:
-        return None
-    real = unc_of(appdata)
-    if not Path(real).is_dir():
-        return 'unreachable'
-    os.environ['APPDATA'] = real
-    return real
+    from core import paths
+    return paths.use_real_appdata()
 
 
 def _console_utf8():
@@ -84,12 +57,14 @@ def _setup_log():
     import logging
     from logging.handlers import RotatingFileHandler
     from core.config import LOG_DIR
+    from core.log import SecretMaskFilter, _MaskingFormatter
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
-        h = RotatingFileHandler(LOG_DIR / 'agent.log', maxBytes=2 * 1024 * 1024, backupCount=3, encoding='utf-8')
+        h = RotatingFileHandler(LOG_DIR / 'app.log' if False else LOG_DIR / 'agent.log', maxBytes=2 * 1024 * 1024, backupCount=3, encoding='utf-8')
     except OSError:
         return
-    h.setFormatter(logging.Formatter('%(asctime)s %(levelname)-5s [%(threadName)s] %(message)s'))
+    h.setFormatter(_MaskingFormatter('%(asctime)s %(levelname)-5s [%(threadName)s] %(message)s'))
+    h.addFilter(SecretMaskFilter())
     root = logging.getLogger()
     root.handlers[:] = [h]
     root.setLevel(logging.INFO)

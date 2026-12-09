@@ -16,12 +16,26 @@ import time
 import uuid
 from pathlib import Path
 
-from . import store
-from .config import DATA_DIR
+from . import paths, store
+from .errors import AppError
 from .log import log
 
-TASKS_DIR = DATA_DIR / 'tasks'
-BUSY_DIR = DATA_DIR / 'locks'
+TASKS_DIR = paths.tasks_dir()
+BUSY_DIR = paths.locks_dir()
+_TASKS_DIR_INITIAL = TASKS_DIR
+_BUSY_DIR_INITIAL = BUSY_DIR
+
+
+def _tasks_dir() -> Path:
+    if TASKS_DIR != _TASKS_DIR_INITIAL:
+        return Path(TASKS_DIR)
+    return paths.tasks_dir()
+
+
+def _busy_dir() -> Path:
+    if BUSY_DIR != _BUSY_DIR_INITIAL:
+        return Path(BUSY_DIR)
+    return paths.locks_dir()
 KEEP = 300  # 最多留多少条任务记录
 
 # 任务和每一步的状态。skipped：这一步不需要做（已经做过、中文不用翻译、没有画面……），原因写在 reason
@@ -33,13 +47,11 @@ def now():
 
 
 # ------------------------------------------------------------------ 错误 ----
-class WorkError(Exception):
+class WorkError(AppError):
     """任务层自己发现的问题，带错误码。"""
 
-    def __init__(self, code, message, retryable=False):
-        super().__init__(message)
-        self.code = code
-        self.retryable = retryable
+    def __init__(self, code, message, retryable=False, detail=None):
+        super().__init__(code, message, retryable=retryable, detail=detail)
 
 
 ERROR_CODES = {
@@ -78,8 +90,17 @@ _RULES = [  # (错误码, 能否重试, 错误信息里的关键词)
 def classify(e):
     """→ (错误码, 能否重试, 给人看的说明)"""
     msg = str(e) or e.__class__.__name__
-    if isinstance(e, WorkError):
-        return e.code, e.retryable, msg
+    if isinstance(e, AppError):
+        if e.explicit_code:
+            if e.code == 'media' and msg == '已取消':
+                return 'cancelled', False, '已取消'
+            return e.code, e.retryable, msg
+        for code, retry, pat in _RULES:
+            if re.search(pat, msg, re.I):
+                return code, retry, msg
+        if e.default_code and e.default_code != 'internal':
+            return e.default_code, e.retryable, msg
+        return 'service', e.retryable, msg
     name = e.__class__.__name__
     if name == 'Cancelled' or msg in ('已取消', 'Cancelled'):
         return 'cancelled', False, '已取消'
@@ -175,7 +196,7 @@ class Task:
         return self.data['task_id']
 
     def file(self):
-        return TASKS_DIR / f'{self.id}.json'
+        return _tasks_dir() / f'{self.id}.json'
 
     def save(self, force=True):
         with self.lock:
@@ -197,7 +218,7 @@ class Task:
         self._watch.start()
 
     def _watch_cancel(self):
-        flag = TASKS_DIR / f'{self.id}.cancel'
+        flag = _tasks_dir() / f'{self.id}.cancel'
         while not self.cancel.is_set():
             with self.lock:
                 if self.data['status'] != RUNNING:
@@ -252,13 +273,13 @@ class Task:
             self.data['message'] = {COMPLETED: '完成', FAILED: '失败', CANCELLED: '已取消'}.get(status, status)
             self.save()
             sec = self.data['seconds']
-        (TASKS_DIR / f'{self.id}.cancel').unlink(missing_ok=True)
+        (_tasks_dir() / f'{self.id}.cancel').unlink(missing_ok=True)
         log.info('Agent 任务 %s 结束：%s，用时 %s 秒', self.id, status, sec)
 
 
 def load(task_id):
     """读一条任务记录。记录里还是 running、但跑它的程序已经不在了（被关掉、断电），改成 failed。"""
-    d = _read(TASKS_DIR / f'{Path(str(task_id)).name}.json')
+    d = _read(_tasks_dir() / f'{Path(str(task_id)).name}.json')
     if not d:
         return None
     if d.get('status') in (RUNNING, PENDING) and not pid_alive(d.get('pid')):
@@ -272,10 +293,11 @@ def load(task_id):
 
 def recent(limit=20, path=None):
     """最近的任务记录（新的在前）。"""
-    if not TASKS_DIR.is_dir():
+    tdir = _tasks_dir()
+    if not tdir.is_dir():
         return []
     out = []
-    for f in sorted(TASKS_DIR.glob('*.json'), reverse=True):
+    for f in sorted(tdir.glob('*.json'), reverse=True):
         d = load(f.stem)
         if d and (path is None or os.path.normcase(d.get('path') or '') == os.path.normcase(path)):
             out.append(d)
@@ -289,15 +311,16 @@ def request_cancel(task_id):
     if not d:
         return False
     if d.get('status') == RUNNING:
-        TASKS_DIR.mkdir(parents=True, exist_ok=True)
-        (TASKS_DIR / f'{d["task_id"]}.cancel').write_text(now(), encoding='utf-8')
+        tdir = _tasks_dir()
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / f'{d["task_id"]}.cancel').write_text(now(), encoding='utf-8')
         return True
     return False
 
 
 def _prune():
     try:
-        files = sorted(TASKS_DIR.glob('*.json'))
+        files = sorted(_tasks_dir().glob('*.json'))
         for f in files[:-KEEP]:
             f.unlink(missing_ok=True)
     except OSError:
@@ -310,10 +333,10 @@ _claimed = {}  # key -> (task_id, file_obj, info_dict)
 
 
 def _busy_file(key):
-    return BUSY_DIR / f'{key}.busy'
+    return _busy_dir() / f'{key}.busy'
 
 
-def _try_os_lock(fp) -> bool:
+def try_os_lock(fp) -> bool:
     try:
         if os.name == 'nt':
             import msvcrt
@@ -327,7 +350,10 @@ def _try_os_lock(fp) -> bool:
         return False
 
 
-def _os_unlock(fp):
+_try_os_lock = try_os_lock
+
+
+def os_unlock(fp):
     try:
         if os.name == 'nt':
             import msvcrt
@@ -338,6 +364,9 @@ def _os_unlock(fp):
             fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
     except OSError:
         pass
+
+
+os_unlock = os_unlock
 
 
 def _read_busy_payload(fp):
@@ -366,9 +395,9 @@ def busy(key):
         return None
     try:
         with open(f, 'r+b') as fp:
-            if _try_os_lock(fp):
+            if try_os_lock(fp):
                 # 拿到了 OS 锁说明没有任何活进程持有它（崩溃或已退出残留），直接放开并判为空闲
-                _os_unlock(fp)
+                os_unlock(fp)
                 return None
             return _read_busy_payload(fp) or {'task_id': '', 'pid': 0, 'since': ''}
     except OSError:
@@ -379,7 +408,8 @@ def busy(key):
 def busy_under(folder):
     """这个文件夹（含子文件夹）里有没有课正在被整理：有就返回其中一个的标记。"""
     base = os.path.normcase(os.path.abspath(folder)).rstrip('\\/') + os.sep
-    for f in BUSY_DIR.glob('*.busy') if BUSY_DIR.is_dir() else []:
+    bdir = _busy_dir()
+    for f in bdir.glob('*.busy') if bdir.is_dir() else []:
         d = busy(f.stem)
         t = load(d.get('task_id')) if d else None
         if t and os.path.normcase(os.path.abspath(t.get('path') or '')).startswith(base):
@@ -389,7 +419,7 @@ def busy_under(folder):
 
 def claim(key, task_id):
     """用 OS 级排他文件锁占住这节课（持有句柄至 release，进程崩溃由系统自动释放）。"""
-    BUSY_DIR.mkdir(parents=True, exist_ok=True)
+    _busy_dir().mkdir(parents=True, exist_ok=True)
     f = _busy_file(key)
     with _claim_lock:
         held = _claimed.get(key)
@@ -403,7 +433,7 @@ def claim(key, task_id):
             fp = os.fdopen(fd, 'r+b')
         except OSError:
             raise WorkError('busy', '这节课正在被另一个任务整理')
-        if not _try_os_lock(fp):
+        if not try_os_lock(fp):
             other = _read_busy_payload(fp) or {}
             fp.close()
             extra = f'（{other.get("task_id")}，{other.get("since")} 开始）' if other.get('task_id') else ''
@@ -420,7 +450,7 @@ def claim(key, task_id):
             except OSError:
                 pass
         except Exception:
-            _os_unlock(fp)
+            os_unlock(fp)
             fp.close()
             raise
         _claimed[key] = (task_id, fp, info)
@@ -440,7 +470,7 @@ def release(key, task_id):
                 fp.truncate(1)
             except OSError:
                 pass
-            _os_unlock(fp)
+            os_unlock(fp)
             try:
                 fp.close()
             except OSError:

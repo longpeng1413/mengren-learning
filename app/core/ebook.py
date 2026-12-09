@@ -16,8 +16,11 @@ from pathlib import Path
 from urllib.parse import unquote
 
 
-class EbookError(Exception):
-    pass
+from .errors import AppError
+
+
+class EbookError(AppError):
+    default_code = 'service'
 
 
 IMG_OK = {'.jpg', '.jpeg', '.png'}

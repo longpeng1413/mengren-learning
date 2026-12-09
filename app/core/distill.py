@@ -22,6 +22,7 @@ import uuid
 from pathlib import Path
 
 from . import config, doc as docs, llm, mentor, tasks
+from .errors import AppError
 from .log import log
 
 KB_DIR = '04、外部知识转化库'
@@ -34,14 +35,15 @@ PERSONA_ATOMS = 60000    # 写老师画像时，观点库不超过这么多字�
 RETRIES = 3
 RETRY_WAIT = (10, 60, 180)
 BACKUP_KEEP = 20
+EXTRACT_WORKERS = 3
 PROMPT_VER = 1           # 提示词改了就加 1，合并、画像会重做（逐节提取不受影响）
 
 _running = {}            # 老师id → 正在蒸馏的 job
 _lock = threading.Lock()
 
 
-class DistillError(Exception):
-    pass
+class DistillError(AppError):
+    default_code = 'service'
 
 
 # ------------------------------------------------------------- 提示词 ----
@@ -163,7 +165,7 @@ def _cell(s):
 
 
 def _ts(t):
-    return mentor._ts(t)
+    return mentor.format_ts(t)
 
 
 def _times(src):
@@ -181,22 +183,25 @@ def _fix_src(sid, src, duration):
 
 
 def _state_path(mid):
-    return mentor._mdir(mid) / 'distill.json'
+    return mentor.mentor_dir(mid) / 'distill.json'
 
 
 def load_state(mid):
-    return mentor._load_json(_state_path(mid), None) or {'lessons': [], 'cache': {}, 'written': {}}
+    return mentor.load_json(_state_path(mid), None) or {'lessons': [], 'cache': {}, 'written': {}}
 
 
 def save_state(mid, st):
-    mentor._save_json(_state_path(mid), st)
+    mentor.save_json(_state_path(mid), st)
 
 
-def _vault():
+def require_vault():
     v = (config.load().get('obsidian') or {}).get('vault') or ''
     if not v or not Path(v).is_dir():
         raise DistillError('先在「设置 → Obsidian」里选好 Obsidian 库的位置，蒸馏结果要写进库里的「04、外部知识转化库/01、老师分身蒸馏资料」')
     return v
+
+
+_vault = require_vault
 
 
 def target_folder(name):
@@ -225,18 +230,18 @@ def create(name, paths):
     """新建一位老师（或给同一个文件夹的老师加课）。只记下要用哪些课，不调用 AI。"""
     folder = target_folder(name)
     paths = _check_paths(paths)
-    m = next((x for x in mentor.list_mentors(chats=False) if mentor._same(x['folder'], folder)), None)
+    m = next((x for x in mentor.list_mentors(chats=False) if mentor.same_path(x['folder'], folder)), None)
     if m is None:
         m = {'id': uuid.uuid4().hex[:10], 'name': folder.name, 'folder': str(folder),
              'created': time.strftime('%Y-%m-%d %H:%M:%S'), 'sources': []}
     m['distilled'] = True
     m.setdefault('distill_done', False)
-    mentor._save_json(mentor._mdir(m['id']) / 'mentor.json', {k: v for k, v in m.items() if k != 'chats'})
+    mentor.save_json(mentor.mentor_dir(m['id']) / 'mentor.json', {k: v for k, v in m.items() if k != 'chats'})
     add_lessons(m['id'], paths)
     return mentor.get(m['id'])
 
 
-def _check_paths(paths):
+def check_paths(paths):
     from . import workflow
     out = []
     for p in paths or []:
@@ -252,19 +257,22 @@ def _check_paths(paths):
     return out
 
 
+_check_paths = check_paths
+
+
 def add_lessons(mid, paths):
     """加课：已经在的不重复加；新课按顺序接着编号（S01… 一旦分配不再变）。"""
     st = load_state(mid)
-    have = {mentor._norm(x['path']) for x in st['lessons']}
+    have = {mentor.norm_path(x['path']) for x in st['lessons']}
     n = max((int(x['sid'][1:]) for x in st['lessons']), default=0)
     added = 0
     for p in paths:
-        if mentor._norm(p) in have:
+        if mentor.norm_path(p) in have:
             continue
         n += 1
         d = _lesson_doc(p) or {}
         st['lessons'].append({'sid': f'S{n:02d}', 'path': str(p), 'title': d.get('title') or Path(p).stem, 'added': time.strftime('%Y-%m-%d %H:%M:%S')})
-        have.add(mentor._norm(p))
+        have.add(mentor.norm_path(p))
         added += 1
     save_state(mid, st)
     if added:
@@ -306,7 +314,7 @@ def conflicts(m, st=None):
     st = st or load_state(m['id'])
     out = []
     for k, p in _paths(m).items():
-        if p.is_file() and _sha(mentor._read(p)) != (st.get('written') or {}).get(k):
+        if p.is_file() and _sha(mentor.read_text(p)) != (st.get('written') or {}).get(k):
             out.append(p.name)
     return out
 
@@ -314,11 +322,15 @@ def conflicts(m, st=None):
 def running(mid):
     with _lock:
         job = _running.get(mid)
-        return job.id if job and job.status == 'running' else None
+        if job and job.status == 'running':
+            return job.id
+        if job is not None:
+            _running.pop(mid, None)
+        return None
 
 
 # --------------------------------------------------------------- 调 AI ----
-def _ask(job, settings, name, messages, label, json_mode=False, on_piece=None):
+def ask_ai(job, settings, name, messages, label, json_mode=False, on_piece=None):
     """调一次 AI（边收边显示写了多少字）；临时出错按 workflow 的规则重试。
     on_piece：边写边把文字交出去（圆桌讨论用）；重试前先交一个 None，表示前面交出去的作废。"""
     tries = 0
@@ -361,9 +373,12 @@ def _ask(job, settings, name, messages, label, json_mode=False, on_piece=None):
                 settings['_usage'] = usage
 
 
+_ask = ask_ai
+
+
 def _json(text):
     try:
-        data = llm._json_from(text)
+        data = llm.parse_json(text)
     except ValueError:
         raise llm.LlmError('AI 返回的格式不对（不是 JSON），请重试或换一个 AI 服务')
     if not isinstance(data, dict):
@@ -511,9 +526,12 @@ def _ids_in(text):
     return out
 
 
-def _norm_id(aid):
+def norm_id(aid):
     sid, _, k = aid.partition('-')
     return f'{sid}-A{int(k[1:])}' if k.startswith('A') else f'{sid}-{int(k):02d}'
+
+
+_norm_id = norm_id
 
 
 def bad_refs(text, atoms):
@@ -540,10 +558,19 @@ def start(mid, force=False):
         return {'conflict': c}
     s, name = llm.for_task(config.load(), 'distill')
     llm.check(s, name)
-    job = jobs.start('distill', lambda j: run(mid, j))
+    job = jobs.start('distill', lambda j: _run_and_cleanup(mid, j))
     with _lock:
         _running[mid] = job
     return {'job': job.id}
+
+
+def _run_and_cleanup(mid, job):
+    try:
+        return run(mid, job)
+    finally:
+        with _lock:
+            if _running.get(mid) is job:
+                _running.pop(mid, None)
 
 
 def run(mid, job):
@@ -553,7 +580,7 @@ def run(mid, job):
     st['done'] = False
     save_state(mid, st)
     t0 = time.time()
-    # 1. 逐节提取
+    # 1. 逐节提取（安全 2–3 路并发，锁保护 state 写入）
     todo = []
     for x in st['lessons']:
         d = _lesson_doc(x['path'])
@@ -563,12 +590,52 @@ def run(mid, job):
             continue
         if not x.get('data') or _hash_doc(d) != x.get('hash'):
             todo.append((x, d))
-    for k, (x, d) in enumerate(todo):
-        frac = 0.7 * k / max(1, len(todo))
-        job.report(frac, f'逐节提取观点：第 {k + 1}/{len(todo)} 节《{x["title"]}》…')
-        data = extract_lesson(job, s, name, x, d, frac)
-        x.update(data=data, hash=_hash_doc(d), done=time.strftime('%Y-%m-%d %H:%M:%S'), model=_model(s, name), title=d.get('title') or x['title'])
-        save_state(mid, st)  # 做完一节存一节
+    if todo:
+        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+        state_lock = threading.Lock()
+        abort = threading.Event()
+        sub_job = type('SubJob', (), {
+            'cancel': llm._BatchCancel(job.cancel, abort),
+            'progress': job.progress,
+            'report': lambda self, f, msg=None: job.report(f, msg),
+        })()
+
+        def _extract_one(idx, x_item, d_item):
+            if sub_job.cancel.is_set():
+                return idx, None, None
+            frac = 0.7 * idx / max(1, len(todo))
+            data = extract_lesson(sub_job, s, name, x_item, d_item, frac)
+            return idx, data, d_item
+
+        workers = min(EXTRACT_WORKERS, len(todo))
+        done_cnt = 0
+        pool = ThreadPoolExecutor(max_workers=workers)
+        pending = {pool.submit(_extract_one, k, x, d) for k, (x, d) in enumerate(todo)}
+        try:
+            while pending:
+                if sub_job.cancel.is_set():
+                    abort.set()
+                    raise tasks.WorkError('cancelled', '已取消')
+                finished, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                for f in finished:
+                    idx, data, d_item = f.result()
+                    if sub_job.cancel.is_set():
+                        abort.set()
+                        raise tasks.WorkError('cancelled', '已取消')
+                    x_item = todo[idx][0]
+                    with state_lock:
+                        x_item.update(data=data, hash=_hash_doc(d_item), done=time.strftime('%Y-%m-%d %H:%M:%S'),
+                                      model=model_label(s, name), title=d_item.get('title') or x_item['title'])
+                        save_state(mid, st)  # 做完一节存一节
+                    done_cnt += 1
+                    job.report(0.7 * done_cnt / len(todo), f'逐节提取观点：已完成 {done_cnt}/{len(todo)} 节《{x_item["title"]}》')
+        except BaseException:
+            abort.set()
+            for f in pending:
+                f.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
     job.report(0.7, '整理观点库…')
     full, body, stat = atoms_md(m, st)
     atoms = mentor.parse_atoms(full)
@@ -656,11 +723,14 @@ def run(mid, job):
             'bad_refs': len(bad_d) + len(bad_p), 'files': written, 'folder': m['folder'], 'seconds': round(time.time() - t0)}
 
 
-def _from_heading(text, head):
+def strip_preamble(text, head):
     """AI 有时在前面加开场白或总标题：从第一个指定的小标题开始取。"""
     text = re.sub(r'^\s*```(?:markdown|md)?\s*\n|\n```\s*$', '', text.strip())
     i = text.find(head)
     return text[i:] if i > 0 else text
+
+
+_from_heading = strip_preamble
 
 
 def _bad_note(bad):
@@ -670,8 +740,11 @@ def _bad_note(bad):
             + '、'.join(bad[:30]) + ('…' if len(bad) > 30 else '') + '\n')
 
 
-def _model(s, name):
+def model_label(s, name):
     return llm.model_label(s, name)  # s 是 llm.for_task 给的副本，显示的是这项工作实际用的模型
+
+
+_model = model_label
 
 
 def write_files(m, st, texts):
@@ -693,5 +766,5 @@ def write_files(m, st, texts):
     for k, text in texts.items():
         p = paths[k]
         store.atomic_write_text(p, text)
-        st['written'][k] = _sha(mentor._read(p))
+        st['written'][k] = _sha(mentor.read_text(p))
     return [str(p) for p in paths.values()]

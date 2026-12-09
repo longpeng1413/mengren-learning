@@ -36,8 +36,12 @@ APP_NAME = '猛人学习'
 MARGIN = 300  # 提前 5 分钟续期
 
 
-class AuthError(Exception):
-    pass
+from .errors import AppError
+
+
+class AuthError(AppError):
+    default_code = 'auth'
+    strict_code = True
 
 
 def _b64url(b: bytes) -> str:
@@ -132,6 +136,8 @@ class _Login:
 
     def accept(self, url: str) -> bool:
         with self._lock:
+            if self.done or self.exchanging:
+                return True
             q = parse_qs(urlparse(url).query)
             if q.get('error'):
                 e = q['error'][0]

@@ -50,7 +50,7 @@ def remove_old_locations() -> int:
     return freed
 
 
-def clean_marks(days=1) -> int:
+def clean_marks(days=1, busy_grace=30) -> int:
     """%APPDATA%\\猛人学习\\locks 和 tasks 里留下的小文件：
     - 每节课保存时用的锁文件（0 字节，一节课一个）：一天没用、也没有程序占着的删掉，下次保存会重新建；
     - 「正在整理」标记：整理它的程序已经不在了的删掉；
@@ -68,12 +68,14 @@ def clean_marks(days=1) -> int:
             pass
     for f in (DATA_DIR / 'locks').glob('*.busy'):
         try:
+            if now - f.stat().st_mtime < busy_grace:
+                continue
             if tasks.busy(f.stem) is not None:
                 continue
             with open(f, 'r+b') as fp:
-                if not tasks._try_os_lock(fp):
+                if not tasks.try_os_lock(fp):
                     continue
-                tasks._os_unlock(fp)
+                tasks.os_unlock(fp)
             f.unlink()
             n += 1
         except OSError:
@@ -85,6 +87,12 @@ def cleanup(clear_all=False) -> int:
     """返回释放的字节数。"""
     freed = 0 if clear_all else remove_old_locations()
     clean_marks()
+    if clear_all:
+        try:
+            from . import index as idx_mod
+            idx_mod.reset()
+        except Exception:  # noqa: BLE001
+            pass
     try:  # 本机识别模型 7 天没续上的半截下载（模型本身不在缓存里，「清空缓存」也不删它，设置里单独删）
         from . import local_asr
         local_asr.cleanup()
@@ -133,7 +141,7 @@ def cleanup(clear_all=False) -> int:
     # 扫描书识别文字（ocr.py）的临时文件：正常做完就删了；软件中途退出留下的（一小时前的），这里清掉
     for x in (CACHE_DIR / 'ocr').glob('*'):
         try:
-            if x.name != 'winocr.ps1' and (clear_all or now - x.stat().st_mtime > 3600):
+            if x.name not in ('winocr.ps1', 'winocr_pipe.ps1') and (clear_all or now - x.stat().st_mtime > 3600):
                 freed += _size(x) if x.is_dir() else x.stat().st_size
                 shutil.rmtree(x, ignore_errors=True) if x.is_dir() else x.unlink()
         except OSError:

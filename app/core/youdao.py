@@ -24,8 +24,11 @@ ERRORS = {
 }
 
 
-class YoudaoError(ValueError):
-    pass
+from .errors import AppError
+
+
+class YoudaoError(AppError, ValueError):
+    default_code = 'service'
 
 
 class _NoBatch(YoudaoError):

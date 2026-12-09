@@ -608,14 +608,17 @@ old_lock.write_bytes(b'')
 os.utime(old_lock, (time.time() - 3 * 86400, time.time() - 3 * 86400))
 dead_busy = tasks.BUSY_DIR / 'deadlesson.busy'
 dead_busy.write_text(json.dumps({'task_id': 'x', 'pid': 999999, 'since': 'x'}), encoding='utf-8')
+os.utime(dead_busy, (time.time() - 120, time.time() - 120))
+fresh_busy = tasks.BUSY_DIR / 'freshbusy.busy'
+fresh_busy.write_text(json.dumps({'task_id': 'x', 'pid': 999999, 'since': 'x'}), encoding='utf-8')
 fresh_lock = tasks.BUSY_DIR / 'fresh.lock'
 fresh_lock.write_bytes(b'')
 with docs.write_lock(L1):  # 正被占着的锁文件删不掉，跳过
     held = tasks.BUSY_DIR / f'{docs.media_key(L1)}.lock'
     os.utime(held, (time.time() - 3 * 86400, time.time() - 3 * 86400))
     cache.clean_marks()
-    check('清理：旧的锁文件、程序已经不在的「正在整理」标记删掉；新的、正被占着的保留',
-          not old_lock.exists() and not dead_busy.exists() and fresh_lock.exists() and held.exists())
+    check('清理：旧的锁文件、程序已经不在的「正在整理」标记删掉；新的、冷却期内的和正被占着的保留',
+          not old_lock.exists() and not dead_busy.exists() and fresh_busy.exists() and fresh_lock.exists() and held.exists())
 (config.CACHE_DIR / 'audio').mkdir(parents=True, exist_ok=True)
 old_wav = config.CACHE_DIR / 'audio' / 'old.wav'
 old_wav.write_bytes(b'0' * 100)
@@ -893,6 +896,104 @@ try:
           len(_ts_list) == 2 and _ts_list == sorted(_ts_list) and _ds[0]['reason'] == '前句存疑', _ds)
 finally:
     llm.correct_all = _orig_correct_all
+
+# ------------------------------------------------------------ 里程碑 2 专项测试 ----
+# 1. bgqueue 持久化 + 重启默认 paused=True + bg_pause / bg_resume
+from core import bgqueue  # noqa: E402
+_bg_v1 = TMP / 'bg_persist_1.mp4'
+_bg_v2 = TMP / 'bg_persist_2.mp4'
+shutil.copy(ROOT / 'test-media' / '演示视频.mp4', _bg_v1)
+shutil.copy(ROOT / 'test-media' / '演示视频.mp4', _bg_v2)
+for _bv in (_bg_v1, _bg_v2):
+    docs.save(str(_bv), {'version': 1, 'media': str(_bv), 'title': _bv.stem, 'duration': 40,
+                         'segments': [{'start': 0.0, 'end': 2.0, 'text': '测试字幕', 'tr': ''}]})
+Api().call('bg_pause', {})
+_bg_a = Api().call('bg_add', {'path': str(_bg_v1), 'steps': ['summary'], 'lang': 'zh'})
+_bg_b = Api().call('bg_add', {'path': str(_bg_v2), 'steps': ['summary'], 'lang': 'zh'})
+check('bgqueue：暂停态添加任务写盘 bgqueue.json 且不自动开跑',
+      _bg_a['ok'] and _bg_b['ok'] and _bg_b['paused'] is True and (config.DATA_DIR / 'bgqueue.json').is_file())
+# 模拟重启：从磁盘重新加载，默认应保持 paused=True 不偷跑额度
+bgqueue.reload_from_disk()
+time.sleep(0.25)
+_bg_state = Api().call('bg_list', {})
+check('bgqueue：重启恢复队列后默认 paused=True，条目维持 waiting 不偷跑',
+      _bg_state['paused'] is True and len(_bg_state['items']) == 2 and all(x['status'] == 'waiting' for x in _bg_state['items']), _bg_state)
+_res_r = Api().call('bg_resume', {})
+check('bgqueue：调用 bg_resume 后解除暂停', _res_r['ok'] and _res_r['paused'] is False)
+_t_bg = time.time() + 20.0
+while bgqueue.busy() and time.time() < _t_bg:
+    time.sleep(0.1)
+_bg_done = Api().call('bg_list', {})
+check('bgqueue：resume 后全部队列任务跑完', not bgqueue.busy() and all(x['status'] == 'done' for x in _bg_done['items']), _bg_done)
+Api().call('bg_clear', {})
+
+# 2. do_bg_add_folder 命中 index.db 免重复 docs.load
+_idx_f = TMP / 'bg_idx_folder'
+_idx_f.mkdir()
+for _k in range(1, 5):
+    _vp = _idx_f / f'{_k}、课{_k}.mp4'
+    shutil.copy(ROOT / 'test-media' / '演示视频.mp4', _vp)
+    docs.save(str(_vp), {'version': 1, 'media': str(_vp), 'title': f'课{_k}',
+                         'segments': [{'start': 0.0, 'end': 1.0, 'text': '内容', 'tr': ''}],
+                         'summary': '重点', 'steps': {'summary': '2026-12-01', 'review': '2026-12-01'}})
+library.add_folder(str(_idx_f))
+library.view()  # 填充 index.db
+_orig_docs_load = docs.load
+_docs_load_cnt = [0]
+
+
+def _cnt_docs_load(p):
+    _docs_load_cnt[0] += 1
+    return _orig_docs_load(p)
+
+
+docs.load = _cnt_docs_load
+try:
+    _rf = Api().call('bg_add_folder', {'path': str(_idx_f), 'steps': ['transcribe', 'summary'], 'lang': 'zh'})
+finally:
+    docs.load = _orig_docs_load
+check('bg_add_folder：命中 index.db 免重复 docs.load 读盘', _rf['ok'] and _rf['done'] == 4 and _docs_load_cnt[0] == 0, (_rf, _docs_load_cnt[0]))
+library.remove('folder', str(_idx_f))
+
+# 3. workflow.st_organize 多章 2 路并发：不丢写且 on_items 按章节顺序产出
+_cbook = BOOKS / '《并发多章测试书》作者.pdf'
+shutil.copy(ROOT / 'test-media' / '测试书籍.pdf', _cbook)
+_cinfo = book.read(str(_cbook))
+_cdoc = book.new_doc(str(_cbook), _cinfo)
+_cdoc['chapters'] = [
+    {'title': '第一章', 'start': 1, 'end': 1, 'part': ''},
+    {'title': '第二章', 'start': 2, 'end': 2, 'part': ''},
+    {'title': '第三章', 'start': 3, 'end': 3, 'part': ''},
+]
+docs.save(str(_cbook), _cdoc)
+_orig_org_ch = book.organize_chapter
+_orig_ver_d = book.verify_doubts
+_emit_order = []
+
+
+def _slow_org_ch(s, name, path, info, c, d, *a, **k):
+    # 故意让第一章最慢、第三章最快，检验并发写入不丢且 on_items 按原序产出
+    delay = {'第一章': 0.25, '第二章': 0.12, '第三章': 0.02}.get(c['title'], 0.05)
+    time.sleep(delay)
+    return f'## 一、要点\n\n{c["title"]}并发整理结果'
+
+
+book.organize_chapter = _slow_org_ch
+book.verify_doubts = lambda s, n, path, info, c, md, *a, **k: (md, 0)
+try:
+    _tc = wf.process(str(_cbook), steps=['organize'], redo=['organize'], on_items=lambda xs: _emit_order.extend(xs))
+    _saved_c = docs.load(str(_cbook))['chapters']
+finally:
+    book.organize_chapter = _orig_org_ch
+    book.verify_doubts = _orig_ver_d
+check('workflow.st_organize：多章 2 路并发不丢写且 on_items 严格按章节顺序产出',
+      _tc['status'] == 'completed'
+      and all(c['title'] in c['md'] for c in _saved_c)
+      and [x['i'] for x in _emit_order] == [0, 1, 2],
+      (_emit_order, [c.get('md') for c in _saved_c]))
+
+from core import index as _idx_cleanup  # noqa: E402
+_idx_cleanup.close_all()
 
 # ------------------------------------------------------------ 收尾 ----
 r = subprocess.run([sys.executable, '-m', 'pyflakes', str(ROOT / 'app' / 'cli.py'), str(ROOT / 'app' / 'core' / 'workflow.py'),

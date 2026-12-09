@@ -43,12 +43,16 @@ UNFINISHED = ('所以', '然后', '但是', '而且', '因为', '如果', '就�
 JOIN_NEAR = 1.5
 
 
-class LocalAsrError(Exception):
-    pass
+from .errors import AppError
+
+
+class LocalAsrError(AppError):
+    default_code = 'service'
 
 
 class Cancelled(LocalAsrError):
-    pass
+    default_code = 'cancelled'
+    strict_code = True
 
 
 def own_dir() -> Path:

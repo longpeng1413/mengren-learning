@@ -46,8 +46,12 @@ _clean_cancel = threading.Event()  # prepare 开始时置位，阻止启动后�
 _launched_once = False  # mark_launched 幂等守卫，防止 on_loaded 重入误删新下载的更新
 
 
-class UpdateError(ValueError):
+from .errors import AppError
+
+
+class UpdateError(AppError, ValueError):
     """更新不成功的原因（直接给界面看）。"""
+    default_code = 'service'
 
 
 def work_dir() -> Path:

@@ -51,20 +51,28 @@ DOUBAO_MODELS = {
 }
 DOUBAO_ORDER = ('stream2', 'flash', 'std1', 'std2')
 
-class AsrError(Exception):
-    pass
+from .errors import AppError
+
+
+class AsrError(AppError):
+    default_code = 'service'
 
 
 class Cancelled(AsrError):
-    pass
+    default_code = 'cancelled'
+    strict_code = True
 
 
 class QuotaError(AsrError):
     """额度用完或欠费：换下一个账号 / 模型。"""
+    default_code = 'quota'
+    strict_code = True
 
 
 class AuthError(AsrError):
     """密钥不对，或这个账号没开通这种模型：换下一个，全都不行才报错。"""
+    default_code = 'auth'
+    strict_code = True
 
 
 def proxies_for(settings, name):
@@ -796,7 +804,7 @@ def _recognise_once(media_path, duration, provider, language, settings, cancel, 
 
     target, maximum, workers = chunk_plan(provider, settings)
     progress(0.09, '正在按停顿切分音频…' if duration > maximum else '正在连接识别服务…')
-    mids = media.silences(wav) if duration > maximum else []
+    mids = media.silences(wav, cancel=cancel) if duration > maximum else []
     chunks = media.plan_chunks(mids, duration, target, maximum)
     scratch = Path(tempfile.mkdtemp(dir=CACHE_DIR, prefix='chunks-'))
     is_stream = kind == 'stream'

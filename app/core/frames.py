@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 
 from .config import CACHE_DIR
-from .media import MediaError, cache_key, crop_vf, norm_crop, run, tool
+from .media import MediaError, cache_key, norm_crop, run, tool
 
 
 def frames_dir(path) -> Path:
@@ -47,13 +47,25 @@ def grab(path, t, small=False, crop=None, marks=None) -> Path:
         out = src.with_name(src.stem + '_c' + hashlib.sha1(json.dumps(crop).encode()).hexdigest()[:8] + '.jpg')
         if out.is_file() and out.stat().st_size > 0:
             return out
+        from PIL import Image
         from . import store
         tmp = store.unique_temp(out, '.part.jpg')
-        r = run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-vf', crop_vf(crop), '-q:v', '3', str(tmp)], timeout=60)
-        if r.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+        try:
+            with Image.open(src) as im:
+                iw, ih = im.size
+                l, top, r, b = crop
+                x0 = max(0, min(iw - 2, int(iw * l)))
+                y0 = max(0, min(ih - 2, int(ih * top)))
+                cw = max(2, (int(iw * (r - l)) // 2) * 2)
+                ch = max(2, (int(ih * (b - top)) // 2) * 2)
+                x1 = min(iw, x0 + cw)
+                y1 = min(ih, y0 + ch)
+                cropped = im.crop((x0, y0, x1, y1)).convert('RGB')
+                cropped.save(tmp, 'JPEG', quality=90)
+            os.replace(tmp, out)
+        except Exception as e:
             tmp.unlink(missing_ok=True)
-            raise MediaError('裁剪截图失败：' + (r.stderr.strip()[:200] or '未知错误'))
-        os.replace(tmp, out)
+            raise MediaError(f'裁剪截图失败：{e}')
         return out
     out = frame_file(path, t, small)
     if out.is_file() and out.stat().st_size > 0:
