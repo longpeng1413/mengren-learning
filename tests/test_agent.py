@@ -1097,8 +1097,8 @@ finally:
     book.organize_chapter = _orig_org_ch
     book.verify_doubts = _orig_ver_d
 check('workflow.st_organize：取消一章后跳过 verify_doubts 且不落盘半截笔记',
-      _tc_cancel['status'] == 'cancelled' and _st_vd_calls[0] == 0 and not (_after_cancel_chs[0].get('md') or '').strip(),
-      (_tc_cancel['status'], _st_vd_calls[0], _after_cancel_chs[0]))
+      _tc_cancel['status'] == 'cancelled' and _st_vd_calls[0] == 0 and all(not (c.get('md') or '').strip() for c in _after_cancel_chs),
+      (_tc_cancel['status'], _st_vd_calls[0], _after_cancel_chs))
 
 from core import index as _idx_cleanup  # noqa: E402
 _idx_cleanup.close_all()

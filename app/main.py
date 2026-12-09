@@ -450,6 +450,7 @@ def main():
                 index.close_all()
             except Exception:
                 pass
+            t8.cancel()
             with closing_lock:
                 closing['done'] = True
             t3 = threading.Timer(3, _hard_exit)  # 兜底：窗口关不掉（destroy 也卡住）时直接退出

@@ -19,7 +19,8 @@ def do_settings(api, b):
             'doubao_models': {k: {'name': v['name'], 'short': v['short'], 'note': v['note'], 'kind': v['kind']} for k, v in asr.DOUBAO_MODELS.items()},
             'doubao_order': list(asr.DOUBAO_ORDER),
             'ai_tasks': [{'id': k, 'name': n, 'slot': slot} for k, n, slot in config.AI_TASKS],
-            'efforts': config.EFFORTS, 'effort_providers': list(config.EFFORT_PROVIDERS)}
+            'efforts': config.EFFORTS, 'effort_providers': list(config.EFFORT_PROVIDERS),
+            'gemini_plan_a': copy.deepcopy(config.GEMINI_PLAN_A)}
 
 
 def do_recent(api, b):

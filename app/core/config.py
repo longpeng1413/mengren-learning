@@ -86,9 +86,23 @@ AI_TASKS = [
     ('distill', '老师蒸馏、主题蒸馏', 'chat'),
 ]
 TASK_SLOT = {k: slot for k, _n, slot in AI_TASKS}
-# 思考强度：空 = 用模型自己的默认；只有这几家的接口能设（ChatGPT 两种登录发 reasoning.effort，OpenAI 发 reasoning_effort）
+# 思考强度：空 = 用模型自己的默认；这几家的接口能设（ChatGPT 两种登录发 reasoning.effort，OpenAI 发 reasoning_effort，Gemini 发 generationConfig.thinkingConfig.thinkingLevel）
 EFFORTS = ['', 'none', 'low', 'medium', 'high', 'xhigh', 'max']
-EFFORT_PROVIDERS = ('chatgpt', 'codex', 'openai')
+EFFORT_PROVIDERS = ('chatgpt', 'codex', 'openai', 'gemini')
+
+# 2026-12 最新 Gemini 付费主力方案 A（前端设置页「一键套用 Gemini 推荐方案」使用，不自动改写用户配置）
+GEMINI_PLAN_A = {
+    'correct': {'provider': 'gemini', 'model': 'gemini-4-hydrogen', 'effort': 'low'},
+    'translate': {'provider': 'gemini', 'model': 'gemini-3.8-flash', 'effort': 'low'},
+    'summary': {'provider': 'gemini', 'model': 'gemini-4-carbon', 'effort': 'high'},
+    'review': {'provider': 'gemini', 'model': 'gemini-4-carbon', 'effort': 'high'},
+    'terms': {'provider': 'gemini', 'model': 'gemini-4-hydrogen', 'effort': 'medium'},
+    'chat': {'provider': 'gemini', 'model': 'gemini-4-neon', 'effort': 'high'},
+    'book': {'provider': 'gemini', 'model': 'gemini-4-carbon', 'effort': 'high'},
+    'book_chat': {'provider': 'gemini', 'model': 'gemini-4-neon', 'effort': 'high'},
+    'mentor': {'provider': 'gemini', 'model': 'gemini-4-neon', 'effort': 'high'},
+    'distill': {'provider': 'gemini', 'model': 'gemini-4-carbon', 'effort': 'high'},
+}
 
 DEFAULTS = {
     'providers': {

@@ -3101,21 +3101,6 @@ _ocr_sub_code = (
     "    line = sys.stdin.readline()\n"
     "    if not line or line.strip() == '__QUIT__':\n"
     "        break\n"
-    "    sys.stderr.write('STDERR_NOISE_CHUNK_' + 'X' * 1024 + '\\n') * 20\n"
-    "    sys.stderr.flush()\n"
-    "    if 'page1' in line:\n"
-    "        sys.stdout.write(json.dumps({'ok': True, 'w': 100, 'h': 50, 'lines': [{'text': '好', 'words': [{'x': 1, 'y': 1, 'w': 5, 'h': 5}]}]}) + '\\n')\n"
-    "    else:\n"
-    "        sys.stdout.write('null\\n')\n"
-    "    sys.stdout.flush()\n"
-)
-# 上面写错的 *20 换成循环避免 TypeError
-_ocr_sub_code = (
-    "import json, sys\n"
-    "while True:\n"
-    "    line = sys.stdin.readline()\n"
-    "    if not line or line.strip() == '__QUIT__':\n"
-    "        break\n"
     "    for _ in range(20):\n"
     "        sys.stderr.write('STDERR_NOISE_' + 'X' * 1000 + '\\n')\n"
     "    sys.stderr.flush()\n"
@@ -3160,6 +3145,89 @@ _stub_api = Api()
 _stub_api.do_settings = lambda b: {'stubbed': True, 'got': b.get('k')}
 _stub_res = _stub_api.call('settings', {'k': 42})
 check('Api.call：优先分派实例 __dict__ 中的 do_* 兼容打桩', _stub_res.get('ok') and _stub_res.get('stubbed') is True and _stub_res.get('got') == 42, _stub_res)
+
+# (10) Gemini 思考强度解锁与 thinkingLevel 兼容映射 + thought 过滤
+check('config.EFFORT_PROVIDERS 包含 gemini 且包含 GEMINI_PLAN_A 10 项',
+      'gemini' in config.EFFORT_PROVIDERS and len(config.GEMINI_PLAN_A) == 10,
+      (config.EFFORT_PROVIDERS, len(config.GEMINI_PLAN_A)))
+
+_gem_task_s = config.merge_dict(config.DEFAULTS, {
+    'providers': {'gemini': {'key': 'AIza-test-key', 'chat_model': 'gemini-flash-latest'}},
+    'ai_tasks': {'chat': {'provider': 'gemini', 'model': 'gemini-4-neon', 'effort': 'xhigh'}},
+})
+_tn, _tm, _te = config.task_ai(_gem_task_s, 'chat')
+check('config.task_ai：gemini 任务保留 effort',
+      (_tn, _tm, _te) == ('gemini', 'gemini-4-neon', 'xhigh'),
+      (_tn, _tm, _te))
+
+_gem_stream_Bodies = []
+_orig_post_stream_gem = llm._post_stream
+
+
+class _FakeGemResp:
+    def __init__(self, lines):
+        self._lines = lines
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _fake_gem_post_stream(url, name, settings, cancel=None, **kw):
+    _gem_stream_Bodies.append((url, kw.get('json')))
+    return _FakeGemResp([
+        {'candidates': [{'content': {'parts': [{'text': '内部思考', 'thought': True}, {'text': '正式答案'}]}}], 'usageMetadata': {'promptTokenCount': 10, 'candidatesTokenCount': 5}},
+        {'candidates': [{'content': {'parts': [{'text': '继续'}]}}], 'usageMetadata': {}},
+    ])
+
+
+_orig_sse_lines_gem = llm._sse_lines
+llm._post_stream = _fake_gem_post_stream
+llm._sse_lines = lambda r: iter(r._lines)
+try:
+    def _run_gem_case(model, effort, json_mode=False):
+        _gem_stream_Bodies.clear()
+        s_case = config.merge_dict(config.DEFAULTS, {
+            'providers': {'gemini': {'key': 'AIza-test-key', 'chat_model': model}},
+            'ai_tasks': {'chat': {'provider': 'gemini', 'model': model, 'effort': effort}},
+        })
+        scoped = llm.for_task(s_case, 'chat')
+        out = ''.join(llm.stream(scoped, 'gemini', [{'role': 'user', 'content': 'hi'}], json_mode=json_mode))
+        return _gem_stream_Bodies[-1][1], out, scoped.get('_usage')
+
+    _b_empty, _o1, _u1 = _run_gem_case('gemini-4-neon', '')
+    _b_none, _, _ = _run_gem_case('gemini-4-neon', 'none')
+    _b_neon_x, _, _ = _run_gem_case('gemini-4-neon', 'xhigh')
+    _b_neon_m, _, _ = _run_gem_case('gemini-4-neon', 'max')
+    _b_hyd_m, _, _ = _run_gem_case('gemini-4-hydrogen', 'max')
+    _b_carb_x, _, _ = _run_gem_case('gemini-4-carbon', 'xhigh')
+    _b_38_m, _, _ = _run_gem_case('gemini-3.8-flash', 'max')
+    _b_38_l, _, _ = _run_gem_case('gemini-3.8-flash', 'low')
+    _b_lat_m, _, _ = _run_gem_case('gemini-flash-latest', 'medium', json_mode=True)
+    _b_old25, _, _ = _run_gem_case('gemini-2.5-pro', 'high')
+    _b_gemma, _, _ = _run_gem_case('gemma-3-27b', 'high')
+
+    check('llm.stream(gemini)：思考强度映射、降级、旧模型省略 thinkingConfig 与 thought 过滤',
+          'thinkingConfig' not in (_b_empty.get('generationConfig') or {})
+          and 'thinkingConfig' not in (_b_none.get('generationConfig') or {})
+          and _b_neon_x['generationConfig']['thinkingConfig']['thinkingLevel'] == 'xhigh'
+          and _b_neon_m['generationConfig']['thinkingConfig']['thinkingLevel'] == 'xhigh'
+          and _b_hyd_m['generationConfig']['thinkingConfig']['thinkingLevel'] == 'xhigh'
+          and _b_carb_x['generationConfig']['thinkingConfig']['thinkingLevel'] == 'high'
+          and _b_38_m['generationConfig']['thinkingConfig']['thinkingLevel'] == 'high'
+          and _b_38_l['generationConfig']['thinkingConfig']['thinkingLevel'] == 'low'
+          and _b_lat_m['generationConfig']['thinkingConfig']['thinkingLevel'] == 'medium'
+          and _b_lat_m['generationConfig']['responseMimeType'] == 'application/json'
+          and 'thinkingConfig' not in (_b_old25.get('generationConfig') or {})
+          and 'thinkingConfig' not in (_b_gemma.get('generationConfig') or {})
+          and _o1 == '正式答案继续'
+          and _u1 and _u1[0].get('input_tokens') == 10,
+          (_b_neon_x, _b_carb_x, _b_38_m, _b_old25, _o1, _u1))
+finally:
+    llm._post_stream = _orig_post_stream_gem
+    llm._sse_lines = _orig_sse_lines_gem
 
 from core import index as _idx_end  # noqa: E402
 _idx_end.close_all()

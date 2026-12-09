@@ -322,6 +322,38 @@ def _responses_stream(r, settings, name, cancel, need_completed):
         raise LlmError('ChatGPT 的回答没有完整结束（连接中断），请重试')
 
 
+def _gemini_thinking_level(model: str, effort: str) -> str:
+    """将通用思考强度映射为 Gemini generationConfig.thinkingConfig.thinkingLevel。
+
+    - effort 为空或 'none' 时返回 ''（不发送 thinkingConfig，避免 Gemini 4 报 400）。
+    - 仅对支持 thinkingLevel 的模型（gemini-4-*、gemini-3.* / gemini-3-*、*-latest）发送，
+      旧版 gemini-2.5 / gemini-2.0 / gemini-1.5 / gemma 等不发。
+    - gemini-4-neon / gemini-4-hydrogen 支持 low/medium/high/xhigh（max -> xhigh）；
+      gemini-4-carbon / gemini-3.8-flash 及其他支持模型上限为 high（xhigh/max -> high）。
+    """
+    eff = (effort or '').strip().lower()
+    if eff in ('', 'none'):
+        return ''
+    if eff == 'max':
+        eff = 'xhigh'
+    if eff not in ('low', 'medium', 'high', 'xhigh'):
+        return ''
+    m = (model or '').strip().lower()
+    if m.startswith('models/'):
+        m = m[len('models/'):]
+    supported = (
+        m.startswith('gemini-4-')
+        or m.startswith('gemini-3.')
+        or m.startswith('gemini-3-')
+        or m in ('gemini-pro-latest', 'gemini-flash-latest', 'gemini-flash-lite-latest')
+    )
+    if not supported:
+        return ''
+    if eff == 'xhigh' and not ('gemini-4-neon' in m or 'gemini-4-hydrogen' in m):
+        return 'high'
+    return eff
+
+
 def stream(settings, name, messages, cancel=None, json_mode=False):
     """逐段产出回答文字。messages 可以包含 role=system 的消息。
     settings 用 for_task() 给的副本时，模型、思考强度是这项工作选的，用量记进 settings['_usage']。"""
@@ -445,14 +477,17 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
         if system:
             body['systemInstruction'] = {'parts': [{'text': system}]}
         if json_mode:
-            body['generationConfig'] = {'responseMimeType': 'application/json'}
+            body.setdefault('generationConfig', {})['responseMimeType'] = 'application/json'
+        t_level = _gemini_thinking_level(model, effort)
+        if t_level:
+            body.setdefault('generationConfig', {})['thinkingConfig'] = {'thinkingLevel': t_level}
         url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse'
         last_usage = None
         with _post_stream(url, name, settings, cancel=cancel, json=body, headers={'x-goog-api-key': p['key']}) as r:
             for d in _sse_lines(r):
                 if cancel is not None and cancel.is_set():
                     return
-                if isinstance(d.get('usageMetadata'), dict):
+                if isinstance(d.get('usageMetadata'), dict) and d['usageMetadata']:
                     last_usage = d['usageMetadata']
                 for c in d.get('candidates') or []:
                     for part in (c.get('content') or {}).get('parts') or []:

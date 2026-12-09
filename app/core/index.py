@@ -164,8 +164,8 @@ def _open_conn(p: Path):
             if old is not None:
                 dead.append((old[1], old[2]))
             _all_conns[tid] = (weakref.ref(cur_t), conn, conn_lock)
-    for c, lk in dead:
-        _close_conn(c, lk)
+        for c, lk in dead:
+            _close_conn(c, lk)
     return conn, conn_lock, ep
 
 
