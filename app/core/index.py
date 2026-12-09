@@ -10,6 +10,7 @@ import os
 import sqlite3
 import threading
 import time
+import weakref
 from pathlib import Path
 
 from . import paths
@@ -20,7 +21,8 @@ SCHEMA_VERSION = 1
 _local = threading.local()
 _write_lock = threading.RLock()
 _conns_lock = threading.Lock()
-_all_conns = []  # [(conn, db_path_str)]，便于 close_all() 干净释放 Windows 文件句柄
+_epoch = 0
+_all_conns = {}  # tid -> (weakref.ref(thread), conn, conn_lock)
 
 
 def db_path() -> Path:
@@ -31,23 +33,43 @@ def _key(p) -> str:
     return os.path.normcase(os.path.abspath(str(p or '')))
 
 
-def _close_conn(conn):
-    try:
-        conn.close()
-    except Exception:
-        pass
+def _close_conn(conn, lock=None):
+    def _do():
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if lock is not None:
+        with lock:
+            _do()
+    else:
+        _do()
+
+
+def _reap_dead_conns_unlocked() -> list:
+    dead = []
+    for tid, (tref, conn, lock) in list(_all_conns.items()):
+        t = tref()
+        if t is None or not t.is_alive():
+            _all_conns.pop(tid, None)
+            dead.append((conn, lock))
+    return dead
 
 
 def close_all() -> None:
     """关闭所有已打开的 SQLite 连接（清理缓存或测试删除临时目录前调用）。"""
+    global _epoch
     with _conns_lock:
-        items = list(_all_conns)
+        _epoch += 1
+        items = [(conn, lock) for _, conn, lock in _all_conns.values()]
         _all_conns.clear()
-    for conn, _ in items:
-        _close_conn(conn)
+    for conn, lock in items:
+        _close_conn(conn, lock)
     if getattr(_local, 'conn', None) is not None:
         _local.conn = None
+        _local.conn_lock = None
         _local.db_path = None
+        _local.epoch = -1
 
 
 def _unlink_db_files(p: Path) -> None:
@@ -60,68 +82,69 @@ def _unlink_db_files(p: Path) -> None:
 
 
 def _init_schema(conn: sqlite3.Connection) -> None:
-    conn.execute('PRAGMA journal_mode=WAL')
-    conn.execute('PRAGMA synchronous=NORMAL')
-    conn.execute('PRAGMA busy_timeout=5000')
-    cur_ver = conn.execute('PRAGMA user_version').fetchone()[0]
-    if cur_ver != SCHEMA_VERSION:
-        conn.executescript(
-            '''
-            DROP TABLE IF EXISTS media_index;
-            DROP TABLE IF EXISTS note_index;
-            CREATE TABLE media_index (
-                path_key TEXT PRIMARY KEY,
-                media_path TEXT NOT NULL,
-                media_mtime_ns INTEGER NOT NULL DEFAULT 0,
-                sidecar_path TEXT NOT NULL DEFAULT '',
-                sidecar_mtime_ns INTEGER NOT NULL DEFAULT 0,
-                sidecar_size INTEGER NOT NULL DEFAULT -1,
-                rev INTEGER NOT NULL DEFAULT 0,
-                env_sig TEXT NOT NULL DEFAULT '',
-                status_json TEXT NOT NULL
-            );
-            CREATE TABLE note_index (
-                media_key TEXT PRIMARY KEY,
-                vault_root TEXT NOT NULL,
-                note_path TEXT NOT NULL,
-                note_mtime_ns INTEGER NOT NULL DEFAULT 0,
-                updated_at REAL NOT NULL DEFAULT 0
-            );
-            '''
-        )
-        conn.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
-        conn.commit()
-    else:
-        conn.execute(
-            '''
-            CREATE TABLE IF NOT EXISTS media_index (
-                path_key TEXT PRIMARY KEY,
-                media_path TEXT NOT NULL,
-                media_mtime_ns INTEGER NOT NULL DEFAULT 0,
-                sidecar_path TEXT NOT NULL DEFAULT '',
-                sidecar_mtime_ns INTEGER NOT NULL DEFAULT 0,
-                sidecar_size INTEGER NOT NULL DEFAULT -1,
-                rev INTEGER NOT NULL DEFAULT 0,
-                env_sig TEXT NOT NULL DEFAULT '',
-                status_json TEXT NOT NULL
+    with _write_lock:
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('PRAGMA synchronous=NORMAL')
+        conn.execute('PRAGMA busy_timeout=5000')
+        cur_ver = conn.execute('PRAGMA user_version').fetchone()[0]
+        if cur_ver != SCHEMA_VERSION:
+            conn.executescript(
+                '''
+                DROP TABLE IF EXISTS media_index;
+                DROP TABLE IF EXISTS note_index;
+                CREATE TABLE media_index (
+                    path_key TEXT PRIMARY KEY,
+                    media_path TEXT NOT NULL,
+                    media_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    sidecar_path TEXT NOT NULL DEFAULT '',
+                    sidecar_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    sidecar_size INTEGER NOT NULL DEFAULT -1,
+                    rev INTEGER NOT NULL DEFAULT 0,
+                    env_sig TEXT NOT NULL DEFAULT '',
+                    status_json TEXT NOT NULL
+                );
+                CREATE TABLE note_index (
+                    media_key TEXT PRIMARY KEY,
+                    vault_root TEXT NOT NULL,
+                    note_path TEXT NOT NULL,
+                    note_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0
+                );
+                '''
             )
-            '''
-        )
-        conn.execute(
-            '''
-            CREATE TABLE IF NOT EXISTS note_index (
-                media_key TEXT PRIMARY KEY,
-                vault_root TEXT NOT NULL,
-                note_path TEXT NOT NULL,
-                note_mtime_ns INTEGER NOT NULL DEFAULT 0,
-                updated_at REAL NOT NULL DEFAULT 0
+            conn.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
+            conn.commit()
+        else:
+            conn.execute(
+                '''
+                CREATE TABLE IF NOT EXISTS media_index (
+                    path_key TEXT PRIMARY KEY,
+                    media_path TEXT NOT NULL,
+                    media_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    sidecar_path TEXT NOT NULL DEFAULT '',
+                    sidecar_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    sidecar_size INTEGER NOT NULL DEFAULT -1,
+                    rev INTEGER NOT NULL DEFAULT 0,
+                    env_sig TEXT NOT NULL DEFAULT '',
+                    status_json TEXT NOT NULL
+                )
+                '''
             )
-            '''
-        )
-        conn.commit()
+            conn.execute(
+                '''
+                CREATE TABLE IF NOT EXISTS note_index (
+                    media_key TEXT PRIMARY KEY,
+                    vault_root TEXT NOT NULL,
+                    note_path TEXT NOT NULL,
+                    note_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0
+                )
+                '''
+            )
+            conn.commit()
 
 
-def _open_conn(p: Path) -> sqlite3.Connection:
+def _open_conn(p: Path):
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(p), timeout=5.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -130,42 +153,93 @@ def _open_conn(p: Path) -> sqlite3.Connection:
     except Exception:
         _close_conn(conn)
         raise
+    cur_t = threading.current_thread()
+    tid = threading.get_ident()
+    conn_lock = threading.Lock()
     with _conns_lock:
-        _all_conns.append((conn, str(p)))
-    return conn
+        ep = _epoch
+        dead = _reap_dead_conns_unlocked()
+        old = _all_conns.pop(tid, None)
+        if old is not None:
+            dead.append((old[1], old[2]))
+        _all_conns[tid] = (weakref.ref(cur_t), conn, conn_lock)
+    for c, lk in dead:
+        _close_conn(c, lk)
+    return conn, conn_lock, ep
 
 
-def _conn() -> sqlite3.Connection:
+def _conn_and_lock():
     p = db_path()
     p_str = str(p)
     conn = getattr(_local, 'conn', None)
+    conn_lock = getattr(_local, 'conn_lock', None)
     cur_path = getattr(_local, 'db_path', None)
-    if conn is not None and cur_path == p_str:
+    cur_epoch = getattr(_local, 'epoch', -1)
+    if conn is not None and conn_lock is not None and cur_path == p_str and cur_epoch == _epoch:
         if p.exists():
-            return conn
+            return conn, conn_lock
         # 外部删掉了 index.db（例如清空缓存）：丢弃旧句柄重建
-        _close_conn(conn)
+        _close_conn(conn, conn_lock)
         _local.conn = None
+        _local.conn_lock = None
     elif conn is not None:
-        _close_conn(conn)
+        _close_conn(conn, conn_lock)
         _local.conn = None
+        _local.conn_lock = None
     try:
-        conn = _open_conn(p)
+        conn, conn_lock, ep = _open_conn(p)
     except (sqlite3.DatabaseError, OSError):
         log.warning('index.db 异常，自动重建：%s', p, exc_info=True)
-        close_all()
-        _unlink_db_files(p)
-        conn = _open_conn(p)
+        with _write_lock:
+            close_all()
+            _unlink_db_files(p)
+        conn, conn_lock, ep = _open_conn(p)
     _local.conn = conn
+    _local.conn_lock = conn_lock
     _local.db_path = p_str
-    return conn
+    _local.epoch = ep
+    return conn, conn_lock
+
+
+def _conn() -> sqlite3.Connection:
+    return _conn_and_lock()[0]
 
 
 def _rebuild_and_retry(fn):
     p = db_path()
-    close_all()
-    _unlink_db_files(p)
+    with _write_lock:
+        close_all()
+        _unlink_db_files(p)
     return fn()
+
+
+def _exec_with_retry(fn, fallback, log_msg=''):
+    def _call():
+        c, clk = _conn_and_lock()
+        with clk:
+            return fn(c)
+
+    for attempt in range(2):
+        try:
+            return _call()
+        except sqlite3.ProgrammingError:
+            _local.conn = None
+            _local.conn_lock = None
+            _local.epoch = -1
+            if attempt == 0:
+                continue
+            break
+        except (sqlite3.DatabaseError, OSError):
+            if log_msg:
+                log.warning(log_msg, exc_info=True)
+            try:
+                return _rebuild_and_retry(_call)
+            except Exception:
+                return fallback
+    try:
+        return _rebuild_and_retry(_call)
+    except Exception:
+        return fallback
 
 
 def reset() -> None:
@@ -178,8 +252,7 @@ def reset() -> None:
 
 def load_all_media() -> dict:
     """一次 SQL 拉取全部媒体元数据缓存 → {path_key: dict}。"""
-    def _run():
-        c = _conn()
+    def _run(c):
         rows = c.execute(
             'SELECT path_key, media_path, media_mtime_ns, sidecar_path, sidecar_mtime_ns, sidecar_size, rev, env_sig, status_json '
             'FROM media_index'
@@ -198,33 +271,20 @@ def load_all_media() -> dict:
             }
             for r in rows
         }
-    try:
-        return _run()
-    except (sqlite3.DatabaseError, OSError):
-        log.warning('读取 media_index 失败，自动重建', exc_info=True)
-        try:
-            return _rebuild_and_retry(_run)
-        except Exception:
-            return {}
+    return _exec_with_retry(_run, {}, '读取 media_index 失败，自动重建')
 
 
 def get_media(media_path: str):
     k = _key(media_path)
 
-    def _run():
-        r = _conn().execute(
+    def _run(c):
+        r = c.execute(
             'SELECT path_key, media_path, media_mtime_ns, sidecar_path, sidecar_mtime_ns, sidecar_size, rev, env_sig, status_json '
             'FROM media_index WHERE path_key = ?',
             (k,),
         ).fetchone()
         return dict(r) if r else None
-    try:
-        return _run()
-    except (sqlite3.DatabaseError, OSError):
-        try:
-            return _rebuild_and_retry(_run)
-        except Exception:
-            return None
+    return _exec_with_retry(_run, None)
 
 
 def upsert_media_batch(rows: list) -> None:
@@ -245,9 +305,8 @@ def upsert_media_batch(rows: list) -> None:
         for r in rows
     ]
 
-    def _run():
+    def _run(c):
         with _write_lock:
-            c = _conn()
             c.executemany(
                 '''
                 INSERT INTO media_index (path_key, media_path, media_mtime_ns, sidecar_path, sidecar_mtime_ns, sidecar_size, rev, env_sig, status_json)
@@ -265,53 +324,38 @@ def upsert_media_batch(rows: list) -> None:
                 params,
             )
             c.commit()
-    try:
-        _run()
-    except (sqlite3.DatabaseError, OSError):
-        log.warning('写入 media_index 失败，自动重建', exc_info=True)
-        try:
-            _rebuild_and_retry(_run)
-        except Exception:
-            pass
+    _exec_with_retry(_run, None, '写入 media_index 失败，自动重建')
 
 
 def invalidate_media(media_path: str) -> None:
     if not media_path:
         return
     k = _key(media_path)
-    try:
+
+    def _run(c):
         with _write_lock:
-            c = _conn()
             c.execute('DELETE FROM media_index WHERE path_key = ?', (k,))
             c.commit()
-    except (sqlite3.DatabaseError, OSError):
-        pass
+    _exec_with_retry(_run, None)
 
 
 def get_note(mkey: str, vault_root: str):
     vk = _key(vault_root)
 
-    def _run():
-        r = _conn().execute(
+    def _run(c):
+        r = c.execute(
             'SELECT vault_root, note_path, note_mtime_ns FROM note_index WHERE media_key = ?',
             (str(mkey),),
         ).fetchone()
         if not r or _key(r['vault_root']) != vk:
             return None
         return r['note_path'], int(r['note_mtime_ns'] or 0)
-    try:
-        return _run()
-    except (sqlite3.DatabaseError, OSError):
-        try:
-            return _rebuild_and_retry(_run)
-        except Exception:
-            return None
+    return _exec_with_retry(_run, None)
 
 
 def put_note(mkey: str, vault_root: str, note_path: str, note_mtime_ns: int = 0) -> None:
-    def _run():
+    def _run(c):
         with _write_lock:
-            c = _conn()
             c.execute(
                 '''
                 INSERT INTO note_index (media_key, vault_root, note_path, note_mtime_ns, updated_at)
@@ -325,23 +369,15 @@ def put_note(mkey: str, vault_root: str, note_path: str, note_mtime_ns: int = 0)
                 (str(mkey), str(vault_root), str(note_path), int(note_mtime_ns or 0), time.time()),
             )
             c.commit()
-    try:
-        _run()
-    except (sqlite3.DatabaseError, OSError):
-        try:
-            _rebuild_and_retry(_run)
-        except Exception:
-            pass
+    _exec_with_retry(_run, None)
 
 
 def delete_note(mkey: str) -> None:
-    try:
+    def _run(c):
         with _write_lock:
-            c = _conn()
             c.execute('DELETE FROM note_index WHERE media_key = ?', (str(mkey),))
             c.commit()
-    except (sqlite3.DatabaseError, OSError):
-        pass
+    _exec_with_retry(_run, None)
 
 
 atexit.register(close_all)

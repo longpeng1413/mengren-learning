@@ -2742,6 +2742,234 @@ _lazy_probe = subprocess.run(
 check('bridge 懒加载：导入 bridge 后未加载任何重型核心模块',
       _lazy_probe.returncode == 0 and _lazy_probe.stdout.strip() == '', _lazy_probe.stdout)
 
+# 13. 复审返工专项回归测试
+# (1) ppocr.serve() 真实子进程匿名管道：fd=1 噪声隔离 + 0.5s 空闲准时自动退出
+_pp_real_code = (
+    f"import os, sys\n"
+    f"sys.path.insert(0, {str(ROOT / 'app')!r})\n"
+    "from core import ppocr\n"
+    "def _eng():\n"
+    "    os.write(1, b'cpp_noise_during_ocr\\n')\n"
+    "    return lambda p: type('O', (), {'txts': ['ok'], 'boxes': [[[0,0],[5,0],[5,5],[0,5]]], 'scores': [0.9]})()\n"
+    "sys.exit(ppocr.serve(idle_timeout=0.5, engine_factory=_eng))\n"
+)
+_pp_t0 = time.monotonic()
+_pp_sub = subprocess.Popen(
+    [sys.executable, '-c', _pp_real_code],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    text=True, encoding='utf-8', errors='replace',
+)
+_pp_sub.stdin.write(json.dumps({'cmd': 'ping'}) + '\n')
+_pp_sub.stdin.flush()
+_pp_ping_line = _pp_sub.stdout.readline().strip()
+_pp_sub.stdin.write(json.dumps({'img': 'fake.png'}) + '\n')
+_pp_sub.stdin.flush()
+_pp_ocr_line = _pp_sub.stdout.readline().strip()
+_pp_rc = _pp_sub.wait(timeout=4.0)
+_pp_elapsed = time.monotonic() - _pp_t0
+_pp_err = _pp_sub.stderr.read()
+_pp_sub.stdin.close()
+_pp_sub.stdout.close()
+_pp_sub.stderr.close()
+check('ppocr.serve 真实管道：fd=1 噪声不破坏 JSONL 且 Windows 空闲 0.5s 准时退出',
+      _pp_rc == 0 and _pp_elapsed < 3.5
+      and json.loads(_pp_ping_line).get('pong') is True
+      and json.loads(_pp_ocr_line)['lines'][0]['text'] == 'ok'
+      and 'cpp_noise_during_ocr' in _pp_err,
+      (_pp_rc, _pp_elapsed, _pp_ping_line, _pp_ocr_line, _pp_err))
+
+# (2) log.py：settings.json 损坏 + .bak 存在时打日志不递归不挂死，且 update_known_secrets 生效
+_bak_file = config.SETTINGS_FILE.with_name(config.SETTINGS_FILE.name + '.bak')
+_orig_settings_bytes = config.SETTINGS_FILE.read_bytes()
+_bak_file.write_bytes(_orig_settings_bytes)
+config.SETTINGS_FILE.write_bytes(b'{CORRUPTED_JSON_FOR_LOG_TEST')
+try:
+    from core import log as _log_mod  # noqa: E402
+    _log_mod.update_known_secrets({'providers': {'openai': {'key': 'sk-test-log-secret-999999'}}})
+    _loaded_from_bak = config.load()
+    _sio_rec = _io.StringIO()
+    _sh_rec = _logging.StreamHandler(_sio_rec)
+    _sh_rec.setFormatter(_MaskingFormatter('%(message)s'))
+    _sh_rec.addFilter(SecretMaskFilter())
+    _rlog = _logging.getLogger('mengren.rec_test')
+    _rlog.propagate = False
+    _rlog.handlers[:] = [_sh_rec]
+    _rlog.setLevel(_logging.INFO)
+    _rlog.info('secret=sk-test-log-secret-999999')
+    check('log.py：settings.json 损坏走 .bak 恢复不递归挂死且新密钥脱敏生效',
+          isinstance(_loaded_from_bak, dict) and 'sk-test-log-secret-999999' not in _sio_rec.getvalue()
+          and '••••9999' in _sio_rec.getvalue(), _sio_rec.getvalue())
+finally:
+    config.SETTINGS_FILE.write_bytes(_orig_settings_bytes)
+    _bak_file.unlink(missing_ok=True)
+    config.load()
+
+# (3) retriever：跨边界不丢句 + 英文空格不粘连 + 纯英文短术语不误匹配 + book 重跑 OCR 刷新索引
+_bnd_segs = [
+    {'start': 0.0, 'end': 20.0, 'text': 'Hello world.'},
+    {'start': 25.0, 'end': 50.0, 'text': 'Middle lost check.'},
+    {'start': 50.0, 'end': 60.0, 'text': 'Final word.'},
+]
+_bnd_wins = retriever.build_windows('S99', _bnd_segs, window_sec=45.0, step_sec=30.0)
+_tok_short = retriever.tokenize('market analysis', terms={'ma'})
+check('retriever：跨 45s 边界不丢句、英文段间补空格不粘连、纯英文短术语 ma 不误匹配 market',
+      len(_bnd_wins) == 2
+      and _bnd_wins[0]['text'] == 'Hello world.'
+      and _bnd_wins[1]['text'] == 'Middle lost check. Final word.'
+      and 'ma' not in _tok_short and 'market' in _tok_short,
+      (_bnd_wins, _tok_short))
+
+_ocr_book_p = TMP / '《重跑OCR刷新》作者.pdf'
+_ocr_book_p.write_bytes(b'%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n')
+_ocr_info_1 = {'kind': 'pdf', 'pages': [{'n': 1, 'text': '旧文字层内容：传统趋势分析方法。' + 'x' * 80}], 'toc': [], 'shift': 0}
+_ocr_doc_1 = {'media': str(_ocr_book_p), 'title': '重跑OCR刷新', 'chapters': [{'title': '一章', 'start': 1, 'end': 1, 'md': '笔记'}], 'overview': ''}
+_msgs_1 = book.chat_messages(_ocr_info_1, _ocr_doc_1, 'book', 0, [{'role': 'user', 'content': '量子纠缠'}])
+_ocr_book_p.write_bytes(b'%PDF-1.4\n1 0 obj<<>>endobj\n%% updated ocr\ntrailer<<>>\n%%EOF\n')
+_st_ocr = os.stat(_ocr_book_p)
+os.utime(_ocr_book_p, ns=(_st_ocr.st_atime_ns, _st_ocr.st_mtime_ns + 2_000_000_000))
+_ocr_info_2 = {'kind': 'pdf', 'pages': [{'n': 1, 'text': '新OCR识别结果：量子纠缠交易模型详解。' + 'y' * 80}], 'toc': [], 'shift': 0}
+_msgs_2 = book.chat_messages(_ocr_info_2, _ocr_doc_1, 'book', 0, [{'role': 'user', 'content': '量子纠缠'}])
+check('book.chat_messages：重跑 OCR 改变文件 mtime/size 后索引刷新命中新原文',
+      '量子纠缠交易模型详解' not in _msgs_1[0]['content'] and '量子纠缠交易模型详解' in _msgs_2[0]['content'])
+
+# (4) index.py：多线程并发 close_all()/reset() 后旧线程仍可正常读写不乒乓删库
+from core import index as _idx_conc  # noqa: E402
+_idx_errs = []
+_idx_stop = threading.Event()
+
+
+def _idx_worker(tid_idx):
+    try:
+        while not _idx_stop.is_set():
+            _idx_conc.upsert_media_batch([{
+                'path_key': f'k_{tid_idx}',
+                'media_path': f'C:/fake/{tid_idx}.mp4',
+                'sidecar_path': '',
+                'sidecar_mtime_ns': 1,
+                'sidecar_size': 10,
+                'status_json': '{}',
+            }])
+            _idx_conc.get_media(f'C:/fake/{tid_idx}.mp4')
+    except Exception as ex:  # noqa: BLE001
+        _idx_errs.append(repr(ex))
+
+
+_idx_threads = [threading.Thread(target=_idx_worker, args=(ti,)) for ti in range(3)]
+for _t in _idx_threads:
+    _t.start()
+for _ in range(5):
+    time.sleep(0.03)
+    _idx_conc.close_all()
+_idx_stop.set()
+for _t in _idx_threads:
+    _t.join(2.0)
+check('index.py：多线程并发 close_all() 后旧线程平滑重建连接无异常', not _idx_errs, _idx_errs)
+
+# (5) events.py：bgqueue.changed 合并时直接覆盖而非拼接 items
+_bg_ev_calls = []
+
+
+class _BgFakeWin:
+    def evaluate_js(self, js):
+        _bg_ev_calls.append(js)
+
+
+events.attach(_BgFakeWin())
+events.emit('bgqueue.changed', {'items': [{'id': '1'}], 'paused': False}, key='bgqueue')
+events.emit('bgqueue.changed', {'items': [{'id': '2'}], 'paused': True}, key='bgqueue')
+time.sleep(0.28)
+events.stop()
+check('events：bgqueue.changed 全量快照合并时覆盖而非拼接',
+      len(_bg_ev_calls) == 1 and '"id": "1"' not in _bg_ev_calls[0] and '"id": "2"' in _bg_ev_calls[0] and '"paused": true' in _bg_ev_calls[0],
+      _bg_ev_calls)
+
+# (6) tasks.classify：MediaError / AuthError / BookError / OcrError 分类回归
+_c_ff = tasks.classify(media.MediaError('找不到 ffmpeg，请先安装 ffmpeg', code='config'))
+_c_ff_plain = tasks.classify(media.MediaError('找不到 ffmpeg，请先安装 ffmpeg'))
+_c_auth_net = tasks.classify(_cg_auth.AuthError('连接 OpenAI 登录服务失败：timeout'))
+_c_codex_net = tasks.classify(_cx_auth.AuthError('连接 OpenAI 登录服务失败：timeout'))
+_c_book_c = tasks.classify(book.BookError('已取消', code='cancelled'))
+_c_ocr_c = tasks.classify(ocr.OcrError('已取消'))
+check('tasks.classify：MediaError/AuthError/BookError/OcrError 分类正确不回归',
+      _c_ff[:2] == ('config', False)
+      and _c_ff_plain[:2] == ('config', False)
+      and _c_auth_net[:2] == ('network', True)
+      and _c_codex_net[:2] == ('network', True)
+      and _c_book_c[:2] == ('cancelled', False)
+      and _c_ocr_c[:2] == ('cancelled', False),
+      (_c_ff, _c_ff_plain, _c_auth_net, _c_codex_net, _c_book_c, _c_ocr_c))
+
+# (7) llm.py：Claude 缓存 token 计入总输入 + cache_control + Gemini 分页与排序
+_cl_sink = []
+_cl_cfg = copy.deepcopy(config.load())
+_cl_cfg['_usage'] = _cl_sink
+_llm._record_usage(_cl_cfg, 'claude', {'input_tokens': 50, 'cache_creation_input_tokens': 300, 'cache_read_input_tokens': 650, 'output_tokens': 40})
+_tr_prefix_sample = _llm._batch_prefix('课', {'name': '师', 'terms': 'Alpha'})
+_tr_user_sample = _tr_prefix_sample + '---\n请翻译'
+check('llm._record_usage：Claude 缓存创建与命中 token 计入总输入',
+      len(_cl_sink) == 1 and _cl_sink[0]['input'] == 1000 and _cl_sink[0]['cached'] == 650, _cl_sink)
+
+_orig_req_get = _llm.requests.get
+_gem_pages = [
+    {'models': [
+        {'name': 'models/gemini-1.5-pro', 'displayName': 'Gemini 1.5 Pro', 'supportedGenerationMethods': ['generateContent']},
+        {'name': 'models/gemini-2.5-flash-preview-04-17', 'displayName': 'Gemini 2.5 Flash Preview', 'supportedGenerationMethods': ['generateContent']},
+    ], 'nextPageToken': 'page2'},
+    {'models': [
+        {'name': 'models/gemini-2.5-pro', 'displayName': 'Gemini 2.5 Pro', 'supportedGenerationMethods': ['generateContent']},
+        {'name': 'models/gemini-3-flash-latest', 'displayName': 'Gemini 3 Flash Latest', 'supportedGenerationMethods': ['generateContent']},
+    ]},
+]
+
+
+def _fake_gem_get(url, **kw):
+    payload = _gem_pages[1] if 'pageToken=page2' in url else _gem_pages[0]
+    return type('R', (), {'status_code': 200, 'json': lambda self=None, p=payload: p, 'text': ''})()
+
+
+_llm.requests.get = _fake_gem_get
+try:
+    _gem_cfg = copy.deepcopy(config.load())
+    _gem_cfg['providers']['gemini']['key'] = 'AIzaSyFakeKeyForTest1234567890'
+    _gem_models = _llm.list_models(_gem_cfg, 'gemini')
+finally:
+    _llm.requests.get = _orig_req_get
+check('llm.list_models(gemini)：支持 nextPageToken 分页合并且最新主力模型排在前面',
+      len(_gem_models) == 4 and _gem_models[0]['id'] == 'gemini-3-flash-latest' and _gem_models[-1]['id'] == 'gemini-1.5-pro',
+      _gem_models)
+
+# (8) ocr._WinOcrSession：大量 stderr 不死锁 + 坏 JSON 包装为 OcrError
+class _NoisyBadProc:
+    def __init__(self):
+        self.stdin = _io.StringIO()
+        self.stdout = _io.StringIO('NOT-JSON\n')
+        self.stderr = _io.StringIO('WARN line\n' * 1000)
+
+    def poll(self):
+        return None
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        pass
+
+
+_bad_sess = ocr._WinOcrSession('zh-Hans-CN', proc_factory=lambda lang: _NoisyBadProc())
+_bad_ocr_err = False
+try:
+    _bad_sess.recognize_page(Path('bad.png'))
+except ocr.OcrError:
+    _bad_ocr_err = True
+_bad_sess.close()
+check('ocr._WinOcrSession：坏 JSON 包装为 OcrError 且排空 stderr 不阻塞', _bad_ocr_err)
+
+# (9) bridge.Api.call：实例打桩 do_xxx 优先生效
+_stub_api = Api()
+_stub_api.do_settings = lambda b: {'stubbed': True, 'got': b.get('k')}
+_stub_res = _stub_api.call('settings', {'k': 42})
+check('Api.call：优先分派实例 __dict__ 中的 do_* 兼容打桩', _stub_res.get('ok') and _stub_res.get('stubbed') is True and _stub_res.get('got') == 42, _stub_res)
+
 from core import index as _idx_end  # noqa: E402
 _idx_end.close_all()
 

@@ -61,7 +61,12 @@ def _ensure_worker() -> None:
         _thread.start()
 
 
+_INCREMENTAL_TOPICS = frozenset({'job.items'})
+
+
 def _merge_payload(topic: str, old_data: dict, new_data: dict) -> dict:
+    if topic not in _INCREMENTAL_TOPICS:
+        return dict(new_data or {})
     merged = dict(old_data or {})
     for k, v in (new_data or {}).items():
         if k == 'items' and isinstance(merged.get('items'), list) and isinstance(v, list):

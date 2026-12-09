@@ -134,7 +134,7 @@ def _env_sig(path, env) -> str:
     s = env['facts']['settings']
     auto_rev = '1' if s.get('auto_review', True) else '0'
     last_lang = str(s.get('last_lang') or 'zh')
-    return f'{tid}|{has_teacher}|{no_sum}|{auto_rev}|{last_lang}'
+    return f'{tid}|{has_teacher}|{no_sum}|{auto_rev}|{last_lang}|{env.get("teachers_sig", "")}'
 
 
 def _wf_stub(d: dict) -> dict:
@@ -645,7 +645,8 @@ def _scan_env(lib):
     except Exception:  # noqa: BLE001  读设置出错时不显示「未整理完」，列表照样能用
         log.exception('媒体库：准备「还差哪几步」的判断出错')
         return None
-    return {'facts': facts, 'binds': _teacher_binds(lib), 'summary': _summary_binds(lib)}
+    teachers_sig = '|'.join(f"{tid}:{(t.get('lang') or 'zh')}" for tid, t in sorted((facts.get('teachers') or {}).items()))
+    return {'facts': facts, 'binds': _teacher_binds(lib), 'summary': _summary_binds(lib), 'teachers_sig': teachers_sig}
 
 
 def _conf(lib, k):
@@ -789,6 +790,11 @@ def rename(path, new_name):
 
 def _moved_file(old, new, sidecars_moved=False):
     """一个文件换了路径：字幕文件跟着换名字，里面记的路径、标题跟着改；以前的路径记下来（剪藏时用它找到原来的笔记）。"""
+    try:
+        from . import index as idx_mod
+        idx_mod.invalidate_media(old)
+    except Exception:
+        pass
     if not sidecars_moved:
         for a, b in ((docs.sidecar(old), docs.sidecar(new)), (docs.old_sidecar(old), docs.old_sidecar(new))):
             for x, y in ((a, b), (a.with_name(a.name + '.bak'), b.with_name(b.name + '.bak'))):

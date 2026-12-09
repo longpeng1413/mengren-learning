@@ -667,7 +667,7 @@ async function startFolderBg(n) {
     const asrNow = $('#fbProvider').value, asrWas = $('#fbProvider').dataset.was || '';
     const r = await api('bg_add_folder', Object.assign({ path: n.path, steps, lang: $('input[name=fbLang]:checked').value, teacher: $('#fbTeacher').value,
       doubao_model: $('#fbDbModel').value, doubao_account: $('#fbDbAcct').value }, asrNow !== asrWas ? { asr: asrNow } : {}));  // 改了才记，沿用上层的不写死
-    applyBg(r.items); pollBg();
+    applyBg(r.items, r.paused); if (!S.bgPaused) pollBg();
     await loadLibrary();
     if (inside) S.noSummary = libNoSummary(S.path);
     const more = [r.done ? `${r.done} 节已经按这个规则整理完` : '', r.busy ? `${r.busy} 节本来就在排队或正在整理` : '',
@@ -2266,7 +2266,7 @@ async function runPipeline() {
 /* 一键整理、右键「排进后台整理」交给后台队列（app/core/bgqueue.py），一节一节整理，整理时可以切到别的课继续看、校对。
    整理规则还是 workflow.process（和命令行同一套），每一步直接写进那节课的字幕文件；做完时这节课正开着就重新读取。 */
 const BG_ACTIVE = new Set(['waiting', 'running']);
-S.bg = []; S.bgWant = {};  // bgWant：id → {clip, terms}，做完时要接着做的（剪藏、勾选新术语要在这节课开着时做）
+S.bg = []; S.bgPaused = false; S.bgWant = {};  // bgWant：id → {clip, terms}，做完时要接着做的（剪藏、勾选新术语要在这节课开着时做）
 const bgOf = path => S.bg.find(x => BG_ACTIVE.has(x.status) && x.path.toLowerCase() === (path || '').toLowerCase());
 const bgPct = x => Math.round((x.progress || 0) * 100);
 function bgTag(it) {
@@ -2278,19 +2278,21 @@ function bgTag(it) {
 async function bgAdd(body, want) {
   const r = await api('bg_add', body);
   if (want) S.bgWant[r.item.id] = want;
-  applyBg(r.items);
-  pollBg();
+  applyBg(r.items, r.paused);
+  if (!S.bgPaused) pollBg();
   return r.item;
 }
 let bgTimer = null;
 function pollBg() {
   clearTimeout(bgTimer);
+  if (S.bgPaused && !S.bg.some(x => x.status === 'running')) return;
   bgTimer = setTimeout(async () => {
-    try { applyBg((await api('bg_list')).items); } catch (e) { /* 下次再看 */ }
-    if (S.bg.some(x => BG_ACTIVE.has(x.status))) pollBg();
+    try { const r = await api('bg_list'); applyBg(r.items, r.paused); } catch (e) { /* 下次再看 */ }
+    if (S.bg.some(x => BG_ACTIVE.has(x.status)) && (!S.bgPaused || S.bg.some(x => x.status === 'running'))) pollBg();
   }, 1500);
 }
-function applyBg(items) {
+function applyBg(items, paused) {
+  if (typeof paused === 'boolean') S.bgPaused = paused;
   const was = new Map(S.bg.map(x => [x.id, x.status]));
   const shape = list => list.filter(x => BG_ACTIVE.has(x.status)).map(x => x.id + x.status).join();
   const before = shape(S.bg);
@@ -2317,27 +2319,47 @@ function renderBgBar() {
   if (!act.length) return;
   const run = act.find(x => x.status === 'running'), wait = act.filter(x => x.status === 'waiting').length;
   $('#bgFill').style.width = (run ? bgPct(run) : 0) + '%';
-  $('#bgText').textContent = (run ? `后台整理《${run.title}》${bgPct(run)}%　${run.message || ''}` : '后台整理：马上开始…')
-    + (wait ? `　（还排着 ${wait} 节）` : '');
+  const resumeBtn = $('#bgResume');
+  if (S.bgPaused && !run) {
+    $('#bgText').textContent = `已暂停后台整理（待整理 ${act.length} 节）`;
+    if (resumeBtn) resumeBtn.hidden = false;
+  } else {
+    $('#bgText').textContent = (run ? `后台整理《${run.title}》${bgPct(run)}%　${run.message || ''}` : '后台整理：马上开始…')
+      + (wait ? `　（还排着 ${wait} 节）` : '');
+    if (resumeBtn) resumeBtn.hidden = true;
+  }
 }
 function bgMenu(x, y) {
   const st = { waiting: '排队中', running: '正在整理', done: '整理完了', failed: '没有完成', cancelled: '已停止' };
   const act = S.bg.filter(b => BG_ACTIVE.has(b.status)), SHOW = 10;  // 整个文件夹排队时会有几百条：只列前面几条
   const rows = [...act.slice(0, SHOW), ...S.bg.filter(b => !BG_ACTIVE.has(b.status)).reverse().slice(0, 5)];
-  showCtx(x, y, (act.length > SHOW ? `<div class="menu-label">还排着 ${act.length} 节，下面是最前面的 ${SHOW} 节</div>
+  const ctrl = act.length ? (S.bgPaused
+    ? '<button class="menu-item" data-bg-resume>继续整理（恢复后台队列）</button>'
+    : '<button class="menu-item" data-bg-pause>暂停后台整理</button>') : '';
+  showCtx(x, y, ctrl + (act.length > SHOW ? `<div class="menu-label">还排着 ${act.length} 节，下面是最前面的 ${SHOW} 节</div>
     <button class="menu-item danger" data-bg-all>全部停下（正在整理的做完手上这一步就停，已经做完的保留）</button>` : '') + rows.map(b => `<div class="menu-label">《${esc(b.title)}》${st[b.status] || b.status}${b.status === 'running' ? ` ${bgPct(b)}%` : ''}${b.error ? '：' + esc(b.error) : ''}</div>
     <button class="menu-item" data-bg-open="${esc(b.path)}">打开这节课</button>
     ${BG_ACTIVE.has(b.status) ? `<button class="menu-item danger" data-bg-stop="${esc(b.id)}">${b.status === 'running' ? '停下（做完手上这一步就停，已经做完的保留）' : '不整理了（从队列里去掉）'}</button>` : ''}`).join('')
     + (rows.some(b => !BG_ACTIVE.has(b.status)) ? '<button class="menu-item" data-bg-clear>清掉已经结束的记录</button>' : ''), m => {
+    const rsm = $('[data-bg-resume]', m);
+    if (rsm) rsm.onclick = async () => { m.hidden = true; const r = await api('bg_resume', {}); applyBg(r.items, r.paused); pollBg(); };
+    const pse = $('[data-bg-pause]', m);
+    if (pse) pse.onclick = async () => { m.hidden = true; const r = await api('bg_pause', {}); applyBg(r.items, r.paused); };
     $$('[data-bg-open]', m).forEach(el => el.onclick = () => { m.hidden = true; openPath(el.dataset.bgOpen); });
-    $$('[data-bg-stop]', m).forEach(el => el.onclick = async () => { m.hidden = true; applyBg((await api('bg_cancel', { id: el.dataset.bgStop })).items); });
+    $$('[data-bg-stop]', m).forEach(el => el.onclick = async () => { m.hidden = true; const r = await api('bg_cancel', { id: el.dataset.bgStop }); applyBg(r.items, r.paused); });
     const all = $('[data-bg-all]', m);
-    if (all) all.onclick = async () => { m.hidden = true; applyBg((await api('bg_cancel', {})).items); };
+    if (all) all.onclick = async () => { m.hidden = true; const r = await api('bg_cancel', {}); applyBg(r.items, r.paused); };
     const c = $('[data-bg-clear]', m);
-    if (c) c.onclick = async () => { m.hidden = true; applyBg((await api('bg_clear')).items); };
+    if (c) c.onclick = async () => { m.hidden = true; const r = await api('bg_clear'); applyBg(r.items, r.paused); };
   });
 }
 $('#bgbar').onclick = e => { e.stopPropagation(); bgMenu(e.clientX, e.clientY); };
+if ($('#bgResume')) $('#bgResume').onclick = async e => {
+  e.stopPropagation();
+  const r = await api('bg_resume', {});
+  applyBg(r.items, r.paused);
+  pollBg();
+};
 /* 一节整理完：这节课正开着就重新读取（期间你在这里改过的，保存时会先问你）；剪藏、勾选新术语要这节课开着才做 */
 async function bgFinished(b) {
   const want = S.bgWant[b.id] || {};
@@ -4564,6 +4586,10 @@ async function startUpdate() {
   try { await loadSettings(); } catch (e) { fail(e); }
   showRecent($('#recentList'));
   loadLibrary();
+  api('bg_list').then(r => {
+    applyBg(r.items, r.paused);
+    if (S.bg.some(x => BG_ACTIVE.has(x.status)) && !S.bgPaused) pollBg();
+  }).catch(() => {});
   api('about').then(a => {
     if (a.bundled) toast('已自动导入软件文件夹里附带的设置（AI 密钥、ChatGPT 登录、老师和术语表等）。那个设置文件已改名为「…（已导入，可删除）」，建议删掉它。', { ms: 12000 });
   }).catch(() => {});

@@ -285,9 +285,18 @@ def text_styles(settings: dict) -> dict:
     return {area: dict(base, **(saved.get(area) or {})) for area in TEXT_AREAS}
 
 
+def _sync_log_secrets(settings_obj) -> None:
+    try:
+        from . import log as _log_mod
+        _log_mod.update_known_secrets(settings_obj)
+    except Exception:
+        pass
+
+
 def load() -> dict:
     settings = _merge(DEFAULTS, SETTINGS_STORE.read())
     settings['text_styles'] = text_styles(settings)
+    _sync_log_secrets(settings)
     return settings
 
 
@@ -304,9 +313,8 @@ def save(settings: dict) -> None:
                     for kk, vv in v.items():
                         out[k].setdefault(kk, vv)
         return out
-    SETTINGS_STORE.mutate(_apply)
-    from . import log as _log_mod
-    _log_mod.invalidate_secret_cache()
+    saved = SETTINGS_STORE.mutate(_apply)
+    _sync_log_secrets(saved)
 
 
 def mask(key: str) -> str:
@@ -392,8 +400,7 @@ def update(patch: dict) -> dict:
             current[k] = _merge(current[k] if k == 'text_styles' else DEFAULTS[k], v) if isinstance(DEFAULTS[k], dict) else v
         return current
     out = SETTINGS_STORE.mutate(_apply)
-    from . import log as _log_mod
-    _log_mod.invalidate_secret_cache()
+    _sync_log_secrets(out)
     return out
 
 
@@ -403,9 +410,8 @@ def set_oauth(name: str, oauth: dict) -> None:
         s['text_styles'] = text_styles(s)
         s['providers'][name]['oauth'] = oauth or {}
         return s
-    SETTINGS_STORE.mutate(_apply)
-    from . import log as _log_mod
-    _log_mod.invalidate_secret_cache()
+    out = SETTINGS_STORE.mutate(_apply)
+    _sync_log_secrets(out)
 
 
 def update_doubao_spent(key: str, day: str) -> None:
@@ -518,7 +524,9 @@ def add_recent(path: str, title: str) -> None:
 
 # ------------------------------------------------------------------ 播放进度 ----
 _pos_lock = threading.Lock()
+_pos_flush_lock = threading.Lock()
 _pos_pending = {}  # lower_abs_path -> {'t': ..., 'd': ..., 'at': ...}
+_pos_flushing = {}
 _pos_timer = None
 POS_FLUSH_DELAY = 3.5
 
@@ -533,31 +541,38 @@ def _merge_positions_dict(data: dict, pending: dict) -> dict:
 
 
 def flush_positions() -> None:
-    """将防抖缓冲区中的播放进度原子合并落盘。"""
+    """将防抖缓冲区中的播放进度原子合并落盘（独立刷盘锁串行化）。"""
     global _pos_timer
-    with _pos_lock:
-        if _pos_timer is not None:
-            _pos_timer.cancel()
-            _pos_timer = None
-        pending = dict(_pos_pending)
-        _pos_pending.clear()
-    if not pending:
-        return
-    try:
-        POSITIONS_STORE.mutate(lambda raw: _merge_positions_dict(raw, pending))
-    except Exception:
+    with _pos_flush_lock:
         with _pos_lock:
-            for k, v in pending.items():
-                _pos_pending.setdefault(k, v)
-        raise
+            if _pos_timer is not None:
+                _pos_timer.cancel()
+                _pos_timer = None
+            pending = dict(_pos_pending)
+            _pos_pending.clear()
+            _pos_flushing.clear()
+            _pos_flushing.update(pending)
+        if not pending:
+            return
+        try:
+            POSITIONS_STORE.mutate(lambda raw: _merge_positions_dict(raw, pending))
+        except Exception:
+            with _pos_lock:
+                for k, v in pending.items():
+                    _pos_pending.setdefault(k, v)
+                _pos_flushing.clear()
+            raise
+        with _pos_lock:
+            _pos_flushing.clear()
 
 
 def get_positions() -> dict:
     data = POSITIONS_STORE.read()
     out = data if isinstance(data, dict) else {}
     with _pos_lock:
-        if _pos_pending:
+        if _pos_flushing or _pos_pending:
             out = dict(out)
+            out.update(_pos_flushing)
             out.update(_pos_pending)
     return out
 

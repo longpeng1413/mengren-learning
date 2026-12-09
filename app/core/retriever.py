@@ -94,7 +94,7 @@ def tokenize(text: str, *, terms=None, drop_stopwords: bool = True) -> Counter:
 
     - 英文/数字保留完整词元（权重 1.0）；
     - 中文生成 2-gram (1.0)、3-gram (0.9) 与降权 1-gram (0.25)；
-    - 命中的术语词典词元额外保留并按 TERM_BOOST 加权。
+    - 含中文的术语词典词元额外保留并作为完整词元参与检索。
     """
     counts = Counter()
     s = str(text or '').lower()
@@ -108,8 +108,7 @@ def tokenize(text: str, *, terms=None, drop_stopwords: bool = True) -> Counter:
                 continue
             if len(tok) == 1 and not tok.isdigit():
                 continue
-            w = TERM_BOOST if tok in term_set else 1.0
-            counts[tok] += w
+            counts[tok] += 1.0
             continue
         # 中文连续片段
         n = len(tok)
@@ -132,9 +131,11 @@ def tokenize(text: str, *, terms=None, drop_stopwords: bool = True) -> Counter:
     if term_set:
         compact = re.sub(r'\s+', '', s)
         for t in term_set:
+            if t.isascii():  # 纯英文/数字术语已由 _CHUNK_RE 完整切词，禁止子串误匹配（如 ma 误匹配 market）
+                continue
             if t in compact:
                 c = compact.count(t)
-                counts[t] += c * TERM_BOOST
+                counts[t] = max(counts[t], float(c))
     return counts
 
 
@@ -147,7 +148,6 @@ class BM25Index:
         self.k1 = float(k1)
         self.b = float(b)
         self.n = len(self.items)
-        self.doc_tfs = []
         self.doc_lens = []
         self.postings = {}  # token -> [(doc_idx, tf)]
         self.idf = {}
@@ -155,7 +155,6 @@ class BM25Index:
         for idx, it in enumerate(self.items):
             tf = tokenize(key_fn(it), terms=self.terms)
             dl = sum(tf.values()) or 1.0
-            self.doc_tfs.append(tf)
             self.doc_lens.append(dl)
             total_len += dl
             for tok, cnt in tf.items():
@@ -169,17 +168,14 @@ class BM25Index:
         """query 可以是字符串，或 [(text, weight), ...] 加权查询列表。"""
         if not self.n or k <= 0:
             return []
-        if isinstance(query, (list, tuple)):
-            q_weights = Counter()
-            for part, w in query:
-                if not part or not w:
-                    continue
-                for tok, cnt in tokenize(part, terms=self.terms).items():
-                    q_weights[tok] += float(w) * (1.0 + 0.2 * max(0.0, cnt - 1.0))
-        else:
-            q_weights = Counter()
-            for tok, cnt in tokenize(query, terms=self.terms).items():
-                q_weights[tok] += 1.0 + 0.2 * max(0.0, cnt - 1.0)
+        q_weights = Counter()
+        pairs = query if isinstance(query, (list, tuple)) else [(query, 1.0)]
+        for part, w in pairs:
+            if not part or not w:
+                continue
+            for tok, cnt in tokenize(part, terms=self.terms).items():
+                scale = cnt if cnt <= 1.0 else (1.0 + 0.2 * (cnt - 1.0))
+                q_weights[tok] += float(w) * scale
         if not q_weights:
             return []
         scores = {}
@@ -228,6 +224,20 @@ def rank(query, items, key_fn, k: int, *, terms=None, cache_key=None) -> list:
     return idx.search(query, k)
 
 
+def _join_seg_texts(parts: list) -> str:
+    """拼接相邻字幕段，ASCII 字母数字边界自动补空格防英文单词粘连。"""
+    out = ''
+    for p in parts:
+        s = str(p or '').strip()
+        if not s:
+            continue
+        if out and ((out[-1].isascii() and (out[-1].isalnum() or out[-1] in ',.;:!?)]}')) and s[0].isascii() and s[0].isalnum()):
+            out += ' ' + s
+        else:
+            out += s
+    return out
+
+
 def build_windows(sid: str, segments: list, window_sec: float = DEFAULT_WINDOW_SEC, step_sec: float = DEFAULT_STEP_SEC) -> list:
     """将字幕按 45s 窗口 / 30s 步长（15s 重叠滑窗）切片。"""
     segs = [s for s in (segments or []) if str(s.get('text') or '').strip()]
@@ -257,14 +267,14 @@ def build_windows(sid: str, segments: list, window_sec: float = DEFAULT_WINDOW_S
                 'sid': sid,
                 'start': w_start,
                 'end': w_end,
-                'text': ''.join(parts),
+                'text': _join_seg_texts(parts),
                 '_segs': [(float(segs[idx].get('start') or 0.0), float(segs[idx].get('end') or 0.0), str(segs[idx].get('text') or '').strip()) for idx in seg_indices],
             })
         if j >= n:
             break
         target_next = w_start + step_sec
         nxt = i + 1
-        while nxt < n and float(segs[nxt].get('start') or 0.0) < target_next:
+        while nxt < j and float(segs[nxt].get('start') or 0.0) < target_next:
             nxt += 1
         if nxt <= i:
             nxt = i + 1
@@ -324,7 +334,7 @@ def merge_windows(wins: list) -> list:
             combined.sort(key=lambda s: s[0])
             prev['_segs'] = combined
             prev['end'] = max(float(prev['end']), float(w['end']))
-            prev['text'] = ''.join(s[2] for s in combined)
+            prev['text'] = _join_seg_texts([s[2] for s in combined])
         else:
             prev['end'] = max(float(prev['end']), float(w['end']))
             if w['text'] not in prev['text']:

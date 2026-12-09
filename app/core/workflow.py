@@ -839,9 +839,10 @@ def st_organize(ctx):
             def prog(f, m=None):
                 ctx.progress(lo + (hi - lo) * float(f or 0), (m or '') + (f'（第 {k + 1}/{len(todo)} 章）' if len(todo) > 1 else ''))
             md = book.organize_chapter(s, name, ctx.path, info, c, d, teacher, vision, prog, ctx.cancel, d['chapters'])
+            ctx.check_cancel()
             added = 0
             prog(0.96, f'正在回页面核对「{c["title"]}」里需要确认的地方…')
-            md, verified = book.verify_doubts(s, name, ctx.path, info, c, md, d, teacher, vision)
+            md, verified = book.verify_doubts(s, name, ctx.path, info, c, md, d, teacher, vision, cancel=ctx.cancel)
             ctx.check_cancel()
             key = (c.get('title'), c.get('start'), c.get('end'))
             new = {'md': md, 'updated': time.strftime('%Y/%m/%d %H:%M:%S'),
@@ -878,9 +879,11 @@ def st_organize(ctx):
                 with prog_lock:
                     ctx.progress(done / len(todo), (m or '') + f'（第 {k + 1}/{len(todo)} 章）')
 
-            md = book.organize_chapter(s, name, ctx.path, info, c, d, teacher, vision, prog, stop, chapters_snap)
+            md = book.organize_chapter(s, name, ctx.path, info, c, d, teacher, vision, prog, stop, chapters_snap, part_workers=1)
+            if stop.is_set():
+                return k, i, None, None, None
             prog(0.96, f'正在回页面核对「{c["title"]}」里需要确认的地方…')
-            md, verified = book.verify_doubts(s, name, ctx.path, info, c, md, d, teacher, vision)
+            md, verified = book.verify_doubts(s, name, ctx.path, info, c, md, d, teacher, vision, cancel=stop)
             if stop.is_set():
                 return k, i, None, None, None
             new = {'md': md, 'updated': time.strftime('%Y/%m/%d %H:%M:%S'),
@@ -911,8 +914,10 @@ def st_organize(ctx):
                     with save_lock:
                         ok = _apply(ctx.path, apply)
                     if ok:
-                        done += 1
-                        ctx.progress(done / len(todo), f'已完成 {done}/{len(todo)} 章')
+                        with prog_lock:
+                            done += 1
+                            cur_done = done
+                        ctx.progress(cur_done / len(todo), f'已完成 {cur_done}/{len(todo)} 章')
                         ready[k] = dict(new, kind='chapter', i=i, title=key[0], start=key[1], end=key[2])
                     else:
                         ready[k] = None

@@ -30,9 +30,9 @@ def do_bg_add(api, b):
     rule = None if steps else library.folder_rule(path)
     if rule and workflow.kind_of(path) != 'book':
         provider, opts = _rule_job(rule)
-        it = bgqueue.add(path, rule['steps'], (), rule['lang'], provider, opts)
+        it = bgqueue.add(path, rule['steps'], (), rule['lang'], provider, opts, resume=b.get('resume'))
     else:
-        it = bgqueue.add(path, steps or None, redo if steps else (), b.get('lang'), b.get('provider'), more)
+        it = bgqueue.add(path, steps or None, redo if steps else (), b.get('lang'), b.get('provider'), more, resume=b.get('resume'))
     return _bg_state({'item': it})
 
 
@@ -75,6 +75,7 @@ def do_bg_add_folder(api, b):
     except Exception:
         idx_map = {}
 
+    to_add = []
     for path in library.scan(folder):
         if workflow.kind_of(path) == 'book':
             n['books'] += 1
@@ -85,12 +86,20 @@ def do_bg_add_folder(api, b):
                 cached_doc = library.cached_wf_doc(path, idx_map)
                 todo = workflow.todo_for(path, steps, facts_opts, env=scan_env, doc=cached_doc)
                 if todo:
-                    bgqueue.add(path, steps, (), rule['lang'], provider, opts, batch=batch)
+                    to_add.append({
+                        'path': path, 'steps': steps, 'redo': (),
+                        'lang': rule['lang'], 'provider': provider, 'options': opts, 'batch': batch,
+                    })
+                else:
+                    n['done'] += 1
             except Exception:  # noqa: BLE001
                 log.exception('整个文件夹排队：%s', path)
                 n['errors'] += 1
                 continue
-            n['added' if todo else 'done'] += 1
+    if to_add:
+        added = bgqueue.add_many(to_add, resume=b.get('resume'))
+        n['added'] = len(added)
+        n['busy'] += len(to_add) - len(added)
     log.info('整个文件夹排进后台整理：%s %s', folder, n)
     return _bg_state(n)
 

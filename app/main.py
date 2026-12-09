@@ -16,7 +16,7 @@ if len(sys.argv) >= 2 and sys.argv[1] == '--ocr-worker':  # 截图认字的小�
         for a in sys.argv[2:]:
             if a.startswith('--idle='):
                 try:
-                    idle = max(10.0, float(a.split('=', 1)[1]))
+                    idle = max(0.1, float(a.split('=', 1)[1]))
                 except ValueError:
                     pass
         sys.exit(ppocr.serve(idle_timeout=idle))
@@ -427,6 +427,11 @@ def main():
                 store.wait_idle(1.5)
             except Exception:
                 pass
+            try:
+                from core import index
+                index.close_all()
+            except Exception:
+                pass
             logging_shutdown()
             os._exit(0)
 
@@ -447,6 +452,11 @@ def main():
             try:
                 from core import store
                 store.wait_idle(2.0)
+            except Exception:
+                pass
+            try:
+                from core import index
+                index.close_all()
             except Exception:
                 pass
             with closing_lock:
@@ -493,6 +503,11 @@ def main():
     try:
         from core import store
         store.wait_idle(2.0)
+    except Exception:
+        pass
+    try:
+        from core import index
+        index.close_all()
     except Exception:
         pass
     logging_shutdown()

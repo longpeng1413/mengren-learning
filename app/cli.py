@@ -60,7 +60,7 @@ def _setup_log():
     from core.log import SecretMaskFilter, _MaskingFormatter
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
-        h = RotatingFileHandler(LOG_DIR / 'app.log' if False else LOG_DIR / 'agent.log', maxBytes=2 * 1024 * 1024, backupCount=3, encoding='utf-8')
+        h = RotatingFileHandler(LOG_DIR / 'agent.log', maxBytes=2 * 1024 * 1024, backupCount=3, encoding='utf-8')
     except OSError:
         return
     h.setFormatter(_MaskingFormatter('%(asctime)s %(levelname)-5s [%(threadName)s] %(message)s'))

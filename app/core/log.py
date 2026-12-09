@@ -6,7 +6,6 @@ import logging
 import re
 import sys
 import threading
-import time
 from logging.handlers import RotatingFileHandler
 
 from . import paths
@@ -14,8 +13,9 @@ from . import paths
 log = logging.getLogger('mengren')
 _crash_file = None
 
-_SECRET_CACHE = {'at': 0.0, 'vals': ()}
+_KNOWN_SECRETS = ()
 _SECRET_LOCK = threading.Lock()
+_mask_guard = threading.local()
 
 _KEY_PATTERNS = (
     re.compile(r'sk-ant-[A-Za-z0-9_-]{12,}'),
@@ -36,67 +36,66 @@ def _mask_val(val: str) -> str:
 
 def invalidate_secret_cache() -> None:
     with _SECRET_LOCK:
-        _SECRET_CACHE['at'] = 0.0
+        global _KNOWN_SECRETS
+        _KNOWN_SECRETS = ()
+
+
+def update_known_secrets(settings_obj) -> None:
+    """由 config.load/save/update/set_oauth 主动同步推送内存脱敏集合（绝不在日志热路径读盘）。"""
+    global _KNOWN_SECRETS
+    if not isinstance(settings_obj, dict):
+        return
+    found = []
+    try:
+        for p in (settings_obj.get('providers') or {}).values():
+            if not isinstance(p, dict):
+                continue
+            for k in ('key', 'access_token'):
+                val = p.get(k)
+                if isinstance(val, str) and len(val) >= 6:
+                    found.append(val)
+            for a in p.get('more_keys') or []:
+                if isinstance(a, dict) and isinstance(a.get('key'), str) and len(a['key']) >= 6:
+                    found.append(a['key'])
+            oauth = p.get('oauth')
+            if isinstance(oauth, dict):
+                for ok in ('access', 'refresh'):
+                    ov = oauth.get(ok)
+                    if isinstance(ov, str) and len(ov) >= 8:
+                        found.append(ov)
+    except Exception:
+        return
+    vals = tuple(sorted(set(found), key=len, reverse=True))
+    with _SECRET_LOCK:
+        _KNOWN_SECRETS = vals
 
 
 def _known_secrets() -> tuple:
-    now = time.monotonic()
     with _SECRET_LOCK:
-        if now - _SECRET_CACHE['at'] < 5.0:
-            return _SECRET_CACHE['vals']
-    found = []
-    try:
-        from . import config
-        s = config.SETTINGS_STORE._cache  # 优先读已在内存中的缓存，避免日志热路径触发额外磁盘 IO
-        settings_obj = None
-        if isinstance(s, dict):
-            for v in s.values():
-                if isinstance(v, tuple) and len(v) == 3 and isinstance(v[2], dict):
-                    settings_obj = v[2]
-                    break
-        if settings_obj is None and config.SETTINGS_FILE.exists():
-            settings_obj = config.load()
-        if isinstance(settings_obj, dict):
-            for p in (settings_obj.get('providers') or {}).values():
-                if not isinstance(p, dict):
-                    continue
-                for k in config.SECRETS:
-                    val = p.get(k)
-                    if isinstance(val, str) and len(val) >= 6:
-                        found.append(val)
-                for a in p.get('more_keys') or []:
-                    if isinstance(a, dict) and isinstance(a.get('key'), str) and len(a['key']) >= 6:
-                        found.append(a['key'])
-                oauth = p.get('oauth')
-                if isinstance(oauth, dict):
-                    for ok in ('access', 'refresh'):
-                        ov = oauth.get(ok)
-                        if isinstance(ov, str) and len(ov) >= 8:
-                            found.append(ov)
-    except Exception:
-        pass
-    vals = tuple(sorted(set(found), key=len, reverse=True))
-    with _SECRET_LOCK:
-        _SECRET_CACHE['at'] = now
-        _SECRET_CACHE['vals'] = vals
-    return vals
+        return _KNOWN_SECRETS
 
 
 def mask_secrets(text: str, extra_secrets=()) -> str:
-    """对文本中的已知配置密钥和常见 API Key/Token 模式打码脱敏。"""
+    """对文本中的已知配置密钥和常见 API Key/Token 模式打码脱敏（带线程重入守卫）。"""
     if not text:
         return text
-    s = str(text)
-    secrets_list = list(extra_secrets or ()) + list(_known_secrets())
-    for sec in secrets_list:
-        if isinstance(sec, str) and len(sec) >= 6 and sec in s:
-            s = s.replace(sec, _mask_val(sec))
-    for pat in _KEY_PATTERNS:
-        if pat.groups >= 2:
-            s = pat.sub(lambda m: m.group(1) + _mask_val(m.group(2)), s)
-        else:
-            s = pat.sub(lambda m: _mask_val(m.group(0)), s)
-    return s
+    if getattr(_mask_guard, 'active', False):
+        return str(text)
+    _mask_guard.active = True
+    try:
+        s = str(text)
+        secrets_list = list(extra_secrets or ()) + list(_known_secrets())
+        for sec in secrets_list:
+            if isinstance(sec, str) and len(sec) >= 6 and sec in s:
+                s = s.replace(sec, _mask_val(sec))
+        for pat in _KEY_PATTERNS:
+            if pat.groups >= 2:
+                s = pat.sub(lambda m: m.group(1) + _mask_val(m.group(2)), s)
+            else:
+                s = pat.sub(lambda m: _mask_val(m.group(0)), s)
+        return s
+    finally:
+        _mask_guard.active = False
 
 
 class SecretMaskFilter(logging.Filter):
@@ -107,25 +106,38 @@ class SecretMaskFilter(logging.Filter):
         self.extra_secrets = tuple(extra_secrets or ())
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if getattr(_mask_guard, 'active', False):
+            return True
         try:
             msg = record.getMessage()
             masked = mask_secrets(msg, self.extra_secrets)
             if masked != msg:
                 record.msg = masked
                 record.args = ()
+            record._mr_msg_masked = True
         except Exception:
             pass
         return True
 
 
 class _MaskingFormatter(logging.Formatter):
-    """确保包含 exc_info 堆栈在内的整条日志文本都被密钥脱敏。"""
+    """确保包含 exc_info 堆栈在内的整条日志文本都被密钥脱敏（避免与 Filter 重复扫描）。"""
 
     def __init__(self, fmt=None, extra_secrets=()):
         super().__init__(fmt)
         self.extra_secrets = tuple(extra_secrets or ())
 
+    def formatException(self, ei) -> str:
+        return mask_secrets(super().formatException(ei), self.extra_secrets)
+
+    def formatStack(self, stack_info) -> str:
+        return mask_secrets(super().formatStack(stack_info), self.extra_secrets)
+
     def format(self, record: logging.LogRecord) -> str:
+        if getattr(_mask_guard, 'active', False):
+            return super().format(record)
+        if getattr(record, '_mr_msg_masked', False):
+            return super().format(record)
         return mask_secrets(super().format(record), self.extra_secrets)
 
 

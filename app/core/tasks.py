@@ -91,9 +91,9 @@ def classify(e):
     """→ (错误码, 能否重试, 给人看的说明)"""
     msg = str(e) or e.__class__.__name__
     if isinstance(e, AppError):
+        if e.code == 'cancelled' or msg in ('已取消', 'Cancelled'):
+            return 'cancelled', False, '已取消'
         if e.explicit_code:
-            if e.code == 'media' and msg == '已取消':
-                return 'cancelled', False, '已取消'
             return e.code, e.retryable, msg
         for code, retry, pat in _RULES:
             if re.search(pat, msg, re.I):

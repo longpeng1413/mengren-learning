@@ -13,6 +13,7 @@ Windows 自带的认得准、顺序对，300 页约 2 分钟。
 - 系统自带的 PowerShell 5.1 按系统编码读脚本：识别脚本里只能写英文。
 
 临时文件：每批页面图片放在缓存的 ocr/ 下，识别完这一批就删；异常退出留下的由 cache.clean 清掉。"""
+from collections import deque
 import ctypes
 import json
 import os
@@ -141,12 +142,14 @@ class _WinOcrSession:
         self._proc_factory = proc_factory
         self._proc = None
         self._q = None
+        self._stderr_tail = deque(maxlen=20)
 
     def start(self):
         import queue
         import threading
         if os.name != 'nt' and self._proc_factory is None:
             raise OcrError('只有 Windows 能用自带的文字识别')
+        self._stderr_tail.clear()
         if self._proc_factory is not None:
             self._proc = self._proc_factory(self.lang)
         else:
@@ -167,7 +170,16 @@ class _WinOcrSession:
             finally:
                 q.put(None)
 
+        def _drain_stderr():
+            try:
+                if proc.stderr is not None:
+                    for line in proc.stderr:
+                        self._stderr_tail.append(line)
+            except Exception:
+                pass
+
         threading.Thread(target=_read, daemon=True, name='winocr-pipe').start()
+        threading.Thread(target=_drain_stderr, daemon=True, name='winocr-stderr').start()
         self._q = q
 
     def recognize_page(self, img_path: Path, cancel=None, timeout=120) -> dict:
@@ -175,14 +187,19 @@ class _WinOcrSession:
         if self._proc is None:
             self.start()
         if cancel is not None and cancel.is_set():
-            raise OcrError('已取消')
-        self._proc.stdin.write(str(img_path) + '\n')
-        self._proc.stdin.flush()
+            raise OcrError('已取消', code='cancelled')
+        try:
+            self._proc.stdin.write(str(img_path) + '\n')
+            self._proc.stdin.flush()
+        except (OSError, ValueError) as e:
+            err = ''.join(self._stderr_tail).strip()[-300:]
+            self.close(kill=True)
+            raise OcrError('Windows 文字识别出错：' + (err or str(e)))
         deadline = time.monotonic() + float(timeout)
         while True:
             if cancel is not None and cancel.is_set():
                 self.close(kill=True)
-                raise OcrError('已取消')
+                raise OcrError('已取消', code='cancelled')
             left = deadline - time.monotonic()
             if left <= 0:
                 self.close(kill=True)
@@ -192,20 +209,20 @@ class _WinOcrSession:
             except queue.Empty:
                 continue
             if raw is None:
-                err = ''
-                try:
-                    err = self._proc.stderr.read().strip()[-300:]
-                except Exception:
-                    pass
+                err = ''.join(self._stderr_tail).strip()[-300:]
                 self.close(kill=True)
                 raise OcrError('Windows 文字识别出错：' + (err or '进程意外退出'))
             line = raw.strip()
             if not line:
                 continue
-            data = json.loads(line.lstrip('\ufeff'))
-            if data.get('ok') is False:
-                raise OcrError('Windows 文字识别出错：' + str(data.get('error') or '未知错误'))
-            return {'w': data['w'], 'h': data['h'], 'lines': data.get('lines') or []}
+            try:
+                data = json.loads(line.lstrip('\ufeff'))
+                if data.get('ok') is False:
+                    raise OcrError('Windows 文字识别出错：' + str(data.get('error') or '未知错误'))
+                return {'w': data['w'], 'h': data['h'], 'lines': data.get('lines') or []}
+            except (ValueError, KeyError, TypeError) as e:
+                self.close(kill=True)
+                raise OcrError(f'Windows 文字识别返回格式出错：{e}')
 
     def close(self, kill=False):
         proc = self._proc
@@ -248,7 +265,7 @@ def _ps(*args, timeout=600, cancel=None):
             except OSError:
                 pass
             proc.communicate()
-            raise OcrError('已取消')
+            raise OcrError('已取消', code='cancelled')
         left = deadline - time.monotonic()
         if left <= 0:
             try:
@@ -407,37 +424,45 @@ def make_searchable(src, dst, progress=lambda f, m='': None, cancel=None):
         use_pipe = recognize is _ORIGINAL_RECOGNIZE
         if use_pipe:
             sess = _WinOcrSession(LANG)
+            render_batch = 16
             try:
                 sess.start()
-                for n in range(1, total + 1):
+                for a in range(1, total + 1, render_batch):
                     if cancel is not None and cancel.is_set():
-                        raise OcrError('已取消')
-                    progress((n - 1) / max(1, total) * 0.9, f'正在识别文字：第 {n} / {total} 页')
-                    img_p = work / f'p{n:04d}.png'
+                        raise OcrError('已取消', code='cancelled')
+                    b = min(total, a + render_batch - 1)
                     with book.pdf_lock:
                         pdf = pdfium.PdfDocument(str(src))
                         try:
-                            pg = pdf[n - 1]
-                            bm = None
-                            try:
-                                bm = pg.render(scale=DPI / 72)
-                                bm.to_pil().convert('RGB').save(img_p)
-                            finally:
-                                if bm is not None:
-                                    bm.close()
-                                pg.close()
+                            for n in range(a, b + 1):
+                                if cancel is not None and cancel.is_set():
+                                    raise OcrError('已取消', code='cancelled')
+                                pg = pdf[n - 1]
+                                bm = None
+                                try:
+                                    bm = pg.render(scale=DPI / 72)
+                                    bm.to_pil().convert('RGB').save(work / f'p{n:04d}.png')
+                                finally:
+                                    if bm is not None:
+                                        bm.close()
+                                    pg.close()
                         finally:
                             pdf.close()
-                    try:
-                        res[n] = sess.recognize_page(img_p, cancel=cancel)
-                    finally:
-                        img_p.unlink(missing_ok=True)
+                    for n in range(a, b + 1):
+                        img_p = work / f'p{n:04d}.png'
+                        try:
+                            if cancel is not None and cancel.is_set():
+                                raise OcrError('已取消', code='cancelled')
+                            progress((n - 1) / max(1, total) * 0.9, f'正在识别文字：第 {n} / {total} 页')
+                            res[n] = sess.recognize_page(img_p, cancel=cancel)
+                        finally:
+                            img_p.unlink(missing_ok=True)
             finally:
                 sess.close()
         else:
             for a in range(1, total + 1, BATCH):
                 if cancel is not None and cancel.is_set():
-                    raise OcrError('已取消')
+                    raise OcrError('已取消', code='cancelled')
                 b = min(total, a + BATCH - 1)
                 progress((a - 1) / total * 0.9, f'正在识别文字：第 {a}-{b} 页 / 共 {total} 页')
                 imgs = work / 'img'
@@ -448,7 +473,7 @@ def make_searchable(src, dst, progress=lambda f, m='': None, cancel=None):
                     try:
                         for n in range(a, b + 1):
                             if cancel is not None and cancel.is_set():
-                                raise OcrError('已取消')
+                                raise OcrError('已取消', code='cancelled')
                             pg = pdf[n - 1]
                             bm = None
                             try:

@@ -542,7 +542,7 @@ def find_note(vault: Path, media: str, prefer: Path = None, also=()):
                 cur_mtime = note_p.stat().st_mtime_ns
             except OSError:
                 cur_mtime = 0
-            if cur_mtime == saved_mtime:
+            if cur_mtime > 0 and cur_mtime == saved_mtime:
                 return note_p
             m = note_media(note_p)
             if m and any(_same_media(m, x) for x in medias):

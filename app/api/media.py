@@ -35,13 +35,15 @@ def do_open(api, b):
     if Path(path).suffix.lower() not in media.MEDIA_EXT:
         raise ValueError('不支持这种文件。支持常见的视频（mp4、mkv、mov、webm…）、音频（mp3、m4a、wav…）和文档（pdf、docx、txt、md）')
     info = media.probe(path)
-    d = docs.load(path) or docs.new(path, info)
+    loaded = docs.load(path)
+    d = loaded or docs.new(path, info)
     d['duration'] = info['duration'] or d.get('duration', 0)
     config.add_recent(path, d.get('title') or Path(path).stem)
     plan = media.play_plan(path, info)
+    if loaded is not None:
+        library.sync_index_entry(path, loaded)
     if not d.get('teacher'):
         d['teacher'] = library.folder_teacher(path)
-    library.sync_index_entry(path, d)
     out = {'path': path, 'info': info, 'doc': d, 'plan': plan, 'position': config.get_position(path),
            'busy': tasks.busy(docs.media_key(path)), 'summary_changes': docs.summary_changes(d),
            'summary_outdated': docs.summary_outdated(d), 'pending': workflow.pending_now(path, d),

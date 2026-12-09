@@ -256,11 +256,17 @@ def _record_usage(settings, name, usage):
     sink = settings.get('_usage')
     if not isinstance(sink, list) or not isinstance(usage, dict):
         return
-    inp = int(usage.get('input_tokens') or usage.get('prompt_tokens') or usage.get('promptTokenCount') or 0)
+    base_inp = int(usage.get('input_tokens') or usage.get('prompt_tokens') or usage.get('promptTokenCount') or 0)
+    cache_create = int(usage.get('cache_creation_input_tokens') or 0)
+    cache_read = int(usage.get('cache_read_input_tokens') or 0)
+    if name == 'claude' and ('cache_creation_input_tokens' in usage or 'cache_read_input_tokens' in usage):
+        inp = base_inp + cache_create + cache_read
+    else:
+        inp = base_inp
     out = int(usage.get('output_tokens') or usage.get('completion_tokens') or usage.get('candidatesTokenCount') or 0)
     cached = int(
         ((usage.get('input_tokens_details') or usage.get('prompt_tokens_details') or {}).get('cached_tokens'))
-        or usage.get('cache_read_input_tokens')
+        or cache_read
         or usage.get('cachedContentTokenCount')
         or 0
     )
@@ -325,26 +331,29 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
     effort = p.get('effort') or ''
 
     if name in OPENAI_COMPAT:
-        body = {'model': model, 'messages': [dict(m, content=_to_openai(m['content'])) for m in messages], 'stream': True}
+        body = {'model': model, 'messages': [{'role': m['role'], 'content': _to_openai(m['content'])} for m in messages], 'stream': True}
         if json_mode:
             body['response_format'] = {'type': 'json_object'}
         if name == 'openai' and effort:
             body['reasoning_effort'] = effort
         if name in ('openai', 'deepseek'):
             body['stream_options'] = {'include_usage': True}  # 最后一包带用量
+        last_usage = None
         with _post_stream(p['base_url'].rstrip('/') + '/chat/completions', name, settings, cancel=cancel, json=body,
                           headers={'Authorization': 'Bearer ' + p['key']}) as r:
             for d in _sse_lines(r):
                 if cancel is not None and cancel.is_set():
                     return
-                if d.get('usage'):
-                    _record_usage(settings, name, d['usage'])
+                if isinstance(d.get('usage'), dict):
+                    last_usage = d['usage']
                 try:
                     piece = (d['choices'][0].get('delta') or {}).get('content')
                 except (KeyError, IndexError):
                     continue
                 if piece:
                     yield piece
+        if last_usage:
+            _record_usage(settings, name, last_usage)
         return
 
     if name == 'chatgpt':
@@ -374,34 +383,47 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
         from anthropic import DefaultHttpxClient
         system, rest = _split_system(messages)
         px = _proxies(settings, name)
-        client = anthropic.Anthropic(api_key=p['key'], max_retries=2,
-                                     http_client=DefaultHttpxClient(proxy=px['https']) if px else None)
-        kwargs = dict(model=model, max_tokens=32000, messages=[dict(m, content=_to_claude(m['content'])) for m in rest])
+        claude_msgs = []
+        for m in rest:
+            split_at = m.get('_cache_split')
+            if isinstance(m.get('content'), str) and isinstance(split_at, int) and 0 < split_at < len(m['content']):
+                c = m['content']
+                mc = [
+                    {'type': 'text', 'text': c[:split_at], 'cache_control': {'type': 'ephemeral'}},
+                    {'type': 'text', 'text': c[split_at:]},
+                ]
+            else:
+                mc = _to_claude(m['content'])
+            claude_msgs.append({'role': m['role'], 'content': mc})
+        kwargs = dict(model=model, max_tokens=32000, messages=claude_msgs)
         if system:
             if len(system) >= 1024:
                 kwargs['system'] = [{'type': 'text', 'text': system, 'cache_control': {'type': 'ephemeral'}}]
             else:
                 kwargs['system'] = system
         try:
-            if model in ('claude-opus-5-5', 'claude-opus-5', 'claude-fable-5-1', 'claude-sonnet-5-5'):
-                ctx = client.beta.messages.stream(betas=['server-side-fallback-2026-07-01'], fallbacks='default', **kwargs)
-            else:
-                ctx = client.messages.stream(**kwargs)
-            with ctx as s:
-                for text in s.text_stream:
-                    if cancel is not None and cancel.is_set():
-                        return
-                    yield text
-                final = s.get_final_message()
-                u = getattr(final, 'usage', None)
-                if u is not None:
-                    _record_usage(settings, name, {
-                        'input_tokens': getattr(u, 'input_tokens', 0) or 0,
-                        'output_tokens': getattr(u, 'output_tokens', 0) or 0,
-                        'cache_read_input_tokens': getattr(u, 'cache_read_input_tokens', 0) or 0,
-                    })
-                if final.stop_reason == 'refusal':
-                    yield '\n\n（Claude 拒绝回答这个请求）'
+            with anthropic.Anthropic(api_key=p['key'], max_retries=2,
+                                     http_client=DefaultHttpxClient(proxy=px['https']) if px else None) as client:
+                if model in ('claude-opus-5-5', 'claude-opus-5', 'claude-fable-5-1', 'claude-sonnet-5-5'):
+                    ctx = client.beta.messages.stream(betas=['server-side-fallback-2026-07-01'], fallbacks='default', **kwargs)
+                else:
+                    ctx = client.messages.stream(**kwargs)
+                with ctx as s:
+                    for text in s.text_stream:
+                        if cancel is not None and cancel.is_set():
+                            return
+                        yield text
+                    final = s.get_final_message()
+                    u = getattr(final, 'usage', None)
+                    if u is not None:
+                        _record_usage(settings, name, {
+                            'input_tokens': getattr(u, 'input_tokens', 0) or 0,
+                            'output_tokens': getattr(u, 'output_tokens', 0) or 0,
+                            'cache_creation_input_tokens': getattr(u, 'cache_creation_input_tokens', 0) or 0,
+                            'cache_read_input_tokens': getattr(u, 'cache_read_input_tokens', 0) or 0,
+                        })
+                    if final.stop_reason == 'refusal':
+                        yield '\n\n（Claude 拒绝回答这个请求）'
         except anthropic.AuthenticationError:
             raise LlmError('auth', 'Claude 鉴权失败，请检查 API Key')
         except anthropic.PermissionDeniedError as e:
@@ -446,6 +468,27 @@ def complete(settings, name, messages, json_mode=False, cancel=None):
     return ''.join(stream(settings, name, messages, cancel=cancel, json_mode=json_mode))
 
 
+def _gemini_model_sort_key(item: dict):
+    """Gemini 模型排序：最新主版本 Pro/Flash 及 -latest 主力模型靠前，实验版/专用/旧版靠后。"""
+    mid = (item.get('id') or '').lower()
+    is_gemma = 1 if mid.startswith('gemma') else 0
+    m = re.search(r'gemini-(\d+)(?:\.(\d+))?', mid)
+    maj = int(m.group(1)) if m else 0
+    min_v = int(m.group(2) or 0) if m else 0
+    latest_rank = 0 if mid.endswith('-latest') else 1
+    if 'pro' in mid:
+        tier = 0
+    elif 'flash-lite' in mid:
+        tier = 2
+    elif 'flash' in mid:
+        tier = 1
+    else:
+        tier = 3
+    special = 1 if any(x in mid for x in ('tts', 'image', 'audio', 'embedding', 'robotics', 'computer-use')) else 0
+    stability = 0 if ('exp' not in mid and 'preview' not in mid) else (1 if 'preview' in mid else 2)
+    return (is_gemma, special, -maj, -min_v, latest_rank, tier, stability, mid)
+
+
 def list_models(settings, name):
     """服务商提供的模型列表，用来在设置里选择。"""
     p = settings['providers'][name]
@@ -466,14 +509,26 @@ def list_models(settings, name):
         if name == 'claude':
             import anthropic
             from anthropic import DefaultHttpxClient
-            client = anthropic.Anthropic(api_key=p['key'], http_client=DefaultHttpxClient(proxy=px['https']) if px else None)
-            return [{'id': m.id, 'name': m.display_name} for m in client.models.list(limit=100)]
+            with anthropic.Anthropic(api_key=p['key'], http_client=DefaultHttpxClient(proxy=px['https']) if px else None) as client:
+                return [{'id': m.id, 'name': m.display_name} for m in client.models.list(limit=100)]
         if name == 'gemini':
-            r = requests.get('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200',
-                             headers={'x-goog-api-key': p['key']}, timeout=30, proxies=px)
-            _raise_for(r, name)
-            return [{'id': m['name'].split('/', 1)[-1], 'name': m.get('displayName') or m['name']}
-                    for m in r.json().get('models', []) if 'generateContent' in (m.get('supportedGenerationMethods') or [])]
+            seen = {}
+            page_token = ''
+            for _ in range(10):
+                url = 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200'
+                if page_token:
+                    url += '&pageToken=' + requests.utils.quote(page_token, safe='')
+                r = requests.get(url, headers={'x-goog-api-key': p['key']}, timeout=30, proxies=px)
+                _raise_for(r, name)
+                payload = r.json()
+                for m in payload.get('models', []):
+                    if 'generateContent' in (m.get('supportedGenerationMethods') or []):
+                        mid = m['name'].split('/', 1)[-1]
+                        seen.setdefault(mid, {'id': mid, 'name': m.get('displayName') or m['name']})
+                page_token = payload.get('nextPageToken') or ''
+                if not page_token:
+                    break
+            return sorted(seen.values(), key=_gemini_model_sort_key)
         url = p['base_url'].rstrip('/') + '/models' + ('?type=text&sub_type=chat' if name == 'siliconflow' else '')
         r = requests.get(url, headers={'Authorization': 'Bearer ' + p['key']}, timeout=30, proxies=px)
         if name == 'ark' and r.status_code == 404:
@@ -1049,7 +1104,7 @@ def translate_batch(settings, name, items, title, teacher, context_before='', ca
     dynamic = ((f'前文（仅供参考，不要翻译）：{context_before}\n' if context_before else '') +
                '请翻译下面的字幕（JSON，键是编号）：\n' + json.dumps(payload, ensure_ascii=False))
     user = prefix + '---\n' + dynamic
-    msgs = [{'role': 'system', 'content': TRANSLATE_SYSTEM}, {'role': 'user', 'content': user}]
+    msgs = [{'role': 'system', 'content': TRANSLATE_SYSTEM}, {'role': 'user', 'content': user, '_cache_split': len(prefix) + 4}]
     for _ in range(3):
         if cancel is not None and cancel.is_set():
             return {}
@@ -1099,7 +1154,7 @@ def correct_batch(settings, name, items, title, teacher, before='', after='', vi
                (f'后文（仅供参考，不要输出）：{after}\n' if after else '') +
                '请校对下面的字幕（JSON，键是编号）：\n' + json.dumps(payload, ensure_ascii=False))
     user = prefix + '---\n' + dynamic
-    msgs = [{'role': 'system', 'content': CORRECT_SYSTEM}, {'role': 'user', 'content': user}]  # noqa: E501
+    msgs = [{'role': 'system', 'content': CORRECT_SYSTEM}, {'role': 'user', 'content': user, '_cache_split': len(prefix) + 4}]  # noqa: E501
     for _ in range(3):
         if cancel is not None and cancel.is_set():
             return {}, {}

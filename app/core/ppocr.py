@@ -58,57 +58,133 @@ def worker(src, dst):
     return 0 if 'lines' in res else 1
 
 
+def _win_pipe_handle(proto_in):
+    """若 proto_in 是 Windows 匿名/命名管道，返回 (fd, handle)；否则返回 None。"""
+    if os.name != 'nt':
+        return None
+    try:
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+        fd = proto_in.fileno()
+        h = msvcrt.get_osfhandle(fd)
+        k32 = ctypes.windll.kernel32
+        k32.GetFileType.argtypes = [wintypes.HANDLE]
+        k32.GetFileType.restype = wintypes.DWORD
+        if k32.GetFileType(wintypes.HANDLE(h)) != 3:  # FILE_TYPE_PIPE
+            return None
+        return fd, h
+    except Exception:
+        return None
+
+
 def serve(idle_timeout: float = IDLE_TIMEOUT, stdin=None, stdout=None, engine_factory=None) -> int:
     """常驻按需子进程入口：通过 stdin/stdout JSONL 协议逐张识别图片，空闲超时自动退出。"""
-    proto_in = stdin or sys.stdin
-    proto_out = stdout or sys.stdout
-    # 重定向 sys.stdout，防止第三方库 print 污染 JSONL 协议流
-    if stdout is None:
-        sys.stdout = sys.stderr if sys.stderr is not None else open(os.devnull, 'w', encoding='utf-8')
     if sys.stderr is None:
         sys.stderr = open(os.devnull, 'w', encoding='utf-8')
+    proto_in = stdin or sys.stdin
+    if proto_in is None:
+        return 0
+
+    owns_proto_out = False
+    if stdout is not None:
+        proto_out = stdout
+    else:
+        try:
+            proto_fd = os.dup(1)
+            proto_out = os.fdopen(proto_fd, 'w', encoding='utf-8', buffering=1)
+            owns_proto_out = True
+            # 彻底重定向底层 OS fd=1 到 stderr/devnull，防止 C++ (onnxruntime/opencv) 写 stdout 破坏 JSONL
+            try:
+                err_fd = sys.stderr.fileno()
+                os.dup2(err_fd, 1)
+            except Exception:
+                devnull_fd = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(devnull_fd, 1)
+                finally:
+                    os.close(devnull_fd)
+            sys.stdout = sys.stderr
+        except OSError:
+            if sys.stdout is None:
+                return 0
+            proto_out = sys.stdout
+            sys.stdout = sys.stderr
 
     eng_fn = engine_factory or _engine
     eng_box = [None]
-    stop_ev = threading.Event()
-    timer_lock = threading.Lock()
-    timer_box = [None]
+    timeout_val = float(idle_timeout) if idle_timeout and idle_timeout > 0 else None
+    win_pipe = _win_pipe_handle(proto_in) if stdin is None else None
+    in_buf = bytearray()
+    last_active = time.monotonic()
 
-    def reset_timer():
-        if idle_timeout <= 0:
-            return
-        with timer_lock:
-            if timer_box[0] is not None:
-                timer_box[0].cancel()
-            t = threading.Timer(float(idle_timeout), _on_idle)
-            t.daemon = True
-            timer_box[0] = t
-            t.start()
+    if win_pipe is not None:
+        import ctypes
+        from ctypes import wintypes
+        in_fd, in_handle = win_pipe
+        k32 = ctypes.windll.kernel32
+        k32.PeekNamedPipe.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.PeekNamedPipe.restype = wintypes.BOOL
 
-    def _on_idle():
-        stop_ev.set()
-        try:
-            proto_in.close()
-        except Exception:
-            pass
+    def next_line():
+        if win_pipe is not None:
+            while True:
+                nl = in_buf.find(b'\n')
+                if nl >= 0:
+                    line_bytes = bytes(in_buf[:nl + 1])
+                    del in_buf[:nl + 1]
+                    return line_bytes.decode('utf-8', errors='replace')
+                avail = wintypes.DWORD(0)
+                ok = k32.PeekNamedPipe(wintypes.HANDLE(in_handle), None, 0, None, ctypes.byref(avail), None)
+                if not ok:
+                    if in_buf:
+                        rest = bytes(in_buf).decode('utf-8', errors='replace')
+                        in_buf.clear()
+                        return rest
+                    return None
+                if avail.value > 0:
+                    chunk = os.read(in_fd, min(int(avail.value), 65536))
+                    if not chunk:
+                        if in_buf:
+                            rest = bytes(in_buf).decode('utf-8', errors='replace')
+                            in_buf.clear()
+                            return rest
+                        return None
+                    in_buf.extend(chunk)
+                    continue
+                if timeout_val is not None and time.monotonic() - last_active >= timeout_val:
+                    return None
+                time.sleep(0.02)
+        if os.name != 'nt' and stdin is None and timeout_val is not None:
+            try:
+                import select
+                left = timeout_val - (time.monotonic() - last_active)
+                if left <= 0:
+                    return None
+                rlist, _, _ = select.select([proto_in], [], [], left)
+                if not rlist:
+                    return None
+            except Exception:
+                pass
+        raw = proto_in.readline()
+        return raw if raw else None
 
     def write_resp(obj: dict):
         proto_out.write(json.dumps(obj, ensure_ascii=False) + '\n')
         proto_out.flush()
 
-    reset_timer()
     try:
-        while not stop_ev.is_set():
-            try:
-                raw = proto_in.readline()
-            except Exception:
+        while True:
+            raw = next_line()
+            if raw is None:
                 break
-            if not raw:
-                break
+            last_active = time.monotonic()
             line = raw.strip()
             if not line:
                 continue
-            reset_timer()
             try:
                 req = json.loads(line)
             except ValueError as e:
@@ -131,11 +207,14 @@ def serve(idle_timeout: float = IDLE_TIMEOUT, stdin=None, stdout=None, engine_fa
                 write_resp(_run_ocr(eng_box[0], str(img)))
             except Exception as e:  # noqa: BLE001
                 write_resp({'error': f'{type(e).__name__}: {e}'[:500]})
+            last_active = time.monotonic()
     finally:
-        with timer_lock:
-            if timer_box[0] is not None:
-                timer_box[0].cancel()
-                timer_box[0] = None
+        if owns_proto_out:
+            try:
+                proto_out.flush()
+                proto_out.close()
+            except Exception:
+                pass
     return 0
 
 
@@ -187,7 +266,8 @@ class _WorkerClient:
 
         def _drain_stderr():
             try:
-                proc.stderr.read()
+                for _ in proc.stderr:
+                    pass
             except Exception:
                 pass
 

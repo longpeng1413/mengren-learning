@@ -425,9 +425,11 @@ check('英文视频：自动翻译，中英同时显示', {s['name']: s['status'
 
 # ------------------------------------------------------------ 书 ----
 book_calls = Counter()
+_REAL_ORG_CH = book.organize_chapter
+_REAL_VER_DOUBTS = book.verify_doubts
 book.organize_chapter = lambda s, n, path, info, c, meta, *a, **k: (book_calls.update(['org']), f'## 一、本章主题\n\n{c["title"]}（P1）')[1]
 book.review_chapter = lambda s, n, info, c, md, meta, teacher=None: (md, 0, 0)
-book.verify_doubts = lambda s, n, path, info, c, md, meta, teacher=None, vision=True: (md, 0)
+book.verify_doubts = lambda s, n, path, info, c, md, meta, teacher=None, vision=True, cancel=None, **k: (md, 0)
 book.overview = lambda s, n, meta, chs, files, info=None: (book_calls.update(['overview']), '## 全书总览\n\n两章。')[1]
 tb = wf.process(BK)
 db = docs.load(BK)
@@ -927,6 +929,32 @@ _bg_done = Api().call('bg_list', {})
 check('bgqueue：resume 后全部队列任务跑完', not bgqueue.busy() and all(x['status'] == 'done' for x in _bg_done['items']), _bg_done)
 Api().call('bg_clear', {})
 
+# 1b. bgqueue 重启暂停后 cancel() 自动复位 _paused=False + add_many() 单次落盘
+Api().call('bg_pause', {})
+_orig_q_write = bgqueue._QUEUE_STORE.write
+_q_write_cnt = [0]
+
+
+def _cnt_q_write(*a, **kw):
+    _q_write_cnt[0] += 1
+    return _orig_q_write(*a, **kw)
+
+
+bgqueue._QUEUE_STORE.write = _cnt_q_write
+try:
+    bgqueue.add_many([
+        {'path': str(_bg_v1), 'steps': ['summary'], 'lang': 'zh'},
+        {'path': str(_bg_v2), 'steps': ['summary'], 'lang': 'zh'},
+    ])
+finally:
+    bgqueue._QUEUE_STORE.write = _orig_q_write
+check('bgqueue.add_many：批量入队仅写盘 1 次', _q_write_cnt[0] == 1, _q_write_cnt[0])
+bgqueue.reload_from_disk()
+check('bgqueue：reload_from_disk 后处于暂停态', bgqueue.is_paused() is True)
+Api().call('bg_cancel', {})
+check('bgqueue：暂停队列被 cancel() 清空后自动复位 paused=False', bgqueue.is_paused() is False)
+Api().call('bg_clear', {})
+
 # 2. do_bg_add_folder 命中 index.db 免重复 docs.load
 _idx_f = TMP / 'bg_idx_folder'
 _idx_f.mkdir()
@@ -991,6 +1019,42 @@ check('workflow.st_organize：多章 2 路并发不丢写且 on_items 严格按�
       and all(c['title'] in c['md'] for c in _saved_c)
       and [x['i'] for x in _emit_order] == [0, 1, 2],
       (_emit_order, [c.get('md') for c in _saved_c]))
+
+# 4. 书籍取消不返回半截内容且中断 verify_doubts
+_cancel_ev = threading.Event()
+_verify_called = [0]
+_orig_call_comp = llm._call_complete
+_orig_ver_d2 = book.verify_doubts
+
+
+def _cancelling_call(settings, name, msgs, json_mode=False, cancel=None):
+    _cancel_ev.set()
+    return '## 半截未完成内容'
+
+
+book.organize_chapter = _REAL_ORG_CH
+llm._call_complete = _cancelling_call
+book.verify_doubts = lambda *a, **k: (_verify_called.__setitem__(0, _verify_called[0] + 1), ('', 0))[1]
+_book_cancelled = False
+try:
+    book.organize_chapter(config.load(), 'openai', str(_cbook), _cinfo, _cdoc['chapters'][0], _cdoc, cancel=_cancel_ev)
+except book.BookError as _be:
+    _book_cancelled = (_be.code == 'cancelled')
+finally:
+    llm._call_complete = _orig_call_comp
+    book.verify_doubts = _REAL_VER_DOUBTS
+    book.organize_chapter = _orig_org_ch
+check('book.organize_chapter：取消时不返回半截内容而是抛出 cancelled', _book_cancelled)
+
+# verify_doubts 自身透传 cancel 并立即中止
+_vd_ev = threading.Event()
+_vd_ev.set()
+_vd_cancelled = False
+try:
+    _REAL_VER_DOUBTS(config.load(), 'openai', str(_cbook), _cinfo, _cdoc['chapters'][0], '## 十一、需要人工确认的位置\n\nP1 有疑点', _cdoc, vision=True, cancel=_vd_ev)
+except book.BookError as _be:
+    _vd_cancelled = (_be.code == 'cancelled')
+check('book.verify_doubts：支持 cancel 立即抛 cancelled', _vd_cancelled and _verify_called[0] == 0)
 
 from core import index as _idx_cleanup  # noqa: E402
 _idx_cleanup.close_all()

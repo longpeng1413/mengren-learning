@@ -547,13 +547,15 @@ def start_topic(topic, mids, folder, note='', tid=None):
         })()
 
         def _one_teacher(idx, mid):
+            from . import retriever
             m = mentor.get(mid)
             f = mentor.files_of(m['folder'])
-            atoms = list(mentor.parse_atoms(mentor.read_text(f['atoms'])).values())
-            terms = mentor._mentor_terms(m, mentor.read_text(f['atoms']))
+            atoms_text = mentor.read_text(f['atoms'])
+            atoms = list(mentor.parse_atoms(atoms_text).values())
+            terms = mentor._mentor_terms(m, atoms_text)
             picked = mentor.rank(q, atoms, lambda a: a['text'] + a['cond'], TOPIC_ATOMS, terms=terms)
-            wins = sorted(mentor.rank(q, mentor.lesson_windows(m), lambda w: w['text'], TOPIC_WINDOWS, terms=terms),
-                          key=lambda w: (w['sid'], w['start']))
+            wins = retriever.merge_windows(mentor.rank(q, mentor.lesson_windows(m), lambda w: w['text'], TOPIC_WINDOWS, terms=terms))
+            wins = sorted(wins, key=lambda w: (w['sid'], w['start']))
             srcs = m.get('sources') or []
             info = f'{len(srcs)} 节课，{_reviewed(m)}'
             if not picked and not wins:

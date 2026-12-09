@@ -399,6 +399,53 @@ _f3 = docs.find_note(_nv, str(_nv_media))
 check('index.db：原笔记移动后缓存自动失效并回退 os.walk 找到新位置', _f3 == _nv_note2, _f3)
 
 library.remove('folder', str(_idx_dir))
+
+# 老师语言变更 & do_open 幽灵老师 & storage_root 启动期缓存验证
+_gh_dir = TMP / 'ghost_teacher_dir'
+_gh_dir.mkdir()
+_gh_mp4 = _gh_dir / '01、测试课.mp4'
+shutil.copy(ROOT / 'test-media' / '演示视频.mp4', _gh_mp4)
+docs.save(str(_gh_mp4), {'version': 1, 'media': str(_gh_mp4), 'title': '测试课', 'duration': 30,
+                          'segments': [{'start': 0.0, 'end': 1.0, 'text': 'hello', 'tr': ''}]})
+_gh_t = config.save_teacher({'name': '绑定老师', 'lang': 'zh'})
+library.add_folder(str(_gh_dir))
+library.set_folder(str(_gh_dir), teacher=_gh_t['id'])
+from bridge import Api  # noqa: E402
+Api().call('open', {'path': str(_gh_mp4)})
+_v_gh1 = library.view()
+_n_gh1 = next(n for n in _v_gh1 if Path(n['path']) == _gh_dir)
+_c_gh1 = _n_gh1['children'][0]
+check('index.db：修改老师语言 lang=en 后缓存自动失效更新 pending（包含 translate）',
+      'translate' not in (_c_gh1.get('pending') or []))
+config.save_teacher(dict(_gh_t, lang='en'))
+_v_gh2 = library.view()
+_c_gh2 = next(n for n in _v_gh2 if Path(n['path']) == _gh_dir)['children'][0]
+check('index.db：老师语言改为 en 后无需清库即更新 pending 为含 translate',
+      'translate' in (_c_gh2.get('pending') or []), _c_gh2)
+
+# 取消文件夹老师绑定后，do_open 不在 index.db 留下幽灵老师
+library.set_folder(str(_gh_dir), teacher='')
+_v_gh3 = library.view()
+_c_gh3 = next(n for n in _v_gh3 if Path(n['path']) == _gh_dir)['children'][0]
+check('do_open + index.db：取消文件夹老师绑定后不残留幽灵老师',
+      (_c_gh3.get('teacher') or '') == '', _c_gh3)
+library.remove('folder', str(_gh_dir))
+config.delete_teacher(_gh_t['id'])
+
+# paths.storage_root() 启动期缓存：改 settings.json 的 storage_dir 但未重启时不分裂目录
+from core import paths as _paths_mod  # noqa: E402
+_sr_before = _paths_mod.storage_root()
+_sr_alt = TMP / 'alt_storage_root'
+_sr_alt.mkdir()
+config.update({'storage_dir': str(_sr_alt)})
+_sr_mid = _paths_mod.storage_root()
+_paths_mod.refresh()
+_sr_after = _paths_mod.storage_root()
+config.update({'storage_dir': ''})
+_paths_mod.refresh()
+check('paths.storage_root：改 storage_dir 未重启（未 refresh）不分裂目录，refresh 后生效',
+      _sr_mid == _sr_before and _sr_after == _sr_alt, (_sr_before, _sr_mid, _sr_after))
+
 idx_mod.close_all()
 
 r = subprocess.run([sys.executable, '-m', 'pyflakes', str(ROOT / 'app' / 'core' / 'library.py'), str(ROOT / 'app' / 'core' / 'ebook.py')], capture_output=True, text=True)

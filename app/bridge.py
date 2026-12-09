@@ -33,7 +33,8 @@ class Api:
     # pywebview 会把 Api 的公开方法暴露给界面；统一从 call 进来，出错时返回 {'ok': False, 'error': …}
     def call(self, name, body=None):
         op = str(name)
-        fn = _resolve_handler(op)
+        custom = self.__dict__.get('do_' + op)
+        fn = (lambda _api, b: custom(b)) if callable(custom) else _resolve_handler(op)
         if fn is None:
             return {'ok': False, 'error': '未知操作：' + op}
         if body is None:

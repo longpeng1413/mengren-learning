@@ -7,6 +7,8 @@ import json
 import os
 import shutil
 import sys
+import threading
+import uuid
 from pathlib import Path
 
 APP_NAME = '猛人学习'
@@ -19,6 +21,8 @@ BOOK_LIB_EXT = {'.pdf', '.docx', '.doc', '.epub', '.mobi', '.azw3', '.azw', '.pp
 BOOK_DOC_EXT = BOOK_LIB_EXT | {'.txt', '.md'}
 
 _overrides = {}
+_root_lock = threading.Lock()
+_cached_storage_root = None
 
 
 def format_ts(sec) -> str:
@@ -185,7 +189,7 @@ def topic_dir() -> Path:
 def _writable(d: Path) -> bool:
     try:
         d.mkdir(parents=True, exist_ok=True)
-        probe = d / '.write-test'
+        probe = d / f'.write-test-{os.getpid()}-{uuid.uuid4().hex[:8]}'
         probe.write_text('ok', encoding='utf-8')
         probe.unlink()
         return True
@@ -194,16 +198,25 @@ def _writable(d: Path) -> bool:
 
 
 def storage_root() -> Path:
+    global _cached_storage_root
     if 'storage_root' in _overrides:
         return Path(_overrides['storage_root'])
-    try:
-        custom = (json.loads(settings_file().read_text(encoding='utf-8')) or {}).get('storage_dir')
-    except (OSError, ValueError, AttributeError):
-        custom = None
-    for root in ([Path(custom)] if custom else []) + [default_storage_root()]:
-        if _writable(root / CACHE_NAME):
-            return root
-    return Path(os.environ.get('LOCALAPPDATA') or Path.home()) / APP_NAME
+    with _root_lock:
+        if _cached_storage_root is not None:
+            return _cached_storage_root
+        try:
+            custom = (json.loads(settings_file().read_text(encoding='utf-8')) or {}).get('storage_dir')
+        except (OSError, ValueError, AttributeError):
+            custom = None
+        chosen = None
+        for root in ([Path(custom)] if custom else []) + [default_storage_root()]:
+            if _writable(root / CACHE_NAME):
+                chosen = root
+                break
+        if chosen is None:
+            chosen = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / APP_NAME
+        _cached_storage_root = chosen
+        return chosen
 
 
 def cache_dir() -> Path:
@@ -256,6 +269,9 @@ def set_overrides(**kw) -> None:
 
 def refresh() -> None:
     """重新计算路径并同步更新已加载模块中的静态路径常量，保证向后兼容。"""
+    global _cached_storage_root
+    with _root_lock:
+        _cached_storage_root = None
     d = data_dir()
     od = old_data_dir()
     sr = storage_root()

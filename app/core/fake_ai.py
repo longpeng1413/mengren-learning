@@ -98,5 +98,5 @@ def install():
     llm.stream = stream
     book.organize_chapter = lambda s, n, path, info, c, meta, *a, **k: f'## 一、本章主题\n\n{c["title"]}（假 AI 整理）'
     book.review_chapter = lambda s, n, info, c, md, meta, teacher=None: (md, 0, 0)
-    book.verify_doubts = lambda s, n, path, info, c, md, meta, teacher=None, vision=True: (md, 0)
+    book.verify_doubts = lambda s, n, path, info, c, md, meta, teacher=None, vision=True, cancel=None: (md, 0)
     book.overview = lambda s, n, meta, chs, files, info=None: '## 全书总览\n\n假 AI 写的总览。'

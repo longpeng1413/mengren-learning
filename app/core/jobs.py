@@ -78,7 +78,7 @@ def prune(ttl=JOB_TTL, max_finished=JOB_MAX_FINISHED, poll_grace=POLL_GRACE) -> 
                     continue
                 fin_at = j.finished_at
                 polled_at = j.last_polled_at
-            if now - polled_at < poll_grace:
+            if now - max(polled_at, fin_at) < poll_grace:
                 continue
             if now - fin_at >= ttl:
                 _jobs.pop(jid, None)

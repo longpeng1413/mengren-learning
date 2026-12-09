@@ -30,7 +30,6 @@ from .errors import AppError
 
 class AuthError(AppError):
     default_code = 'auth'
-    strict_code = True
 
 
 def _b64url(b: bytes) -> str:

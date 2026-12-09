@@ -15,20 +15,34 @@ class Tray:
         self.on_open, self.on_quit = on_open, on_quit
         self.icon = None
         self.tipped = False  # 第一次收起时提示一下软件还在运行
+        self._lock = threading.Lock()
+        self._stopped = False
 
     def start(self):
         try:
+            with self._lock:
+                if self._stopped:
+                    return False
             import pystray
             from PIL import Image
             image = Image.open(config.resource_dir() / 'web' / 'icon.png')
             menu = pystray.Menu(pystray.MenuItem(MENU_OPEN, lambda: self.on_open(), default=True),
                                 pystray.MenuItem(MENU_QUIT, lambda: self.on_quit()))
-            self.icon = pystray.Icon('mengren-learning', image, TITLE, menu)
-            threading.Thread(target=self.icon.run, daemon=True, name='tray').start()
+            icon = pystray.Icon('mengren-learning', image, TITLE, menu)
+            with self._lock:
+                if self._stopped:
+                    try:
+                        icon.stop()
+                    except Exception:
+                        pass
+                    return False
+                self.icon = icon
+            threading.Thread(target=icon.run, daemon=True, name='tray').start()
             return True
         except Exception:
             log.exception('托盘图标启动失败，点 × 会直接退出')
-            self.icon = None
+            with self._lock:
+                self.icon = None
             return False
 
     def tip(self):
@@ -40,9 +54,12 @@ class Tray:
                 log.warning('托盘提示失败', exc_info=True)
 
     def stop(self):
-        if self.icon:
+        with self._lock:
+            self._stopped = True
+            icon = self.icon
+            self.icon = None
+        if icon:
             try:
-                self.icon.stop()
+                icon.stop()
             except Exception:
                 pass
-            self.icon = None

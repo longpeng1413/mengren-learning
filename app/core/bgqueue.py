@@ -24,12 +24,13 @@ _cond = threading.Condition(_lock)
 _items = []
 _thread = None
 _paused = False
+_manual_pause = False
 _loaded_path = None
 
 _QUEUE_STORE = store.JsonStore(
     lambda: paths.data_dir() / 'bgqueue.json',
     dict,
-    backup=True,
+    backup=False,
     indent=1,
     lock_dir=lambda: paths.locks_dir(),
 )
@@ -72,11 +73,15 @@ def _persist_unlocked() -> None:
 
 
 def _load_from_disk_unlocked() -> None:
-    global _paused, _loaded_path
+    global _paused, _manual_pause, _loaded_path
     p_str = os.path.normcase(os.path.abspath(str(paths.data_dir() / 'bgqueue.json')))
     _loaded_path = p_str
+    for x in _items:
+        if x.get('status') in ('waiting', 'running') and x.get('cancel') is not None:
+            x['cancel'].set()
     _items.clear()
     _paused = False
+    _manual_pause = False
     try:
         raw = _QUEUE_STORE.read()
     except Exception:
@@ -138,22 +143,24 @@ def is_paused() -> bool:
 
 
 def pause() -> bool:
-    global _paused
+    global _paused, _manual_pause
     with _cond:
         _ensure_loaded()
         was = _paused
         _paused = True
+        _manual_pause = True
         _cond.notify_all()
     _emit_changed(immediate=True)
     return not was
 
 
 def resume() -> bool:
-    global _paused
+    global _paused, _manual_pause
     with _cond:
         _ensure_loaded()
         was = _paused
         _paused = False
+        _manual_pause = False
         if any(x['status'] == 'waiting' for x in _items):
             _ensure_worker()
         _cond.notify_all()
@@ -161,12 +168,24 @@ def resume() -> bool:
     return was
 
 
-def add(path, steps=None, redo=(), lang=None, provider=None, options=None, batch=None):
+def _reset_pause_if_empty_unlocked() -> None:
+    global _paused, _manual_pause
+    if not any(x['status'] in ('waiting', 'running') for x in _items):
+        _paused = False
+        _manual_pause = False
+
+
+def add(path, steps=None, redo=(), lang=None, provider=None, options=None, batch=None, resume=None):
     """排进队列。steps=None：按一键整理默认的步骤，只做还没做完的（和命令行一样）。返回这一条。"""
+    global _paused, _manual_pause
     with _cond:
         _ensure_loaded()
         if queued(path, locked=True):
             raise ValueError('这节课已经在后台整理了')
+        had_active = any(x['status'] in ('waiting', 'running') for x in _items)
+        if resume is True or (resume is None and _paused and not _manual_pause and not had_active):
+            _paused = False
+            _manual_pause = False
         it = {'id': uuid.uuid4().hex[:10], 'path': str(path), 'title': Path(path).stem, 'steps': list(steps) if steps else None,
               'redo': list(redo or ()), 'lang': lang, 'provider': provider, 'options': dict(options or {}), 'batch': batch,
               'status': 'waiting', 'progress': 0.0, 'message': '排队中', 'task': None, 'error': '',
@@ -180,6 +199,55 @@ def add(path, steps=None, redo=(), lang=None, provider=None, options=None, batch
         pub = _public(it)
     _emit_changed(immediate=True)
     return pub
+
+
+def add_many(specs: list, resume=None) -> list:
+    """批量排进队列：仅落盘一次、广播一次，避免几百节课循环入队造成 fsync 与事件风暴。"""
+    global _paused, _manual_pause
+    added = []
+    with _cond:
+        _ensure_loaded()
+        had_active = any(x['status'] in ('waiting', 'running') for x in _items)
+        for sp in specs or ():
+            if not isinstance(sp, dict) or not sp.get('path'):
+                continue
+            path = sp['path']
+            if queued(path, locked=True):
+                continue
+            steps = sp.get('steps')
+            it = {
+                'id': uuid.uuid4().hex[:10],
+                'path': str(path),
+                'title': Path(path).stem,
+                'steps': list(steps) if steps else None,
+                'redo': list(sp.get('redo') or ()),
+                'lang': sp.get('lang'),
+                'provider': sp.get('provider'),
+                'options': dict(sp.get('options') or {}),
+                'batch': sp.get('batch'),
+                'status': 'waiting',
+                'progress': 0.0,
+                'message': '排队中',
+                'task': None,
+                'error': '',
+                'added': time.time(),
+                'finished': None,
+                'cancel': threading.Event(),
+            }
+            _items.append(it)
+            added.append(_public(it))
+        if added:
+            if resume is True or (resume is None and _paused and not _manual_pause and not had_active):
+                _paused = False
+                _manual_pause = False
+            _trim()
+            _persist_unlocked()
+            if not _paused:
+                _ensure_worker()
+            _cond.notify_all()
+    if added:
+        _emit_changed(immediate=True)
+    return added
 
 
 def queued(path, locked=False):
@@ -253,6 +321,7 @@ def _run(it):
         it['progress'], it['finished'] = 1.0, time.time()
         it['message'] = {'done': '整理完了', 'cancelled': '已停止'}.get(it['status'], '没有完成')
         _trim()
+        _reset_pause_if_empty_unlocked()
         _persist_unlocked()
         _cond.notify_all()
     _emit_changed(immediate=True)
@@ -295,6 +364,7 @@ def cancel(item_id=None):
                 n += 1
         if n:
             _trim()
+            _reset_pause_if_empty_unlocked()
             _persist_unlocked()
             _cond.notify_all()
     if n:
@@ -306,6 +376,7 @@ def clear_finished():
     with _cond:
         _ensure_loaded()
         _items[:] = [x for x in _items if x['status'] in ('waiting', 'running')]
+        _reset_pause_if_empty_unlocked()
     _emit_changed(immediate=True)
 
 

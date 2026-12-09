@@ -35,7 +35,6 @@ COPY_AUDIO = {'aac', 'mp3', 'opus', 'flac'}
 
 class MediaError(AppError):
     default_code = 'media'
-    strict_code = True
 
 
 def tool(name: str) -> str:
@@ -46,7 +45,7 @@ def tool(name: str) -> str:
             return str(cand)
     found = shutil.which(name)
     if not found:
-        raise MediaError(f'找不到 {name}，请先安装 ffmpeg（winget install Gyan.FFmpeg）')
+        raise MediaError(f'找不到 {name}，请先安装 ffmpeg（winget install Gyan.FFmpeg）', code='config')
     return found
 
 
@@ -209,7 +208,7 @@ def _ffmpeg_progress(args, duration, progress, cancel):
         t_err.join(timeout=1)
         t_watch.join(timeout=1)
     if killed_for_cancel[0] or (cancel is not None and cancel.is_set()):
-        raise MediaError('已取消')
+        raise MediaError('已取消', code='cancelled')
     if proc.returncode != 0:
         raise MediaError('ffmpeg 处理失败：' + ''.join(err_tail[-3:]).strip()[:300])
 
@@ -284,7 +283,7 @@ def _silences_numpy(wav: Path, cancel=None):
         total_samples = 0
         while True:
             if cancel is not None and cancel.is_set():
-                raise MediaError('已取消')
+                raise MediaError('已取消', code='cancelled')
             raw = w.readframes(chunk_frames)
             if not raw:
                 break
@@ -332,7 +331,7 @@ def _silences_numpy(wav: Path, cancel=None):
 
 def silences(wav: Path, cancel=None) -> list:
     if cancel is not None and cancel.is_set():
-        raise MediaError('已取消')
+        raise MediaError('已取消', code='cancelled')
     try:
         res = _silences_numpy(Path(wav), cancel=cancel)
         if res is not None:
