@@ -110,7 +110,11 @@ async def _edge_async(text, voice, proxy):
 
 def _edge(text, voice, proxy):
     fut = asyncio.run_coroutine_threadsafe(asyncio.wait_for(_edge_async(text, voice, proxy), 30), _get_loop())
-    return fut.result(timeout=35)
+    try:
+        return fut.result(timeout=35)
+    except BaseException:
+        fut.cancel()
+        raise
 
 
 _ORIG_EDGE = _edge
@@ -130,11 +134,15 @@ def _hedged(fn, *args):
         last = None
         try:
             done, tasks = await asyncio.wait(tasks, timeout=HEDGE_AFTER, return_when=asyncio.FIRST_COMPLETED)
+            winner = None
             for t in done:
                 exc = t.exception()
-                if exc is None:
-                    return t.result()
-                last = exc
+                if exc is None and winner is None:
+                    winner = t.result()
+                elif exc is not None:
+                    last = exc
+            if winner is not None:
+                return winner
             tasks.add(_make_task())
             end = time.monotonic() + 30.0
             while tasks:
@@ -144,11 +152,15 @@ def _hedged(fn, *args):
                 done, tasks = await asyncio.wait(tasks, timeout=left, return_when=asyncio.FIRST_COMPLETED)
                 if not done:
                     raise TtsError('等了 30 秒还没有声音')
+                winner = None
                 for t in done:
                     exc = t.exception()
-                    if exc is None:
-                        return t.result()
-                    last = exc
+                    if exc is None and winner is None:
+                        winner = t.result()
+                    elif exc is not None:
+                        last = exc
+                if winner is not None:
+                    return winner
             raise last or TtsError('朗读失败')
         finally:
             for t in tasks:
@@ -156,7 +168,12 @@ def _hedged(fn, *args):
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-    return asyncio.run_coroutine_threadsafe(_run(), _get_loop()).result(timeout=40)
+    fut = asyncio.run_coroutine_threadsafe(_run(), _get_loop())
+    try:
+        return fut.result(timeout=40)
+    except BaseException:
+        fut.cancel()
+        raise
 
 
 def _baidu(text, proxy):

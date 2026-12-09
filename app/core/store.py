@@ -103,11 +103,24 @@ def atomic_write_text(path, text: str, encoding: str = 'utf-8', retries: int = 8
     return atomic_write_bytes(path, str(text).encode(encoding), retries=retries)
 
 
+def canonical_path(path) -> str:
+    """将 Windows UNC 本机映射路径（\\\\localhost\\C$\\...）与普通盘符路径（C:\\...）归一为同一标准键，
+    确保桌面 GUI 与 Claude 启动的 CLI 严格命中同一把跨进程锁。"""
+    s = str(path or '')
+    if os.name == 'nt':
+        sl = s.replace('/', '\\')
+        if sl.lower().startswith('\\\\localhost\\') and len(sl) >= 15 and sl[13] == '$' and (len(sl) == 14 or sl[14] == '\\'):
+            drive = sl[12]
+            rest = sl[14:] or '\\'
+            s = f'{drive}:{rest}'
+    return os.path.normcase(os.path.abspath(s))
+
+
 @contextmanager
 def file_lock(lock_path, timeout: float = 30.0):
     """进程内 RLock + 跨进程非阻塞轮询文件锁（支持同线程重入）。"""
     lp = Path(lock_path)
-    key = os.path.normcase(os.path.abspath(str(lp)))
+    key = canonical_path(lp)
     rlock = _get_rlock(key)
     tid = threading.get_ident()
     with rlock:
@@ -227,7 +240,7 @@ class JsonStore:
             base = Path(d)
         else:
             base = path.parent / 'locks'
-        h = hashlib.sha1(os.path.normcase(os.path.abspath(str(path))).encode('utf-8')).hexdigest()[:16]
+        h = hashlib.sha1(canonical_path(path).encode('utf-8')).hexdigest()[:16]
         return base / f'store-{h}.lock'
 
     def invalidate(self, path=None):
@@ -252,6 +265,7 @@ class JsonStore:
             _log.warning('保存 %s 的每日快照失败', path.name, exc_info=True)
 
     def _read_disk(self, path: Path):
+        expected_type = type(self._default_factory())
         bak = path.with_name(path.name + '.bak')
         target = path
         if not target.exists():
@@ -265,6 +279,8 @@ class JsonStore:
             try:
                 st = target.stat()
                 data = json.loads(target.read_text(encoding='utf-8'))
+                if not isinstance(data, expected_type):
+                    raise ValueError(f'顶层格式异常（期望 {expected_type.__name__}，实际 {type(data).__name__}）')
                 sig = (st.st_mtime_ns, st.st_size) if target == path else None
                 return data, sig
             except (OSError, ValueError) as e:
@@ -273,7 +289,9 @@ class JsonStore:
         if self._backup and target == path and bak.exists():
             _log.warning('读不出 %s：%r，改用上一版副本', path.name, err)
             try:
-                return json.loads(bak.read_text(encoding='utf-8')), None
+                data = json.loads(bak.read_text(encoding='utf-8'))
+                if isinstance(data, expected_type):
+                    return data, None
             except (OSError, ValueError):
                 pass
         sdir = self._snap_dir()

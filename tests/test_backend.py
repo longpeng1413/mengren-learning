@@ -2363,6 +2363,76 @@ check('llm._json_from：优先解析 fenced JSON 并忽略前后说明', llm._js
 from core import glossary as _gloss  # noqa: E402
 check('glossary._num：异常多字中文数字安全返回 0 不崩溃', _gloss._num('一二十三') == 0 and _gloss._num('二十三') == 23)
 
+# 7. 复审返工回归：UNC 锁路径一致 + JsonStore 顶层类型校验 + 截断 WAV + _batches 兄弟中止 + mark_launched 幂等
+if os.name == 'nt':
+    _lp1 = store.canonical_path(r'C:\Users\Demo\AppData\Roaming\猛人学习\settings.json')
+    _lp2 = store.canonical_path(r'\\localhost\C$\Users\Demo\AppData\Roaming\猛人学习\settings.json')
+    check('JsonStore：C:\\ 与 \\\\localhost\\C$ 算出完全一致的锁路径键', _lp1 == _lp2, (_lp1, _lp2))
+
+_bad_top = TMP / 'bad_top.json'
+_bad_top_st = store.JsonStore(_bad_top, dict, backup=True, error_cls=config.DataError, lock_dir=TMP / 'locks')
+_bad_top_st.write({'ok': 1})
+_bad_top_st.write({'ok': 2})  # 生成 .bak（含 {'ok': 1}）
+_bad_top.write_text('null', encoding='utf-8')
+_bad_top_st.invalidate()
+check('JsonStore：顶层写坏成 null 时回退读取 .bak', _bad_top_st.read() == {'ok': 1})
+_bad_top.with_name(_bad_top.name + '.bak').unlink(missing_ok=True)
+_bad_top_st.invalidate()
+_top_err = False
+try:
+    _bad_top_st.read()
+except config.DataError:
+    _top_err = True
+check('JsonStore：顶层写坏成 null 且无 .bak 时抛 DataError', _top_err)
+
+# 截断 WAV（header 声明 30 秒，实际仅 3 秒 PCM）：_iter_wav_chunks 不抛 ValueError
+import struct as _struct  # noqa: E402
+_trunc_wav = TMP / 'truncated.wav'
+_pcm_3s = b'\x00\x00' * (local_asr.SR * 3)
+_fake_data_sz = local_asr.SR * 30 * 2
+_hdr = b'RIFF' + _struct.pack('<I', 36 + _fake_data_sz) + b'WAVEfmt ' + _struct.pack('<IHHIIHH', 16, 1, 1, local_asr.SR, local_asr.SR * 2, 2, 16) + b'data' + _struct.pack('<I', _fake_data_sz)
+_trunc_wav.write_bytes(_hdr + _pcm_3s)
+_t_chunks = list(local_asr._iter_wav_chunks(_trunc_wav))
+check('local_asr._iter_wav_chunks：截断 WAV 不抛 ValueError 且产出全部实际样本',
+      len(_t_chunks) == 1 and len(_t_chunks[0][3]) == local_asr.SR * 3, [(a, b, len(c)) for a, b, _, c, _, _ in _t_chunks])
+
+# llm._batches 单批异常时通过 stop 立即中止兄弟批次
+_sibling_stopped = _th.Event()
+
+
+def _batch_work(b, stop):
+    if b[0] == 0:
+        raise llm.LlmError('首批失败')
+    if stop.wait(3.0):
+        _sibling_stopped.set()
+    return {}
+
+
+_batch_raised = False
+try:
+    llm._batches([0, 1, 2], 1, 3, _batch_work, _th.Event(), lambda *a: None, lambda *a: None, '测试')
+except llm.LlmError:
+    _batch_raised = True
+check('llm._batches：单批异常立即置位 stop 中止兄弟批次', _batch_raised and _sibling_stopped.wait(2.0))
+
+# update.mark_launched 幂等：正在下载新更新（_clean_cancel 已置位）时不误删工作目录
+_uw_keep = update.work_dir
+_uw_dir = TMP / 'upd_idempotent'
+_uw_dir.mkdir(exist_ok=True)
+(_uw_dir / 'downloading.part').write_bytes(b'abc')
+update.work_dir = lambda: _uw_dir
+try:
+    update._launched_once = False
+    update._clean_cancel.set()
+    update.mark_launched()
+    update.mark_launched()
+    time.sleep(0.2)
+    check('update.mark_launched：下载中（_clean_cancel 置位）且重入时不误删工作目录',
+          (_uw_dir / 'downloading.part').exists() and update._clean_cancel.is_set())
+finally:
+    update.work_dir = _uw_keep
+    update._clean_cancel.clear()
+
 print(f'\n全部通过：{passed} 项')
 import logging  # noqa: E402
 logging.shutdown()  # 先关掉日志文件，否则临时文件夹删不干净

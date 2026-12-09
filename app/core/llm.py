@@ -148,17 +148,29 @@ def _sse_lines(r):
                     continue
 
 
-_http_session = requests.Session()
+_http_local = threading.local()
+
+
+def _session() -> requests.Session:
+    """线程局部 Session（拒绝保存 Cookie，避免多线程 CookieJar 竞态与跨账号/服务商 Cookie 残留）。"""
+    sess = getattr(_http_local, 'sess', None)
+    if sess is None:
+        import http.cookiejar
+        sess = requests.Session()
+        sess.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+        _http_local.sess = sess
+    return sess
 
 
 def _post_stream(url, name, settings, cancel=None, **kw):
-    """带重试的流式请求：只在还没收到内容时重试；复用 Session 并在异常分支关闭响应。"""
+    """带重试的流式请求：只在还没收到内容时重试；使用线程局部无 Cookie Session 并在异常分支关闭响应。"""
     last = None
+    sess = _session()
     for attempt in range(3):
         if cancel is not None and cancel.is_set():
             raise LlmError('已取消')
         try:
-            r = _http_session.post(url, stream=True, timeout=(20, 300), proxies=_proxies(settings, name), **kw)
+            r = sess.post(url, stream=True, timeout=(20, 300), proxies=_proxies(settings, name), **kw)
         except requests.RequestException as e:
             last = str(e)[:200]
             if cancel is not None and cancel.wait(2 ** attempt):
@@ -904,28 +916,67 @@ def _json_from(raw):
     return json.loads(cleaned[i:j + 1] if i >= 0 and j > i else cleaned)
 
 
+class _BatchCancel:
+    """复合取消信号：外部 cancel 或批处理内部 abort 任一置位即生效。"""
+
+    def __init__(self, outer, inner):
+        self.outer = outer
+        self.inner = inner
+
+    def is_set(self):
+        return (self.outer is not None and self.outer.is_set()) or self.inner.is_set()
+
+    def wait(self, timeout=None):
+        if self.is_set():
+            return True
+        if timeout is None:
+            while not self.is_set():
+                self.inner.wait(0.15)
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while not self.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            self.inner.wait(min(left, 0.15))
+        return True
+
+
 def _batches(items, size, workers, work, cancel, progress, on_part, label):
+    import inspect
     from concurrent.futures import FIRST_COMPLETED, wait
     batches = [items[i:i + size] for i in range(0, len(items), size)]
     if not batches:
         return
+    abort = threading.Event()
+    stop = _BatchCancel(cancel, abort)
+    try:
+        takes_stop = len(inspect.signature(work).parameters) >= 2
+    except (TypeError, ValueError):
+        takes_stop = False
     done = 0
     pool = ThreadPoolExecutor(max_workers=workers)
-    futures = [pool.submit(work, b) for b in batches]
+    futures = [pool.submit(work, b, stop) if takes_stop else pool.submit(work, b) for b in batches]
     pending = set(futures)
     try:
         while pending:
-            if cancel.is_set():
+            if stop.is_set():
+                abort.set()
                 return
-            finished, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+            finished, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
             for f in finished:
                 part = f.result()
-                if cancel.is_set():
+                if stop.is_set():
+                    abort.set()
                     return
                 on_part(part)
                 done += 1
                 progress(done / len(batches), f'{label}… {done}/{len(batches)} 批')
+    except BaseException:
+        abort.set()
+        raise
     finally:
+        abort.set()
         for f in pending:
             f.cancel()
         pool.shutdown(wait=False, cancel_futures=True)
@@ -939,7 +990,19 @@ TRANSLATE_SYSTEM = (
 )
 
 
-def translate_batch(settings, name, items, title, teacher, context_before=''):
+def _call_complete(settings, name, msgs, json_mode=True, cancel=None):
+    """透传 cancel 给 complete()，兼容测试中未声明 cancel 参数的 mock。"""
+    if cancel is None:
+        return complete(settings, name, msgs, json_mode=json_mode)
+    try:
+        return complete(settings, name, msgs, json_mode=json_mode, cancel=cancel)
+    except TypeError as e:
+        if 'cancel' not in str(e):
+            raise
+        return complete(settings, name, msgs, json_mode=json_mode)
+
+
+def translate_batch(settings, name, items, title, teacher, context_before='', cancel=None):
     payload = {str(i): t for i, t in items}
     tb = teacher_block(teacher)
     user = (f'课程标题：{title}\n' + (tb + '\n' if tb else '') +
@@ -947,8 +1010,13 @@ def translate_batch(settings, name, items, title, teacher, context_before=''):
             '请翻译下面的字幕（JSON，键是编号）：\n' + json.dumps(payload, ensure_ascii=False))
     msgs = [{'role': 'system', 'content': TRANSLATE_SYSTEM}, {'role': 'user', 'content': user}]
     for _ in range(3):
+        if cancel is not None and cancel.is_set():
+            return {}
         try:
-            data = _json_from(complete(settings, name, msgs, json_mode=True))
+            raw = _call_complete(settings, name, msgs, json_mode=True, cancel=cancel)
+            if cancel is not None and cancel.is_set():
+                return {}
+            data = _json_from(raw)
             data = data.get('译文', data) if isinstance(data, dict) else {}
             out = {int(k): str(v).strip() for k, v in data.items() if str(k).isdigit() and str(v).strip()}
             if len(out) >= max(1, int(len(items) * 0.8)):
@@ -959,12 +1027,12 @@ def translate_batch(settings, name, items, title, teacher, context_before=''):
 
 
 def translate_all(settings, name, segments, title, teacher, cancel, progress, on_part):
-    def work(b):
-        if cancel.is_set():
+    def work(b, stop):
+        if stop.is_set():
             return {}
         first = b[0][0]
         before = ' '.join(t for i, t in segments if first - 3 <= i < first)
-        return translate_batch(settings, name, b, title, teacher, before)
+        return translate_batch(settings, name, b, title, teacher, before, cancel=stop)
     _batches(segments, 30, 3, work, cancel, progress, on_part, '翻译中')
 
 
@@ -979,7 +1047,7 @@ CORRECT_SYSTEM = (
 )
 
 
-def correct_batch(settings, name, items, title, teacher, before='', after='', visual=''):
+def correct_batch(settings, name, items, title, teacher, before='', after='', visual='', cancel=None):
     """返回 (改动 {编号: 新句子}, 存疑 {编号: 原因})。visual：同一时间段的画面记录。"""
     payload = {str(i): t for i, t in items}
     user = (f'课程标题：{title}\n' + teacher_block(teacher) + '\n' +
@@ -989,8 +1057,13 @@ def correct_batch(settings, name, items, title, teacher, before='', after='', vi
             '请校对下面的字幕（JSON，键是编号）：\n' + json.dumps(payload, ensure_ascii=False))
     msgs = [{'role': 'system', 'content': CORRECT_SYSTEM}, {'role': 'user', 'content': user}]  # noqa: E501
     for _ in range(3):
+        if cancel is not None and cancel.is_set():
+            return {}, {}
         try:
-            data = _json_from(complete(settings, name, msgs, json_mode=True))
+            raw = _call_complete(settings, name, msgs, json_mode=True, cancel=cancel)
+            if cancel is not None and cancel.is_set():
+                return {}, {}
+            data = _json_from(raw)
             if not isinstance(data, dict):
                 continue
             changes = data.get('改动', {} if '存疑' in data else data)
@@ -1019,8 +1092,8 @@ def correct_all(settings, name, segments, title, teacher, cancel, progress, on_p
     times = times or {}
     from .frames import notes_text
 
-    def work(b):
-        if cancel.is_set():
+    def work(b, stop):
+        if stop.is_set():
             return {}, {}
         first, last = b[0][0], b[-1][0]
         before = ' '.join(texts[i] for i in range(first - 3, first) if i in texts)
@@ -1028,7 +1101,7 @@ def correct_all(settings, name, segments, title, teacher, cancel, progress, on_p
         visual = ''
         if frames and first in times and last in times:
             visual = notes_text(frames, times[first] - 20, times[last] + 20, 6000)
-        return correct_batch(settings, name, b, title, teacher, before, after, visual)
+        return correct_batch(settings, name, b, title, teacher, before, after, visual, cancel=stop)
     _batches(segments, CORRECT_BATCH, 3, work, cancel, progress, on_part, 'AI 校对中')
 
 

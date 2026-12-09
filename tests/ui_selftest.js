@@ -2033,6 +2033,34 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       }
       S.path = sumKeepPath; S.doc = sumKeepDoc; renderSummary(true);
       ok('openSumEditor：blur 延迟期间切课绝不写脏新课 summary', otherDoc.summary === '## 原封不动', otherDoc.summary);
+
+      // 复审回归：runJob detach 后（如 startCorrect 切课完成）不污染新课 S.undo、S.chatAbort 且不强刷新课
+      const origApiDet = window.api, detKeepPath = S.path, detKeepDoc = S.doc, detKeepUndo = S.undo.slice();
+      const fakeNewAbort = { isChat: true, abort() {} };
+      let fakeJobStep = 0;
+      window.api = async (n, b) => {
+        if (n === 'steps') return { job: 'fake-det-job' };
+        if (n === 'job' && b.id === 'fake-det-job') {
+          fakeJobStep++;
+          if (fakeJobStep === 1) return { job: { id: 'fake-det-job', status: 'running', progress: 0.2, total: 0, items: [] } };
+          return { job: { id: 'fake-det-job', status: 'done', progress: 1, total: 0, items: [], result: { task: { status: 'completed', stages: [{ name: 'correct', status: 'completed', result: { fixed: 0, doubts: 0 } }] } } } };
+        }
+        return origApiDet(n, b);
+      };
+      const detP = startCorrect(true);
+      await until(() => S.job === 'fake-det-job');
+      // 模拟切到另一节课 B，且课 B 有自己的撤销栈与 S.chatAbort
+      const lessonB = { title: '课B', segments: [{ start: 0, end: 1, text: '课B原文', tr: '' }], summary: '课B重点' };
+      S.path = detKeepPath + '.lessonB.mp4';
+      S.doc = lessonB;
+      S.undo = [{ segs: [{ start: 0, end: 1, text: '课B快照', tr: '' }] }];
+      S.chatAbort = fakeNewAbort;
+      S.job = null;
+      const detRet = await detP;
+      const undoIntact = S.undo.length === 1 && S.undo[0].segs[0].text === '课B快照';
+      const abortIntact = S.chatAbort === fakeNewAbort;
+      window.api = origApiDet; S.path = detKeepPath; S.doc = detKeepDoc; S.undo = detKeepUndo; S.chatAbort = null; S.detached.delete('fake-det-job');
+      ok('runJob detach：后台完成后不抹掉新课 S.undo 栈、不误清 S.chatAbort', detRet === false && undoIntact && abortIntact, { detRet, undoIntact, abortIntact });
     }
 
     // 改完马上关窗（--selftest-close 时会接着走关闭流程，检查这句有没有存下来）

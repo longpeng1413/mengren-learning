@@ -836,7 +836,7 @@ window.openPath = async function (path) {
     $('#optReviewed').checked = !!S.doc.reviewed;
     renderLibrary(); busyNotice(d);
     if (d.convert_job) runJob(d.convert_job, '正在准备播放…', { onDone: job => setSource(job.result.src), detachable: true, quiet: true });
-  } catch (e) { fail(e); }
+  } catch (e) { if (seq === S.openSeq) fail(e); }
 };
 function setupPlayer(d) {
   const v = $('#video');
@@ -1101,6 +1101,7 @@ async function bookOrganize(indexes) {
   if (!indexes.length) return toast('没有要整理的章节', { error: true });
   try {
     const res = await runSteps(['organize'], '正在整理…', { opts: { chapters: indexes }, onItems: bookLive });
+    if (res.status === 'detached') return false;
     const out = stepResult(res, 'organize');
     if (out && out.chapters) S.bookSel.i = indexes[indexes.length - 1];
     renderDoc();
@@ -1155,9 +1156,9 @@ function renderBookChat() {
 }
 async function sendBookChat(q) {
   q = (q || '').trim(); if (!q || !S.doc || S.chatAbort) return;
-  const w = bookChatWhere(), path = S.path;
-  S.doc.book_chat = S.doc.book_chat || {};
-  const list = S.doc.book_chat[w.key] = S.doc.book_chat[w.key] || [];
+  const w = bookChatWhere(), path = S.path, doc = S.doc;
+  doc.book_chat = doc.book_chat || {};
+  const list = doc.book_chat[w.key] = doc.book_chat[w.key] || [];
   list.push({ role: 'user', content: q });
   $('#bkChatInput').value = '';
   renderBookChat();
@@ -1165,16 +1166,20 @@ async function sendBookChat(q) {
   box.insertAdjacentHTML('beforeend', '<div class="msg assistant"><div class="bubble md typing"></div></div>');
   const bubble = box.lastElementChild.firstElementChild;
   $('#bkChatSend').textContent = '停止';
+  const sameBook = () => S.path === path && S.doc === doc;
   try {
     const text = await streamAI({ api: 'book_chat', path, scope: w.scope, i: w.i, key: w.key, messages: list },
-      t => { if (bubble.isConnected) { bubble.innerHTML = bookMd(t); box.scrollTop = box.scrollHeight; } });
+      t => { if (sameBook() && bubble.isConnected) { bubble.innerHTML = bookMd(t); box.scrollTop = box.scrollHeight; } });
+    if (!sameBook()) return;
     list.push({ role: 'assistant', content: text.trim() });
   } catch (e) {
+    if (!sameBook()) return;
     if (e.name === 'AbortError') { const t = bubble.innerText.trim(); if (t) list.push({ role: 'assistant', content: t + '（已停止）' }); }
     else { fail(e); list.pop(); $('#bkChatInput').value = q; }
+  } finally {
+    if (!S.chatAbort) $('#bkChatSend').textContent = '发送';
   }
-  $('#bkChatSend').textContent = '发送';
-  if (S.path === path) { renderBookChat(); syncBookFromDisk(); }  // 后台存了对话、版本号变了：没有未保存的修改就马上对上
+  if (sameBook()) { renderBookChat(); syncBookFromDisk(); }  // 后台存了对话、版本号变了：没有未保存的修改就马上对上
 }
 /* 点回答里的页码：原书那一列跳到那一页（原书隐藏着就打开，正显示文字版就换回 PDF） */
 function bookGo(n) {
@@ -1200,6 +1205,7 @@ async function bookOverview() {
   if (!(S.doc.chapters || []).some(c => (c.md || '').trim())) return toast('还没有整理好的章节', { error: true });
   try {
     const res = await runSteps(['overview'], 'AI 正在写全书总览…', { opts: { allow_partial: true } });
+    if (res.status === 'detached') return false;
     const out = stepResult(res, 'overview');
     if (out && out.skipped === undefined) S.bookSel.i = -2;
     renderDoc();
@@ -1842,7 +1848,7 @@ function updateButtons() {
 /* 返回 true 表示成功完成 */
 /* detachable：做的时候可以切到别的课（2026-10-21 用户要求，单个按钮也不用等）。切走后任务在后台接着做，
    进度条写明是哪节课；边做边显示的内容和做完的收尾（onItems / onDone / onError、调用方后面的代码）只在那节课还开着时做，
-   不能弄到新打开的课上：切走时做完就只提示，不再回到调用方（返回一个永远不结束的 Promise）。切回那节课时自动重新接上。 */
+   不能弄到新打开的课上：切走时做完就只提示并正常返回 false（由 runSteps 标记 status: 'detached'，调用方立即退出不碰新课）。切回那节课时自动重新接上。 */
 S.detached = new Map();  // 切走后还在做的任务：id → {path, title, label}
 async function runJob(id, label, { onItems, onDone, onError, onExtra, detachable = false, quiet = false } = {}) {
   const path = S.path, title = (S.doc && S.doc.title) || '';
@@ -2086,6 +2092,7 @@ async function startTranscribe(lang, provider, dbModel, dbAcct) {
     if (had) snapshot();
     const live = liveView();
     const res = await runSteps(['transcribe'], `${PROVIDER_LABEL[provider] || ''}识别中…`, { opts: { lang, provider, doubao_model: provider === 'doubao' ? dbModel : '', doubao_account: provider === 'doubao' ? dbAcct : '' }, onItems: live.onItems });
+    if (res.status === 'detached') return false;
     renderDoc();
     const out = stepResult(res, 'transcribe');
     if (!out) {
@@ -2141,6 +2148,7 @@ async function startCorrect(auto) {
     const before = S.doc.segments.map(s => s.text);
     snapshot();
     const res = await runSteps(['correct'], 'AI 校对中…', { opts: { allow_no_teacher: true } });
+    if (res.status === 'detached') return false;
     renderDoc();
     const out = stepResult(res, 'correct');
     if (!out || out.skipped !== undefined) { dropSnapshot(); if (out) toast(out.skipped); return !!out; }
@@ -2170,6 +2178,7 @@ async function startTranslate(all) {
     if (!S.doc.segments.some(s => s.text.trim() && (all || !s.tr.trim()))) return true;
     if (all) snapshot();
     const res = await runSteps(['translate'], '翻译中…', { opts: { any_lang: true, translate_all: !!all } });
+    if (res.status === 'detached') return false;
     renderDoc();
     const out = stepResult(res, 'translate');
     if (!out || out.skipped !== undefined) { if (all) dropSnapshot(); if (out) toast(out.skipped); return !!out; }
@@ -2379,6 +2388,7 @@ async function findTerms() {
   const fresh = !teacherById(S.doc.teacher);  // 新老师的第一节课：找出专用术语，勾选后填老师名字、建术语表（2026-10-28 用户要求）
   try {
     const res = await runSteps(['terms'], fresh ? 'AI 正在找这节课的专用术语…' : 'AI 正在找这节课的新术语…', fresh ? { opts: { new_glossary: true } } : {});
+    if (res.status === 'detached') return false;
     renderDoc();
     const out = stepResult(res, 'terms');
     if (!out) return false;
@@ -3360,6 +3370,7 @@ async function runReview() {
   if (!S.doc || !(S.doc.summary || '').trim()) return false;
   try {
     const res = await runSteps(['review'], 'AI 正在对照字幕查漏…');
+    if (res.status === 'detached') return false;
     renderDoc();
     const out = stepResult(res, 'review');
     if (!out) return false;
@@ -3448,7 +3459,8 @@ function renderChat() {
 async function streamAI(body, onText) {
   const { job: id } = await api(body.api || 'chat', body);  // 书的 AI 对话走 book_chat
   let stopped = false;
-  S.chatAbort = { isChat: true, abort() { stopped = true; api('cancel', { id }).catch(() => {}); } };
+  const abort = { isChat: true, abort() { stopped = true; api('cancel', { id }).catch(() => {}); } };
+  S.chatAbort = abort;
   let text = '', since = 0;
   try {
     for (;;) {
@@ -3460,7 +3472,7 @@ async function streamAI(body, onText) {
       if (job.status !== 'running') break;
       await sleep(150);
     }
-  } finally { S.chatAbort = null; }
+  } finally { if (S.chatAbort === abort) S.chatAbort = null; }
   return text;
 }
 async function doSummary() {
@@ -3472,13 +3484,13 @@ async function doSummary() {
   $('#summaryBox').innerHTML = '<div class="typing muted">AI 正在阅读字幕…</div>';
   const steps = S.settings.auto_review ? ['summary', 'review'] : ['summary'];  // 生成后自动查漏补缺（查漏失败不影响课程重点本身）
   const live = liveView();
-  let res;
+  let res, abort = null;
   try {
     res = await runSteps(steps, 'AI 正在整理课程重点…', {
       onItems: live.onItems,
-      onStart: id => { S.chatAbort = { abort() { api('cancel', { id }).catch(() => {}); } }; },
+      onStart: id => { abort = { abort() { api('cancel', { id }).catch(() => {}); } }; S.chatAbort = abort; },
     });
-  } catch (e) { fail(e); return false; } finally { S.chatAbort = null; }
+  } catch (e) { fail(e); return false; } finally { if (abort && S.chatAbort === abort) S.chatAbort = null; }
   if (res.status === 'detached') return false;
   renderDoc();
   const out = stepResult(res, 'summary');

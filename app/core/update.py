@@ -43,6 +43,7 @@ KEEP = {'ffmpeg', config.CACHE_NAME, config.LOG_NAME, WORK_NAME}  # 更新包里
 _last = None  # 上次更新的结果（read_result 读出来，界面显示一次）
 _lock = threading.Lock()
 _clean_cancel = threading.Event()  # prepare 开始时置位，阻止启动后台清理误删新下载的更新
+_launched_once = False  # mark_launched 幂等守卫，防止 on_loaded 重入误删新下载的更新
 
 
 class UpdateError(ValueError):
@@ -427,24 +428,32 @@ def read_result():
         pass
 
 
-def mark_launched():
+def mark_launched(force=False):
     """界面真正加载完成后调用（on_loaded）：写 launched.txt 告知替换脚本启动成功，并在后台清理临时目录。
-    这样如果新版本窗口打不开，就不会写出 launched.txt，替换脚本的自动回滚才能真正生效。"""
+    幂等守卫：页面刷新再次触发 on_loaded 时不会重置 _clean_cancel 或误删用户正在下载的新更新。"""
+    global _launched_once
     work = work_dir()
-    if not work.exists():
-        return
-    _clean_cancel.clear()
-    try:
-        (work / 'launched.txt').write_text(str(os.getpid()), encoding='utf-8')
-    except OSError:
-        pass
+    with _lock:
+        if _launched_once and not force:
+            return
+        _launched_once = True
+        if not work.exists():
+            return
+        try:
+            (work / 'launched.txt').write_text(str(os.getpid()), encoding='utf-8')
+        except OSError:
+            pass
+        if _clean_cancel.is_set() and not force:
+            return  # prepare() 已开始下载新更新，不再启动清理
+        if force:
+            _clean_cancel.clear()
     threading.Thread(target=_clean_later, args=(work,), daemon=True, name='update-clean').start()
 
 
 def startup():
     """兼容旧调用：一次性读取更新结果并标记已启动。正式主流程在 main.py 中分两阶段调用。"""
     read_result()
-    mark_launched()
+    mark_launched(force=True)
 
 
 def _alive(pid):

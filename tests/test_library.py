@@ -281,7 +281,10 @@ docs.sidecar(str(_bad_v1)).write_text(json.dumps({'segments': 12345, 'doubts': '
 library.add_folder(str(_bad_dir))
 _v_bad = library.view()
 _bad_node = next((n for n in _v_bad if Path(n['path']) == _bad_dir), None)
-check('媒体库容错：单课 sidecar 字段类型损坏不炸毁 library.view()', _bad_node is not None and _bad_node['count'] == 2, _bad_node)
+_bad_item = next((c for c in (_bad_node or {}).get('children', []) if Path(c['path']) == _bad_v1), None)
+check('媒体库容错：单课 sidecar 字段类型损坏不炸毁 library.view()，且不残留脏状态字段',
+      _bad_node is not None and _bad_node['count'] == 2 and _bad_item is not None
+      and 'summary' not in _bad_item and 'clipped' not in _bad_item, _bad_item)
 if os.name == 'nt':
     _long_err = ''
     try:
@@ -289,6 +292,16 @@ if os.name == 'nt':
     except ValueError as e:
         _long_err = str(e)
     check('媒体库改名：接近 Windows 260 字符限制时提前给出中文提示', '太长' in _long_err, _long_err)
+    # 文件夹内已有 .猛人学习.json.bak 时改短名不被误拦
+    _short_dir = TMP / ('较长的测试文件夹名_' + 'a' * 30)
+    _short_dir.mkdir()
+    _sv = _short_dir / '1、课程.mp4'
+    _sv.write_bytes(b'0')
+    docs.sidecar(str(_sv)).write_text(json.dumps({'segments': []}), encoding='utf-8')
+    docs.sidecar(str(_sv)).with_name(docs.sidecar(str(_sv)).name + '.bak').write_text('{}', encoding='utf-8')
+    _renamed_short = library.rename(str(_short_dir), '短名')
+    check('媒体库改名：文件夹含 .json/.bak 时改短名不被误拦', Path(_renamed_short).name == '短名' and Path(_renamed_short).is_dir())
+    shutil.rmtree(_renamed_short, ignore_errors=True)
 library.remove('folder', str(_bad_dir))
 
 r = subprocess.run([sys.executable, '-m', 'pyflakes', str(ROOT / 'app' / 'core' / 'library.py'), str(ROOT / 'app' / 'core' / 'ebook.py')], capture_output=True, text=True)

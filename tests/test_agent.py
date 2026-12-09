@@ -103,7 +103,7 @@ def fake_recognise(path, duration, provider, lang, s, cancel, progress, on_cues,
     return cues
 
 
-def fake_complete(settings, name, messages, json_mode=False):
+def fake_complete(settings, name, messages, json_mode=False, cancel=None):
     sys_text = str(messages[0].get('content')) if messages else ''
     if sys_text == llm.CORRECT_SYSTEM:
         calls['correct'] += 1
@@ -832,6 +832,67 @@ check('tasks.busy：无 OS 锁的残留 .busy 即使 PID 复用也不判忙', ta
 tasks.claim(_stale_key, 'new-holder')
 check('tasks.claim：OS 锁占住后 busy 生效', (tasks.busy(_stale_key) or {}).get('task_id') == 'new-holder')
 tasks.release(_stale_key, 'new-holder')
+
+# 4. 真实子进程跨进程验证 tasks.claim / busy / kill 后自动释放
+_xp_key = 'crossproc-' + docs.media_key(str(OUTSIDE))[:8]
+_xp_ready = TMP / 'xp_ready.txt'
+_xp_code = (
+    f"import os, sys, time; sys.path.insert(0, {str(ROOT / 'app')!r}); "
+    f"from pathlib import Path; from core import tasks; "
+    f"tasks.BUSY_DIR = Path({str(tasks.BUSY_DIR)!r}); "
+    f"tasks.claim({_xp_key!r}, 'child-task-1'); "
+    f"Path({str(_xp_ready)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+    f"time.sleep(60)"
+)
+_xp = subprocess.Popen([sys.executable, '-c', _xp_code])
+_xp_child_pid = None
+try:
+    _t_wait = time.time() + 10
+    while not _xp_ready.exists() and time.time() < _t_wait:
+        time.sleep(0.05)
+    if _xp_ready.exists():
+        _xp_child_pid = int(_xp_ready.read_text(encoding='utf-8').strip())
+    _b_xp = tasks.busy(_xp_key)
+    _xp_blocked = False
+    try:
+        tasks.claim(_xp_key, 'parent-task')
+    except tasks.WorkError as e:
+        _xp_blocked = (e.code == 'busy')
+    check('tasks.claim 跨进程：子进程持锁时主进程 busy 读到 task_id 且 claim 抛 busy',
+          bool(_b_xp) and _b_xp.get('task_id') == 'child-task-1' and _xp_blocked, (_b_xp, _xp_blocked))
+finally:
+    import signal as _sig
+    if _xp_child_pid and _xp_child_pid != _xp.pid:
+        try:
+            os.kill(_xp_child_pid, _sig.SIGTERM)
+        except OSError:
+            pass
+    _xp.kill()
+    _xp.wait(timeout=10)
+_t_rel = time.time() + 2.0
+while tasks.busy(_xp_key) is not None and time.time() < _t_rel:
+    time.sleep(0.05)
+check('tasks.claim 跨进程：子进程崩溃/kill 后 OS 自动释放锁，busy 恢复 None', tasks.busy(_xp_key) is None)
+
+# 5. workflow 并发校对乱序返回 flagged 时，doc['doubts'] 仍严格按时间升序
+_orig_correct_all = llm.correct_all
+
+
+def _unordered_correct_all(s, name, items, title, teacher, cancel, progress, on_part, times=None, frames=None):
+    # 故意先推靠后的句子，再推靠前的句子
+    on_part(({}, {3: '后句存疑'}))
+    on_part(({}, {0: '前句存疑'}))
+
+
+llm.correct_all = _unordered_correct_all
+try:
+    wf.run_step(L1, 'correct', force=True)
+    _ds = docs.load(L1).get('doubts') or []
+    _ts_list = [x['t'] for x in _ds]
+    check('workflow 并发校对：乱序返回存疑句时 doc.doubts 仍按时间升序',
+          len(_ts_list) == 2 and _ts_list == sorted(_ts_list) and _ds[0]['reason'] == '前句存疑', _ds)
+finally:
+    llm.correct_all = _orig_correct_all
 
 # ------------------------------------------------------------ 收尾 ----
 r = subprocess.run([sys.executable, '-m', 'pyflakes', str(ROOT / 'app' / 'cli.py'), str(ROOT / 'app' / 'core' / 'workflow.py'),

@@ -461,15 +461,21 @@ def doubao_stream(settings, wav: Path, start: float, end: float, language, cance
             continue
         stop_send = threading.Event()
         sender = None
+        send_err = [None]
+        retry_wait_s = None
 
         def _recv_frame():
             deadline = time.monotonic() + 60.0
             while True:
                 if cancel.is_set():
                     raise Cancelled('已取消')
+                if send_err[0] is not None:
+                    raise send_err[0]
                 try:
                     return ws.recv()
                 except (websocket.WebSocketTimeoutException, socket.timeout):
+                    if send_err[0] is not None:
+                        raise send_err[0]
                     if time.monotonic() >= deadline:
                         raise
                     continue
@@ -497,8 +503,13 @@ def doubao_stream(settings, wav: Path, start: float, end: float, language, cance
                         if not last:
                             if stop_send.wait(packet_seconds / speed) or cancel.is_set():
                                 return
-                except (OSError, websocket.WebSocketException):
-                    pass  # 连接断了，接收那边会报错并重试
+                except (OSError, websocket.WebSocketException) as e:
+                    if not stop_send.is_set() and not cancel.is_set():
+                        send_err[0] = e
+                        try:
+                            ws.close()
+                        except Exception:
+                            pass
             sender = threading.Thread(target=send, daemon=True, name='doubao-send')
             sender.start()
             while True:
@@ -517,15 +528,11 @@ def doubao_stream(settings, wav: Path, start: float, end: float, language, cance
             log.warning('豆包流式识别 %.0f~%.0f 秒这一段服务端出错，第 %d 次重发：%s', start, end, attempt + 1, e)
             if attempt >= RETRIES:
                 raise
-            if cancel.wait(_retry_wait(attempt + 2)):
-                raise Cancelled('已取消')
-            continue
+            retry_wait_s = _retry_wait(attempt + 2)
         except (OSError, websocket.WebSocketException) as e:
             last_err = str(e)[:200]
             if attempt < RETRIES:
-                if cancel.wait(_retry_wait(attempt)):
-                    raise Cancelled('已取消')
-                continue
+                retry_wait_s = _retry_wait(attempt)
         finally:
             stop_send.set()
             try:
@@ -534,6 +541,10 @@ def doubao_stream(settings, wav: Path, start: float, end: float, language, cance
                 pass
             if sender is not None and sender.is_alive():
                 sender.join(timeout=2.0)
+        if retry_wait_s is not None:
+            if cancel.wait(retry_wait_s):
+                raise Cancelled('已取消')
+            continue
     raise AsrError('连接豆包流式识别失败：' + (last_err or '未知错误'))
 
 

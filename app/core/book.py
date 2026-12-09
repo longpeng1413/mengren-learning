@@ -1103,11 +1103,12 @@ def overview(settings, name, meta, chapters, files, info=None):
 _FIG = re.compile(r'!\[\[\s*原书图示\s*第\s*(\d{1,4})\s*页\s*([^@\]]*?)\s*(?:@\s*([\d.\s,，]+))?\s*\]\]')
 
 
-def place_figures(md, path, info, note_dir: Path):
-    """把整理稿里的 ![[原书图示 第N页 图1-1 名称 @区域]] 换成裁好的图片。同名自动加后缀防覆写。"""
+def place_figures(md, path, info, note_dir: Path, used_names=None):
+    """把整理稿里的 ![[原书图示 第N页 图1-1 名称 @区域]] 换成裁好的图片。同名自动加后缀防覆写（跨章可共享 used_names）。"""
     if not md or not _FIG.search(md):
         return md
-    used_names = set()
+    if used_names is None:
+        used_names = set()
 
     def repl(m):
         n = int(m.group(1))
@@ -1179,13 +1180,14 @@ def clip_book(doc, info, vault, folder, dir_pattern='《{title}》{author}', for
     prev = clip.get('files') if isinstance(clip.get('files'), dict) else {}
     tag_lines = ['tags:', '  - 外部原始资料', '  - 书籍', '  - 猛人学习', f'  - {safe_name(title).replace(" ", "_")}']
     todo = []  # (文件名, 生成笔记的函数)
+    shared_fig_names = set()  # 跨章节共享，避免不同章节同名图示互相覆盖 image/ 里的图
     for c, fname in zip(chapters, chapter_files(chapters)):
         if not (c.get('md') or '').strip():
             continue
 
         def make(c=c):
             rng = range_ref(c['start'], c['end'], shift)
-            body = place_figures(c['md'], doc['media'], info, base)
+            body = place_figures(c['md'], doc['media'], info, base, used_names=shared_fig_names)
             return '\n'.join(['---', f'标题: {_yaml(c["title"])}', '类型: 书籍章节整理', f'书名: {_yaml(title)}',
                               f'作者: {_yaml(author)}', *([f'部分: {_yaml(c["part"])}'] if c.get('part') else []),
                               f'章节: {_yaml(c["title"])}', f'页码范围: {_yaml(rng)}',

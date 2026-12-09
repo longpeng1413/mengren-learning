@@ -646,7 +646,7 @@ def st_correct(ctx):
             seg['text'] = new
             n += 1
         doubts = []
-        for i, reason in flagged.items():
+        for i, reason in sorted(flagged.items()):
             start, before = sent[i]
             _, seg = _seg_at(doc, start)
             if seg is not None:

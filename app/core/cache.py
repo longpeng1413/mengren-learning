@@ -68,9 +68,14 @@ def clean_marks(days=1) -> int:
             pass
     for f in (DATA_DIR / 'locks').glob('*.busy'):
         try:
-            if tasks.busy(f.stem) is None:
-                f.unlink()
-                n += 1
+            if tasks.busy(f.stem) is not None:
+                continue
+            with open(f, 'r+b') as fp:
+                if not tasks._try_os_lock(fp):
+                    continue
+                tasks._os_unlock(fp)
+            f.unlink()
+            n += 1
         except OSError:
             pass
     return n

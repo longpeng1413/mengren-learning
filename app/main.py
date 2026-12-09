@@ -91,20 +91,38 @@ def _save_window_pid():
 
 
 def _find_app_window():
-    """查找猛人学习自己的主窗口句柄，避免 FindWindowW(None, '猛人学习') 误唤起同名资源管理器文件夹。"""
+    """查找猛人学习自己的主窗口句柄，避免 FindWindowW(None, '猛人学习') 误唤起同名资源管理器/浏览器窗口。"""
     if os.name != 'nt':
         return 0
     import ctypes
     from ctypes import wintypes
     u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+    ENUM_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    u32.GetWindowTextLengthW.restype = ctypes.c_int
+    u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u32.GetWindowTextW.restype = ctypes.c_int
+    u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u32.GetClassNameW.restype = ctypes.c_int
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u32.EnumWindows.argtypes = [ENUM_PROC, wintypes.LPARAM]
+    u32.EnumWindows.restype = wintypes.BOOL
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
     want_pid = 0
     try:
         want_pid = int(_win_pid_file().read_text(encoding='utf-8').strip())
     except (OSError, ValueError):
         want_pid = 0
+    allowed_exes = (config.APP_NAME.lower() + '.exe', 'python.exe', 'pythonw.exe')
     matches = []
 
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    @ENUM_PROC
     def enum_cb(hwnd, _lp):
         length = u32.GetWindowTextLengthW(hwnd)
         if length != len(config.APP_NAME):
@@ -122,7 +140,6 @@ def _find_app_window():
         if want_pid and pid.value == want_pid:
             matches.insert(0, hwnd)
             return False
-        # 检查进程映像名，排除 explorer.exe
         h = k32.OpenProcess(0x1000, False, pid.value)
         exe_name = ''
         if h:
@@ -133,7 +150,7 @@ def _find_app_window():
                     exe_name = Path(nbuf.value).name.lower()
             finally:
                 k32.CloseHandle(h)
-        if exe_name and exe_name != 'explorer.exe':
+        if exe_name in allowed_exes:
             matches.append(hwnd)
         return True
 
@@ -146,7 +163,14 @@ def bring_front() -> bool:
     if os.name != 'nt':
         return False
     import ctypes
+    from ctypes import wintypes
     u32 = ctypes.windll.user32
+    u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.ShowWindow.restype = wintypes.BOOL
+    u32.IsIconic.argtypes = [wintypes.HWND]
+    u32.IsIconic.restype = wintypes.BOOL
+    u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    u32.SetForegroundWindow.restype = wintypes.BOOL
     hwnd = _find_app_window()
     if not hwnd:
         return False
@@ -231,9 +255,14 @@ def main():
     api._window = window
     api._version = VERSION
 
+    loaded_once = [False]
+
     def on_loaded():
         log.info('界面加载完成')
-        update.mark_launched()  # 窗口与界面真正加载完成后再通知更新脚本成功启动
+        if loaded_once[0]:
+            return
+        loaded_once[0] = True
+        update.mark_launched()  # 窗口与界面真正加载完成后再通知更新脚本成功启动（仅执行一次）
         # 从资源管理器拖文件进来：界面把文件交给浏览器内核（FilesDropped），pywebview 在这里记下完整路径，
         # 界面再用 api('dropped') 按文件名取。**不要再用 window.dom.document.events.dragover / drop**（DOMEventHandler）：
         # pywebview 每个事件都把目标元素连同整个页面打包成 JSON 发过来，拖动时每秒几十次，
@@ -400,14 +429,21 @@ def main():
     window.events.closing += on_closing
     storage = config.CACHE_DIR / 'webview'  # 浏览器内核的缓存，也放进缓存文件夹
     storage.mkdir(parents=True, exist_ok=True)
+    exit_code = 0
     try:
         webview.start(gui='edgechromium', private_mode=False, storage_path=str(storage), debug='--debug' in sys.argv)
     except Exception as e:
+        exit_code = 1  # 窗口启动失败必须以非 0 退出，确保软件内更新脚本触发自动回滚
         log.exception('窗口出错')
         unblock.show_fail(e)  # 以前只写日志，用户看到的是「双击没反应」
     log.info('==== 退出 ====')
+    try:
+        from core import store
+        store.wait_idle(2.0)
+    except Exception:
+        pass
     logging_shutdown()
-    os._exit(0)
+    os._exit(exit_code)
 
 
 def logging_shutdown():

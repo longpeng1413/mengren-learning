@@ -140,25 +140,27 @@ def _status(path, positions, env=None):
             d = None
     if d:
         try:
+            parsed = {}
             if d.get('kind') == 'book':
                 chs = [c for c in (d.get('chapters') or []) if isinstance(c, dict)]
-                item['book'] = {'done': sum(1 for c in chs if (c.get('md') or '').strip()), 'total': len(chs)}
-                item['clipped'] = bool(d.get('clip'))
-                item['teacher'] = str(d.get('teacher') or '')
+                parsed['book'] = {'done': sum(1 for c in chs if (c.get('md') or '').strip()), 'total': len(chs)}
+                parsed['clipped'] = bool(d.get('clip'))
+                parsed['teacher'] = str(d.get('teacher') or '')
             else:
                 segs = d.get('segments')
-                item['subs'] = len(segs) if isinstance(segs, list) else 0
-                item['summary'] = bool(str(d.get('summary') or '').strip())
-                item['clipped'] = bool(d.get('clip'))
-                item['stale'] = docs.clip_stale(d)
-                item['summary_changes'] = docs.summary_changes(d)  # 生成课程重点后字幕改了几句
-                item['summary_outdated'] = docs.summary_outdated(d)
-                item['reviewed'] = bool(d.get('reviewed'))
+                parsed['subs'] = len(segs) if isinstance(segs, list) else 0
+                parsed['summary'] = bool(str(d.get('summary') or '').strip())
+                parsed['clipped'] = bool(d.get('clip'))
+                parsed['stale'] = docs.clip_stale(d)
+                parsed['summary_changes'] = docs.summary_changes(d)  # 生成课程重点后字幕改了几句
+                parsed['summary_outdated'] = docs.summary_outdated(d)
+                parsed['reviewed'] = bool(d.get('reviewed'))
                 doubts = d.get('doubts')
-                item['doubts'] = len(doubts) if isinstance(doubts, list) else 0  # 还没点「已确认」的存疑句，媒体库标出来好人工校对
-                item['teacher'] = str(d.get('teacher') or '')
-                item['duration'] = d.get('duration') or 0
-        except Exception:  # noqa: BLE001  单份 sidecar 字段异常隔离容错，防止单课损坏炸毁整个媒体库
+                parsed['doubts'] = len(doubts) if isinstance(doubts, list) else 0  # 还没点「已确认」的存疑句，媒体库标出来好人工校对
+                parsed['teacher'] = str(d.get('teacher') or '')
+                parsed['duration'] = d.get('duration') or 0
+            item.update(parsed)
+        except Exception:  # noqa: BLE001  单份 sidecar 字段异常隔离容错，全部解析成功才合并，绝不残留半截脏状态
             log.warning('读取单课状态异常，已跳过状态字段：%s', path, exc_info=True)
             d = None
     if env is not None:
@@ -549,16 +551,24 @@ def rename(path, new_name):
         name += ext
     new = os.path.join(os.path.dirname(path), name)
     if os.name == 'nt':
-        # Windows 260 字符路径保护：给旁边的 .猛人学习.json.bak 留出余量
-        extra = 0 if is_dir else len(docs.SUFFIX) + 4
-        if len(new) + extra >= 255:
-            raise ValueError('改名后的完整路径太长了（接近 Windows 260 字符限制），请起个短一点的名字')
-        if is_dir:
-            for root, _, files in os.walk(path):
-                rel = root[len(path):]
-                for f in files:
-                    if len(new) + len(rel) + 1 + len(f) + len(docs.SUFFIX) + 4 >= 255:
-                        raise ValueError('改名后文件夹内有文件路径太长（接近 Windows 260 字符限制），请起个短一点的名字')
+        # Windows 260 字符路径保护：给旁边的 .猛人学习.json.<pid>.<uuid>.tmp 留足余量（约 22 字符）
+        tmp_pad = len(docs.SUFFIX) + 22
+        if not is_dir:
+            if len(new) + tmp_pad >= 255:
+                raise ValueError('改名后的完整路径太长了（接近 Windows 260 字符限制），请起个短一点的名字')
+        else:
+            if len(new) >= 248:
+                raise ValueError('改名后的完整路径太长了（接近 Windows 260 字符限制），请起个短一点的名字')
+            if len(new) > len(path):  # 只有路径变长时才检查子项，允许把过长文件夹改短
+                for root, dirs, files in os.walk(path):
+                    rel = root[len(path):]
+                    for dname in dirs:
+                        if len(new) + len(rel) + 1 + len(dname) >= 248:
+                            raise ValueError('改名后文件夹内有子目录路径太长（接近 Windows 260 字符限制），请起个短一点的名字')
+                    for f in files:
+                        extra = tmp_pad if _wanted(f) else 0
+                        if len(new) + len(rel) + 1 + len(f) + extra >= 255:
+                            raise ValueError('改名后文件夹内有文件路径太长（接近 Windows 260 字符限制），请起个短一点的名字')
     if new == path:
         return path
     if os.path.exists(new) and _key(new) != _key(path):

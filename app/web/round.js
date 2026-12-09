@@ -247,6 +247,23 @@ async function followRound(jobId) {
       const { job } = await api('job', { id: jobId, since });
       since = job.total;
       const here = R.mode === 'round' && R.round && R.round.id === cid, box = $('#mentorMsgs');
+      if (here) {
+        // 切走再切回后 DOM 被重建：先重挂所有已有的发言气泡（含已说完的老师），避免凭空消失
+        for (const [who, l] of Object.entries(live)) {
+          if (!l.el || !l.el.isConnected) {
+            ensureLiveEl(box, who);
+            const b = l.el.querySelector('.bubble');
+            if (l.text) {
+              b.classList.remove('typing');
+              b.innerHTML = answerHTML(l.text, who === 'summary' ? { names: roundNames() } : { mid: who });
+              markLabels(b);
+            } else {
+              b.classList.add('typing');
+              b.textContent = l.meta.role === 'summary' ? 'AI 正在总结…' : `${l.meta.name}正在翻课程资料…`;
+            }
+          }
+        }
+      }
       for (const it of job.items) {
         if (!it || typeof it !== 'object') continue;
         if (it.kind === 'start') {

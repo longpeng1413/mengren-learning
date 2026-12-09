@@ -351,15 +351,20 @@ def _iter_wav_chunks(path: Path):
                 if raw:
                     more = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
                     buf = np.concatenate((buf, more)) if len(buf) else more
+                    if len(more) < need:
+                        eof = True
                 else:
                     eof = True
             if len(buf) == 0:
                 break
-            if pos + len(buf) >= total or len(buf) <= max_n and eof:
+            if pos + len(buf) >= total or (len(buf) <= max_n and eof):
                 yield pos, pos + len(buf), 9.0, buf, total, True
                 break
             seg = buf[lo_n:max_n]
             k = len(seg) // win_n
+            if k <= 0:
+                yield pos, pos + len(buf), 9.0, buf, total, True
+                break
             energy = (seg[:k * win_n].reshape(k, win_n) ** 2).mean(axis=1)
             i = int(energy.argmin())
             quiet = min(max(float(energy[i]) * 4, 1e-7), float(np.percentile(energy, 20)) * 1.5)

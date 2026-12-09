@@ -92,20 +92,23 @@ class _Login:
         self.code = None
         self.error = None
         self.done = False
+        self.exchanging = False
         self.server = None
+        self._lock = threading.Lock()
 
     def accept(self, url: str) -> bool:
-        q = parse_qs(urlparse(url).query)
-        if q.get('error'):
-            self.error = (q.get('error_description') or q['error'])[0]
-            return True
-        if q.get('code'):
-            if q.get('state', [''])[0] != self.state:
-                self.error = '登录结果与本次请求不符，请重新登录'
-            else:
-                self.code = q['code'][0]
-            return True
-        return False
+        with self._lock:
+            q = parse_qs(urlparse(url).query)
+            if q.get('error'):
+                self.error = (q.get('error_description') or q['error'])[0]
+                return True
+            if q.get('code'):
+                if q.get('state', [''])[0] != self.state:
+                    self.error = '登录结果与本次请求不符，请重新登录'
+                else:
+                    self.code = q['code'][0]
+                return True
+            return False
 
 
 _current = None
@@ -115,23 +118,17 @@ _lock = threading.Lock()
 def start() -> str:
     """打开浏览器登录页，同时在 1455 端口等回调。返回登录网址。"""
     global _current
-    with _lock:
-        if _current and _current.server:
-            try:
-                _current.server.server_close()
-            except OSError:
-                pass
-        login = _Login()
-        _current = login
+    holder = [None]
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
         def do_GET(self):
-            ok = login.accept(self.path)
+            login = holder[0]
+            ok = login.accept(self.path) if login is not None else False
             body = ('<meta charset="utf-8"><body style="font:16px sans-serif;background:#111;color:#eee;padding:40px">'
-                    + ('登录完成，可以关掉这个页面，回到「猛人学习」。' if ok and not login.error else '没有拿到登录结果，请回到「猛人字幕」重试。')
+                    + ('登录完成，可以关掉这个页面，回到「猛人学习」。' if ok and login and not login.error else '没有拿到登录结果，请回到「猛人字幕」重试。')
                     + '</body>').encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -139,10 +136,22 @@ def start() -> str:
             self.end_headers()
             self.wfile.write(body)
 
-    try:
-        login.server = HTTPServer(('127.0.0.1', 1455), Handler)
-        login.server.timeout = 1
+    with _lock:
+        if _current and _current.server:
+            try:
+                _current.server.server_close()
+            except OSError:
+                pass
+        login = _Login()
+        holder[0] = login
+        try:
+            login.server = HTTPServer(('127.0.0.1', 1455), Handler)
+            login.server.timeout = 1
+        except OSError:
+            login.server = None  # 端口被占用（比如 Codex 正在登录），只能靠粘贴回调网址
+        _current = login
 
+    if login.server is not None:
         def serve():
             deadline = time.time() + 600
             while time.time() < deadline and not (login.code or login.error) and _current is login:
@@ -155,8 +164,6 @@ def start() -> str:
             except OSError:
                 pass
         threading.Thread(target=serve, daemon=True).start()
-    except OSError:
-        login.server = None  # 端口被占用（比如 Codex 正在登录），只能靠粘贴回调网址
     webbrowser.open(login.url)
     return login.url
 
@@ -169,19 +176,33 @@ def finish(pasted_url: str = '') -> dict:
             raise AuthError('请先点击「登录」')
         if pasted_url and not login.accept(pasted_url.strip()):
             raise AuthError('这个网址里没有登录结果。请复制登录完成后浏览器地址栏里以 http://localhost:1455/auth/callback 开头的完整网址')
-        if login.error:
-            raise AuthError(login.error)
-        if not login.code:
-            return {'status': 'waiting'}
-        if not login.done:
-            tok = _post_token({'grant_type': 'authorization_code', 'code': login.code, 'redirect_uri': REDIRECT,
-                               'client_id': CLIENT_ID, 'code_verifier': login.verifier})
+        with login._lock:
+            if login.error:
+                raise AuthError(login.error)
+            if not login.code:
+                return {'status': 'waiting'}
+            if login.done:
+                need_exchange = False
+            elif login.exchanging:
+                return {'status': 'waiting'}
+            else:
+                login.exchanging = True
+                need_exchange = True
+                code, verifier = login.code, login.verifier
+    if need_exchange:
+        try:
+            tok = _post_token({'grant_type': 'authorization_code', 'code': code, 'redirect_uri': REDIRECT,
+                               'client_id': CLIENT_ID, 'code_verifier': verifier})
             if not tok.get('refresh_token'):
                 raise AuthError('OpenAI 没有返回登录凭证')
             from . import store
             with store.file_lock(config.DATA_DIR / 'locks' / 'codex-login.lock', timeout=65.0):
                 config.set_oauth('codex', _creds(tok, {}))
-            login.done = True
+            with login._lock:
+                login.done = True
+        finally:
+            with login._lock:
+                login.exchanging = False
     o = config.load()['providers']['codex']['oauth']
     return {'status': 'done', 'email': o.get('email', ''), 'plan': o.get('plan', '')}
 

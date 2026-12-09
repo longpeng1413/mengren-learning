@@ -9,6 +9,7 @@
 「整个文件夹排进后台整理」（2026-10-28，几百节课）一次排进很多条，它们有同一个 batch：
 其中一节因为额度用完（error_code quota）没做完时，同一批剩下排着的全部停下，免得一节接一节地失败。
 """
+import os
 import threading
 import time
 import uuid
@@ -26,7 +27,7 @@ _thread = None
 
 
 def _key(path):
-    return str(path).lower()
+    return os.path.normcase(os.path.abspath(str(path)))
 
 
 def add(path, steps=None, redo=(), lang=None, provider=None, options=None, batch=None):
@@ -146,6 +147,7 @@ def cancel(item_id=None):
                 x['cancel'].set()
                 n += 1
         if n:
+            _trim()
             _cond.notify_all()
     return n
 

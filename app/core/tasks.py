@@ -399,7 +399,8 @@ def claim(key, task_id):
             other = held[2]
             raise WorkError('busy', f'这节课正在被另一个任务整理（{other.get("task_id")}，{other.get("since")} 开始）')
         try:
-            fp = open(f, 'a+b')
+            fd = os.open(str(f), os.O_CREAT | os.O_RDWR)
+            fp = os.fdopen(fd, 'r+b')
         except OSError:
             raise WorkError('busy', '这节课正在被另一个任务整理')
         if not _try_os_lock(fp):
@@ -411,9 +412,9 @@ def claim(key, task_id):
         try:
             payload = json.dumps(info, ensure_ascii=False).encode('utf-8')
             fp.seek(0)
-            fp.truncate(0)
-            fp.write(b' ' + payload)  # 字节 0 专供字节锁，避免其他进程读取 payload 时触发区域锁定冲突
+            fp.write(b' ' + payload)  # 字节 0 专供字节锁；先覆写再 truncate 消除空文件窗口
             fp.flush()
+            fp.truncate(1 + len(payload))
             try:
                 os.fsync(fp.fileno())
             except OSError:
@@ -426,23 +427,22 @@ def claim(key, task_id):
 
 
 def release(key, task_id):
-    f = _busy_file(key)
+    """释放 OS 锁并保留锁文件交由 cache.clean_marks 清理，避免 Windows DELETE_PENDING 竞态与 POSIX 双 inode 锁分裂。"""
     with _claim_lock:
         held = _claimed.get(key)
         if held is not None and held[0] == task_id:
             _claimed.pop(key, None)
-            _os_unlock(held[1])
+            fp = held[1]
             try:
-                held[1].close()
+                fp.seek(0)
+                fp.write(b' ')
+                fp.flush()
+                fp.truncate(1)
             except OSError:
                 pass
+            _os_unlock(fp)
             try:
-                f.unlink(missing_ok=True)
+                fp.close()
             except OSError:
                 pass
             return
-    if f.exists() and busy(key) is None:
-        try:
-            f.unlink(missing_ok=True)
-        except OSError:
-            pass

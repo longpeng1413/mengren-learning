@@ -126,23 +126,26 @@ class _Login:
         self.url = AUTHORIZE + '?' + urlencode(q)
         self.code = self.client_id = self.error = None
         self.done = False
+        self.exchanging = False
         self.server = None
+        self._lock = threading.Lock()
 
     def accept(self, url: str) -> bool:
-        q = parse_qs(urlparse(url).query)
-        if q.get('error'):
-            e = q['error'][0]
-            self.error = '你在授权页取消了授权' if e == 'access_denied' else (q.get('error_description') or q['error'])[0]
-            return True
-        if q.get('code'):
-            if q.get('state', [''])[0] != self.state:
-                self.error = '登录结果与本次请求不符，请重新登录'
-            elif not q.get('client_id', [''])[0].startswith('oaiapp_'):
-                self.error = '登录结果里没有应用编号，请重新登录'
-            else:
-                self.code, self.client_id = q['code'][0], q['client_id'][0]
-            return True
-        return False
+        with self._lock:
+            q = parse_qs(urlparse(url).query)
+            if q.get('error'):
+                e = q['error'][0]
+                self.error = '你在授权页取消了授权' if e == 'access_denied' else (q.get('error_description') or q['error'])[0]
+                return True
+            if q.get('code'):
+                if q.get('state', [''])[0] != self.state:
+                    self.error = '登录结果与本次请求不符，请重新登录'
+                elif not q.get('client_id', [''])[0].startswith('oaiapp_'):
+                    self.error = '登录结果里没有应用编号，请重新登录'
+                else:
+                    self.code, self.client_id = q['code'][0], q['client_id'][0]
+                return True
+            return False
 
 
 _current = None
@@ -220,18 +223,32 @@ def finish(pasted_url: str = '') -> dict:
             raise AuthError('请先点击「登录」')
         if pasted_url and not login.accept(pasted_url.strip()):
             raise AuthError('这个网址里没有授权结果。请复制授权完成后浏览器地址栏里以 http://127.0.0.1 开头的完整网址')
-        if login.error:
-            raise AuthError(login.error)
-        if not login.code:
-            return {'status': 'waiting'}
-        if not login.done:
-            tok = _post_token({'grant_type': 'authorization_code', 'client_id': login.client_id, 'code': login.code,
-                               'code_verifier': login.verifier, 'redirect_uri': login.redirect, 'resource': RESOURCE})
+        with login._lock:
+            if login.error:
+                raise AuthError(login.error)
+            if not login.code:
+                return {'status': 'waiting'}
+            if login.done:
+                need_exchange = False
+            elif login.exchanging:
+                return {'status': 'waiting'}
+            else:
+                login.exchanging = True
+                need_exchange = True
+                client_id, code, verifier, redirect = login.client_id, login.code, login.verifier, login.redirect
+    if need_exchange:
+        try:
+            tok = _post_token({'grant_type': 'authorization_code', 'client_id': client_id, 'code': code,
+                               'code_verifier': verifier, 'redirect_uri': redirect, 'resource': RESOURCE})
             if not tok.get('refresh_token'):
                 raise AuthError('OpenAI 没有返回登录凭证')
             with _refresh_lock():
-                config.set_oauth('chatgpt', _creds(tok, {}, login.client_id))
-            login.done = True
+                config.set_oauth('chatgpt', _creds(tok, {}, client_id))
+            with login._lock:
+                login.done = True
+        finally:
+            with login._lock:
+                login.exchanging = False
     o = config.load()['providers']['chatgpt']['oauth']
     return {'status': 'done', 'email': o.get('email', ''), 'plan': o.get('plan', '')}
 

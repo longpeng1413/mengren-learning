@@ -55,15 +55,22 @@ def write_lock(media_path: str):
 
 def load(media_path: str):
     for path in (sidecar(media_path), old_sidecar(media_path), fallback(media_path)):
-        try:
-            d = json.loads(path.read_text(encoding='utf-8'))
-            if isinstance(d, dict) and isinstance(d.get('segments'), list):
-                if d.get('summary_stale_dismissed') and not isinstance(d.get('summary_stale_dismissed_src'), list):
-                    d['summary_stale_dismissed_src'] = summary_basis(d['segments'])
-                d['_stored'] = str(path)
-                return d
-        except (OSError, ValueError):
-            continue
+        for i in range(5):
+            try:
+                d = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(d, dict) and isinstance(d.get('segments'), list):
+                    if d.get('summary_stale_dismissed') and not isinstance(d.get('summary_stale_dismissed_src'), list):
+                        d['summary_stale_dismissed_src'] = summary_basis(d['segments'])
+                    d['_stored'] = str(path)
+                    return d
+                break
+            except PermissionError:
+                if i < 4:
+                    time.sleep(0.05 * (i + 1))
+                    continue
+                break
+            except (OSError, ValueError):
+                break
     return None
 
 
@@ -218,8 +225,8 @@ def save(media_path: str, doc: dict, base_rev=None) -> dict:
                 except OSError:
                     pass
         except OSError:
-            if had_sidecar:
-                # 已有视频旁字幕文件时绝不能静默分裂写进 fallback，否则下次读取仍读旧 sidecar、新改动永久不可见
+            if had_sidecar or not Path(media_path).parent.exists():
+                # 已有视频旁字幕文件，或所在目录不存在（如外接盘掉盘）时绝不能静默分裂写进 fallback
                 raise
             _write(fallback(media_path), data)
             where = fallback(media_path)
