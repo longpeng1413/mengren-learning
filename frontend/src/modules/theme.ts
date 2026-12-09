@@ -1,0 +1,481 @@
+import { S, LAYOUT_KEYS } from '../core/state';
+import { $, $$, clamp, esc } from '../core/dom';
+import { api } from '../core/api';
+
+export const THEMES = [
+  { id: 'dark', name: '墨黑', bg: '#0e0e10', fg: '#ebe8e1' },
+  { id: 'purple', name: '帝王紫', bg: '#170f25', fg: '#efe9f7' },
+  { id: 'dim', name: '深灰', bg: '#24252a', fg: '#ecebe7' },
+  { id: 'light', name: '浅色', bg: '#fbf9f5', fg: '#22201c' },
+];
+
+export const ACCENTS = ['#e8b04a', '#ff8a3d', '#ff5a5a', '#b48cff', '#4c9bff', '#3ccf91', '#ece8df'];
+
+export const FONTS: Record<string, string> = {
+  yahei: '"Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif',
+  hei: 'SimHei, "Heiti SC", sans-serif',
+  deng: 'DengXian, "Microsoft YaHei", sans-serif',
+  song: 'SimSun, "Songti SC", serif',
+  kai: 'KaiTi, STKaiti, serif',
+  fang: 'FangSong, STFangsong, serif',
+};
+
+export const TEXT_AREAS: Record<string, [string, string]> = {
+  course_library: ['课程列表', '#libBody, #libSearch'],
+  book_library: ['书籍列表', '#libBody, #libSearch'],
+  teacher_list: ['老师列表', '#mentorList, #mentorSearch'],
+  summary: ['课程重点', '#summaryBox, #summaryEdit'],
+  course_chat: ['课程 AI 对话', '#chatBox, #chatInput'],
+  book_source: ['原书文字版', '#bookText, #bkSrcText'],
+  book_toc: ['书籍目录', '#bookToc .bk-toc-body'],
+  book_note: ['书籍笔记', '#bkView, #bkEditor'],
+  book_chat: ['书籍 AI 对话', '#bkChatBox, #bkChatInput'],
+  mentor: ['老师内容（对话、圆桌、主题）', '#mentorMsgs, #mentorInput, #mentorDistill'],
+  distill: ['老师蒸馏设置', '#dlgDistill > form, #dlgMulti > form'],
+  prompts: ['AI 提示词', '#promptsList'],
+};
+
+const AREA_DEFAULTS = { font_size: 17, line_height: 1.6, gap: 9, width: 0, font_family: 'yahei' };
+
+export function areaTextStyle(area: string): any {
+  const s = S.settings || {};
+  const fallback = {
+    font_size: s.font_size ?? AREA_DEFAULTS.font_size,
+    line_height: s.line_height ?? AREA_DEFAULTS.line_height,
+    gap: s.cue_gap ?? AREA_DEFAULTS.gap,
+    width: s.cue_width ?? AREA_DEFAULTS.width,
+    font_family: s.font_family ?? AREA_DEFAULTS.font_family,
+  };
+  const raw = (s.text_styles && s.text_styles[area]) || {};
+  const size = clamp(Number(raw.font_size ?? fallback.font_size) || AREA_DEFAULTS.font_size, 12, 32);
+  const line = +clamp(Number(raw.line_height ?? fallback.line_height) || AREA_DEFAULTS.line_height, 1.2, 2.5).toFixed(2);
+  const gap = clamp(Number(raw.gap ?? fallback.gap) || 0, 0, 28);
+  const width = clamp(Number(raw.width ?? fallback.width) || 0, 0, 1400);
+  const font = FONTS[raw.font_family] ? raw.font_family : (FONTS[fallback.font_family] ? fallback.font_family : 'yahei');
+  return { font_size: size, line_height: line, gap, width, font_family: font };
+}
+
+export function applyAreaText(area?: string): void {
+  if (!S.settings) return;
+  const targets = area ? [[area, TEXT_AREAS[area]] as const] : Object.entries(TEXT_AREAS);
+  for (const [key, meta] of targets) {
+    if (!meta) continue;
+    if ((key === 'course_library' || key === 'book_library') && !area) continue;
+    const st = areaTextStyle(key);
+    const w = st.width ? st.width + 'px' : 'none';
+    const figW = st.width ? st.width + 'px' : '100%';
+    for (const el of $$(meta[1])) {
+      el.classList.add('text-area');
+      el.style.setProperty('--area-size', st.font_size + 'px');
+      el.style.setProperty('--area-line', String(st.line_height));
+      el.style.setProperty('--area-gap', st.gap + 'px');
+      el.style.setProperty('--area-width', w);
+      el.style.setProperty('--area-figure-width', figW);
+      el.style.setProperty('--area-font', FONTS[st.font_family] || FONTS.yahei);
+    }
+  }
+  if (!area) {
+    applyAreaText(S.view === 'book' ? 'book_library' : 'course_library');
+  }
+}
+
+export function setAreaText(area: string, patch: Record<string, any>): void {
+  if (!S.settings || !TEXT_AREAS[area]) return;
+  S.settings.text_styles = S.settings.text_styles || {};
+  S.settings.text_styles[area] = Object.assign(areaTextStyle(area), patch);
+  applyAreaText(area);
+}
+
+export function areaTextScope(btn: HTMLElement): string {
+  const kind = btn.dataset.areaText || '';
+  if (kind === 'library') return S.view === 'mentor' ? 'teacher_list' : (S.view === 'book' ? 'book_library' : 'course_library');
+  if (kind === 'course') return $('.ai-tabs .tab[data-tab="chat"]')?.classList.contains('active') ? 'course_chat' : 'summary';
+  if (kind === 'book') return $('#bkNoteMode .on')?.dataset.m === 'chat' ? 'book_chat' : 'book_note';
+  return kind;
+}
+
+export function bindAreaText(): void {
+  const menu = document.createElement('div');
+  menu.id = 'areaTextMenu';
+  menu.className = 'menu text-menu area-text-menu';
+  menu.innerHTML = `<div class="tm-title"><b id="atTitle"></b></div>
+    <div class="tm-row"><span>字号</span><button type="button" data-at="font_size:-1">－</button><output id="atSize"></output><button type="button" data-at="font_size:1">＋</button></div>
+    <div class="tm-row"><span>行距</span><button type="button" data-at="line_height:-0.1">－</button><output id="atLine"></output><button type="button" data-at="line_height:0.1">＋</button></div>
+    <div class="tm-row"><span>间距</span><button type="button" data-at="gap:-2">－</button><output id="atGap"></output><button type="button" data-at="gap:2">＋</button></div>
+    <div class="tm-row"><span>宽度</span><button type="button" data-at="width:-60">→←</button><output id="atWidth"></output><button type="button" data-at="width:60">←→</button></div>
+    <div class="tm-row"><span>字体</span><select id="atFont" data-area-value="font_family">
+      <option value="yahei">微软雅黑</option><option value="hei">黑体</option><option value="deng">等线</option>
+      <option value="song">宋体</option><option value="kai">楷体</option><option value="fang">仿宋</option></select></div>
+    <div class="tm-row"><span>主题</span><select id="atTheme" data-area-value="theme">${THEMES.map(t => `<option value="${t.id}">${t.name}</option>`).join('')}</select></div>
+    <div class="tm-row"><button type="button" class="btn small" id="atFollowCues" style="width:100%">采用当前字幕设置</button></div>
+    <p class="hint">字号、行距、间距、宽度、字体只影响这个区域，主题全软件共用。</p>`;
+  document.body.appendChild(menu);
+
+  let curArea = '';
+  const sync = () => {
+    if (!curArea || !S.settings) return;
+    const st = areaTextStyle(curArea);
+    menu.dataset.area = curArea;
+    $('#atTitle', menu)!.textContent = (TEXT_AREAS[curArea] || [curArea])[0];
+    $('#atSize', menu)!.textContent = st.font_size + 'px';
+    $('#atLine', menu)!.textContent = st.line_height.toFixed(1);
+    $('#atGap', menu)!.textContent = st.gap + 'px';
+    $('#atWidth', menu)!.textContent = st.width ? st.width + 'px' : '随窗口';
+    $<HTMLSelectElement>('#atFont', menu)!.value = st.font_family;
+    $<HTMLSelectElement>('#atTheme', menu)!.value = S.settings.theme || 'dark';
+  };
+  const place = (btn: HTMLElement) => {
+    const r = btn.getBoundingClientRect();
+    const mw = menu.offsetWidth || 256;
+    const mh = menu.offsetHeight || 280;
+    menu.style.left = clamp(r.right - mw, 8, Math.max(8, window.innerWidth - mw - 8)) + 'px';
+    const top = r.bottom + 6 + mh <= window.innerHeight - 8 ? r.bottom + 6 : Math.max(8, r.top - mh - 6);
+    menu.style.top = top + 'px';
+  };
+
+  document.addEventListener('click', e => {
+    const target = e.target as HTMLElement;
+    const btn = target.closest<HTMLElement>('[data-area-text]');
+    if (btn) {
+      e.stopPropagation();
+      const area = areaTextScope(btn);
+      const opening = !(menu.classList.contains('open') && curArea === area);
+      $('#menuText')?.classList.remove('open');
+      if (!opening) { menu.classList.remove('open'); return; }
+      curArea = area;
+      const dlg = btn.closest('dialog');
+      (dlg || document.body).appendChild(menu);
+      sync();
+      menu.classList.add('open');
+      place(btn);
+      return;
+    }
+    if (!target.closest('#areaTextMenu')) menu.classList.remove('open');
+  });
+
+  menu.addEventListener('click', e => e.stopPropagation());
+  $$('[data-at]', menu).forEach(b => (b as HTMLElement).onclick = () => {
+    if (!curArea) return;
+    const [k, d] = b.dataset.at!.split(':');
+    const st = areaTextStyle(curArea);
+    let next = st[k] + Number(d);
+    if (k === 'width' && d === '60' && st.width === 0) next = 640;
+    if (k === 'width' && next < 320) next = 0;
+    setAreaText(curArea, { [k]: next });
+    sync();
+    savePrefs();
+  });
+  $<HTMLSelectElement>('#atFont', menu)!.onchange = e => {
+    if (!curArea) return;
+    setAreaText(curArea, { font_family: (e.target as HTMLSelectElement).value });
+    sync();
+    savePrefs();
+  };
+  $<HTMLSelectElement>('#atTheme', menu)!.onchange = e => {
+    S.settings.theme = (e.target as HTMLSelectElement).value;
+    applyLook();
+    sync();
+    api('settings', { settings: { theme: S.settings.theme } }).catch(() => {});
+  };
+  $('#atFollowCues', menu)!.onclick = () => {
+    if (!curArea) return;
+    const s = S.settings;
+    setAreaText(curArea, {
+      font_size: s.font_size,
+      line_height: s.line_height,
+      gap: s.cue_gap,
+      width: s.cue_width,
+      font_family: s.font_family,
+    });
+    sync();
+    savePrefs();
+  };
+}
+
+export function applyLook(): void {
+  const s = S.settings || {};
+  const r = document.documentElement;
+  r.dataset.theme = s.theme || 'dark';
+  const accent = s.accent || '#e8b04a';
+  r.style.setProperty('--accent', accent);
+  const m = accent.match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);
+  if (m) {
+    const [R, G, B] = [1, 2, 3].map(i => parseInt(m[i], 16));
+    r.style.setProperty('--accent-weak', `rgba(${R},${G},${B},.14)`);
+    r.style.setProperty('--accent-line', `rgba(${R},${G},${B},.42)`);
+    r.style.setProperty('--accent-fg', (0.299 * R + 0.587 * G + 0.114 * B) / 255 > 0.6 ? '#141416' : '#ffffff');
+  }
+  const txTheme = $<HTMLSelectElement>('#txTheme');
+  if (txTheme) txTheme.value = s.theme || 'dark';
+}
+
+export function taskAi(task: string): { provider: string; model: string; effort: string } {
+  const s = S.settings || {};
+  const t = (s.ai_tasks || {})[task] || {};
+  const meta = (S.aiTasks || []).find(x => x.id === task) || { slot: 'chat' };
+  const provider = t.provider || s[meta.slot] || '';
+  const model = t.model || ((s.providers || {})[provider] || {}).chat_model || '';
+  const effort = (S.effortProviders || []).includes(provider) ? (t.effort || '') : '';
+  return { provider, model, effort };
+}
+
+export function applyLayout(): void {
+  const s = S.settings;
+  if (!s) return;
+  const r = document.documentElement;
+  r.style.setProperty('--cue-size', s.font_size + 'px');
+  r.style.setProperty('--cue-line', String(s.line_height));
+  r.style.setProperty('--cue-gap', s.cue_gap + 'px');
+  r.style.setProperty('--cue-width', s.cue_width ? s.cue_width + 'px' : 'none');
+  r.style.setProperty('--cue-font', FONTS[s.font_family] || FONTS.yahei);
+
+  const stageMain = $('#stageMain');
+  if (stageMain) stageMain.dataset.cueTools = s.cue_tools || 'row';
+
+  const lib = $('#library');
+  const libSplit = $('#libSplit');
+  const btnLib = $('#btnLibrary');
+  if (lib) {
+    lib.style.width = s.lib_w + 'px';
+    lib.hidden = !s.sidebar;
+  }
+  if (libSplit) libSplit.hidden = !s.sidebar;
+  if (btnLib) btnLib.classList.toggle('active', !!s.sidebar);
+
+  const txSize = $('#txSize');
+  const txLine = $('#txLine');
+  const txGap = $('#txGap');
+  const txWidth = $('#txWidth');
+  const txFont = $<HTMLSelectElement>('#txFont');
+  const txTools = $<HTMLSelectElement>('#txTools');
+  if (txSize) txSize.textContent = s.font_size + 'px';
+  if (txLine) txLine.textContent = Number(s.line_height).toFixed(1);
+  if (txGap) txGap.textContent = s.cue_gap + 'px';
+  if (txWidth) txWidth.textContent = s.cue_width ? s.cue_width + 'px' : '随窗口';
+  if (txFont) txFont.value = s.font_family;
+  if (txTools) txTools.value = s.cue_tools || 'row';
+
+  const optFollow = $<HTMLInputElement>('#optFollow');
+  const optTr = $<HTMLInputElement>('#optTr');
+  const optOverlay = $<HTMLInputElement>('#optOverlay');
+  const optPrintTsSum = $<HTMLInputElement>('#optPrintTsSum');
+  const optPrintTsSubs = $<HTMLInputElement>('#optPrintTsSubs');
+  if (optFollow) optFollow.checked = s.follow;
+  if (optTr) optTr.checked = s.show_tr;
+  if (optOverlay) optOverlay.checked = s.overlay;
+  if (optPrintTsSum) optPrintTsSum.checked = !!s.print_ts_summary;
+  if (optPrintTsSubs) optPrintTsSubs.checked = s.print_ts_subs !== false;
+
+  const right = $('#right');
+  const cues = $('#cues');
+  const overlay = $('#overlay');
+  if (right) right.classList.toggle('hide-tr', !s.show_tr);
+  if (cues) cues.classList.toggle('hide-tr', !s.show_tr);
+  if (overlay) overlay.hidden = !s.overlay;
+
+  const panel = $('#aiPanel');
+  const dock = s.ai_dock === 'side' ? 'side' : 'bottom';
+  if (panel && stageMain) {
+    if (dock === 'side' && panel.parentElement !== $('#aiDockSide')) $('#aiDockSide')?.appendChild(panel);
+    if (dock === 'bottom' && panel.parentElement !== $('#aiDockBottom')) $('#aiDockBottom')?.appendChild(panel);
+    stageMain.dataset.ai = s.ai_hidden ? 'hidden' : dock;
+    stageMain.classList.toggle('video-hidden', !!s.video_hidden);
+    stageMain.classList.toggle('subs-hidden', !!s.subs_hidden);
+    $('#btnAiDock')?.classList.toggle('active', dock === 'side');
+
+    const w = Math.max(600, $('#stage')?.clientWidth || 1000);
+    const left = $('#left');
+    if (left) {
+      if (s.subs_hidden && !s.ai_hidden && dock === 'side') {
+        left.style.flex = '0 0 ' + Math.round(w * clamp(s.split || 0.5, 0.2, 0.8)) + 'px';
+        const aiSide = $('#aiDockSide');
+        if (aiSide) aiSide.style.width = '';
+      } else {
+        left.style.flex = s.subs_hidden ? '1 1 auto' : '0 0 ' + Math.round(w * (s.split || 0.5)) + 'px';
+        const aiSide = $('#aiDockSide');
+        if (aiSide) aiSide.style.width = (s.ai_w || 440) + 'px';
+      }
+    }
+    const leftH = Math.max(400, left?.clientHeight || 600);
+    const pa = $('#playerArea');
+    if (pa) {
+      pa.style.flex = (dock === 'bottom' && !s.ai_hidden && !s.video_hidden)
+        ? `0 0 ${Math.round(leftH * clamp(s.video_h || 0.55, 0.2, 0.85))}px`
+        : '';
+    }
+  }
+
+  const ai = taskAi($('.ai-tabs .tab[data-tab="chat"]')?.classList.contains('active') ? 'chat' : 'summary');
+  const aiModel = $('#aiModel');
+  if (aiModel) {
+    aiModel.textContent = `${S.providerNames[ai.provider] || ai.provider} · ${ai.model || '未选模型'}${ai.effort ? ' · 思考 ' + ai.effort : ''}`;
+  }
+  const mentorAi = taskAi('mentor');
+  const mentorModel = $('#mentorModel');
+  if (mentorModel) {
+    mentorModel.textContent = `${S.providerNames[mentorAi.provider] || mentorAi.provider} · ${mentorAi.model || '未选模型'}${mentorAi.effort ? ' · 思考 ' + mentorAi.effort : ''}`;
+  }
+  applyAreaText();
+}
+
+export function setPane(pane: string, hide: boolean): void {
+  if (!S.settings) return;
+  if (pane === 'ai') {
+    S.settings.ai_hidden = hide;
+    if (hide) $('#stageMain')?.classList.remove('ai-max');
+  } else if (pane === 'video') {
+    S.settings.video_hidden = hide;
+  } else if (pane === 'subs') {
+    S.settings.subs_hidden = hide;
+  }
+  applyLayout();
+  savePrefs();
+}
+
+let prefTimer: any = null;
+export function savePrefs(): void {
+  clearTimeout(prefTimer);
+  prefTimer = setTimeout(() => {
+    const patch: Record<string, any> = {};
+    for (const k of LAYOUT_KEYS) patch[k] = S.settings[k];
+    for (const k of ['follow', 'show_tr', 'overlay', 'print_ts_summary', 'print_ts_subs']) patch[k] = S.settings[k];
+    api('settings', { settings: patch }).catch(() => {});
+  }, 400);
+}
+
+export function keepLayout(prev: any): void {
+  if (!prev) return;
+  for (const k of LAYOUT_KEYS) {
+    if (prev[k] !== undefined && k !== 'text_styles') S.settings[k] = prev[k];
+  }
+  S.settings.text_styles = Object.assign({}, S.settings.text_styles || {}, prev.text_styles || {});
+}
+
+export function populateThemeSelects(): void {
+  const txTheme = $('#txTheme');
+  if (txTheme) txTheme.innerHTML = THEMES.map(t => `<option value="${t.id}">${t.name}</option>`).join('');
+  const themePick = $('#themePick');
+  if (themePick) {
+    themePick.innerHTML = THEMES.map(t => `<button type="button" class="theme-chip" data-th="${t.id}" style="background:${t.bg};color:${t.fg}">${t.name}</button>`).join('');
+  }
+  const accentPick = $('#accentPick');
+  if (accentPick) {
+    accentPick.innerHTML = ACCENTS.map(c => `<button type="button" class="accent-dot" data-ac="${c}" style="background:${c}"></button>`).join('')
+      + '<input type="color" id="accentCustom" title="自己选颜色">';
+  }
+}
+
+export function initThemeAndLayoutUi(): void {
+  populateThemeSelects();
+  bindAreaText();
+
+  const btnText = $('#btnText');
+  const menuText = $('#menuText');
+  if (btnText && menuText) {
+    btnText.onclick = e => { e.stopPropagation(); menuText.classList.toggle('open'); };
+    menuText.onclick = e => e.stopPropagation();
+  }
+  $$('#menuText [data-tx]').forEach(b => (b as HTMLElement).onclick = () => {
+    const [k, d] = b.dataset.tx!.split(':');
+    let v = S.settings[k] + Number(d);
+    if (k === 'font_size') v = clamp(v, 12, 32);
+    if (k === 'line_height') v = +clamp(v, 1.2, 2.5).toFixed(1);
+    if (k === 'cue_gap') v = clamp(v, 0, 28);
+    if (k === 'cue_width') {
+      if (d === '60' && S.settings.cue_width === 0) v = 640;
+      else v = v < 320 ? 0 : clamp(v, 320, 1400);
+    }
+    S.settings[k] = v;
+    applyLayout();
+    savePrefs();
+  });
+  const txFont = $<HTMLSelectElement>('#txFont');
+  if (txFont) txFont.onchange = e => { S.settings.font_family = (e.target as HTMLSelectElement).value; applyLayout(); savePrefs(); };
+  const txTools = $<HTMLSelectElement>('#txTools');
+  if (txTools) txTools.onchange = e => { S.settings.cue_tools = (e.target as HTMLSelectElement).value; applyLayout(); savePrefs(); };
+  const txTheme = $<HTMLSelectElement>('#txTheme');
+  if (txTheme) txTheme.onchange = e => {
+    S.settings.theme = (e.target as HTMLSelectElement).value;
+    applyLook();
+    api('settings', { settings: { theme: S.settings.theme } }).catch(() => {});
+  };
+
+  const btnTheme = $('#btnTheme');
+  if (btnTheme) btnTheme.onclick = () => {
+    S.settings.theme = S.settings.theme === 'light' ? 'dark' : 'light';
+    applyLook();
+    api('settings', { settings: { theme: S.settings.theme } }).catch(() => {});
+  };
+  const btnLib = $('#btnLibrary');
+  if (btnLib) btnLib.onclick = () => { S.settings.sidebar = !S.settings.sidebar; applyLayout(); savePrefs(); };
+  const btnAiDock = $('#btnAiDock');
+  if (btnAiDock) btnAiDock.onclick = () => {
+    S.settings.ai_dock = S.settings.ai_dock === 'side' ? 'bottom' : 'side';
+    S.settings.ai_hidden = false;
+    $('#stageMain')?.classList.remove('ai-max');
+    applyLayout();
+    savePrefs();
+  };
+  const btnAiMax = $('#btnAiMax');
+  if (btnAiMax) btnAiMax.onclick = () => {
+    if (S.settings.ai_hidden) setPane('ai', false);
+    $('#stageMain')?.classList.toggle('ai-max');
+  };
+  $$('[data-pane-hide]').forEach(b => (b as HTMLElement).onclick = () => setPane(b.dataset.paneHide!, true));
+  $$('[data-pane-show]').forEach(b => (b as HTMLElement).onclick = () => setPane(b.dataset.paneShow!, false));
+
+  // 分隔条拖拽（使用 body.dragging-col::after 遮罩，零通配符重排）
+  const bindSplit = (barSel: string, row: boolean, moveFn: (e: PointerEvent) => void) => {
+    const bar = $(barSel);
+    if (!bar) return;
+    let dragging = false;
+    const cls = row ? 'dragging-row' : 'dragging-col';
+    bar.addEventListener('pointerdown', (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      dragging = true;
+      bar.classList.add('dragging');
+      document.body.classList.add(cls);
+      bar.setPointerCapture(e.pointerId);
+    });
+    bar.addEventListener('pointermove', (e: PointerEvent) => {
+      if (dragging) moveFn(e);
+    });
+    const end = () => {
+      if (!dragging) return;
+      dragging = false;
+      bar.classList.remove('dragging');
+      document.body.classList.remove(cls);
+      savePrefs();
+    };
+    bar.addEventListener('pointerup', end);
+    bar.addEventListener('pointercancel', end);
+  };
+
+  bindSplit('#libSplit', false, e => {
+    const r = $('#workspace')!.getBoundingClientRect();
+    S.settings.lib_w = Math.round(clamp(e.clientX - r.left, 200, 480));
+    applyLayout();
+  });
+  bindSplit('#splitter', false, e => {
+    const r = $('#stageMain')!.getBoundingClientRect();
+    const reserve = S.settings.ai_dock === 'side' && !S.settings.ai_hidden ? (S.settings.ai_w || 440) + 12 : 0;
+    const w = Math.max(600, r.width - reserve);
+    S.settings.split = +clamp((e.clientX - r.left) / w, 0.25, 0.78).toFixed(3);
+    applyLayout();
+  });
+  bindSplit('#aiSplit', false, e => {
+    const r = $('#stageMain')!.getBoundingClientRect();
+    S.settings.ai_w = Math.round(clamp(r.right - e.clientX, 280, r.width * 0.65));
+    applyLayout();
+  });
+  bindSplit('#vSplit', true, e => {
+    const r = $('#left')!.getBoundingClientRect();
+    S.settings.video_h = +clamp((e.clientY - r.top) / r.height, 0.2, 0.85).toFixed(3);
+    applyLayout();
+  });
+
+  const optPrintSum = $<HTMLInputElement>('#optPrintTsSum');
+  if (optPrintSum) optPrintSum.onchange = e => { S.settings.print_ts_summary = (e.target as HTMLInputElement).checked; savePrefs(); };
+  const optPrintSubs = $<HTMLInputElement>('#optPrintTsSubs');
+  if (optPrintSubs) optPrintSubs.onchange = e => { S.settings.print_ts_subs = (e.target as HTMLInputElement).checked; savePrefs(); };
+}

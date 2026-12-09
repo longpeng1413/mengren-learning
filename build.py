@@ -1,4 +1,5 @@
 """打包成 exe：生成 dist-next\\猛人学习\\猛人学习.exe，再双击「更新到新版.bat」换进 dist。"""
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -6,6 +7,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 # 默认打包到 dist-next，再用「更新到新版.bat」换进 dist（会保留缓存和日志）
 DIST = next((a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--dist=')), 'dist-next')
+
+# 打包前构建离线前端单文件产物（app/web/dist/app.js 与 app.css），仅将运行产物打入安装包，不带入 node_modules
+FRONTEND_DIR = ROOT / 'frontend'
+WEB_DIST = ROOT / 'app' / 'web' / 'dist'
+if '--skip-frontend' not in sys.argv and (FRONTEND_DIR / 'package.json').is_file() and (FRONTEND_DIR / 'node_modules').is_dir():
+    npm = shutil.which('npm')
+    if npm:
+        subprocess.run([npm, 'run', 'build'], cwd=FRONTEND_DIR, check=True)
+if not (WEB_DIST / 'app.js').is_file() or not (WEB_DIST / 'app.css').is_file():
+    raise RuntimeError('缺少前端构建产物 app/web/dist/app.js 或 app.css，请先运行 npm --prefix frontend run build')
 # 截图认字（2026-11-11，PP-OCRv6，core/ppocr.py）：模型先下好（在 RapidOCR 自己的 models 文件夹），跟着软件一起打包，用户不用下载
 subprocess.run([sys.executable, '-c', 'import sys; sys.path.insert(0, "app"); from core import ppocr; print("认字模型：", ppocr.ensure_models())'],
                cwd=ROOT, check=True)

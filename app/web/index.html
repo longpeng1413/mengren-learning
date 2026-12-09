@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>猛人学习</title>
 <link rel="icon" href="icon.png">
-<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="dist/app.css">
 </head>
 <body>
 <header class="topbar">
@@ -44,6 +44,7 @@
     <button class="btn" id="btnClip" disabled title="剪藏到 Obsidian（课程重点 + 完整字幕）"><svg viewBox="0 0 24 24"><path d="M12 2l7 5-2 10-5 5-5-5-2-10z"/><path d="M12 2v20"/></svg>剪藏</button>
     <span class="sep"></span>
     <button class="btn icon-only" id="btnHelpTop" title="使用说明"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14m0 3v.01"/></svg></button>
+    <button class="btn task-center-btn" id="btnTaskCenter" title="打开任务中心（查看运行中与排队任务）"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>任务<span class="task-badge" id="taskCenterBadge" hidden></span></button>
     <button class="btn icon-only" id="btnTheme" title="切换主题"><svg viewBox="0 0 24 24"><path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10z"/></svg></button>
     <button class="btn icon-only" id="btnSettings" title="设置"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
   </nav>
@@ -73,9 +74,21 @@
       <button class="btn icon-only small course-only" id="libAddFiles" title="添加单个文件"><svg viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M12 12v6m-3-3h6"/></svg></button>
       <button class="btn icon-only small course-only" id="libRefresh" title="刷新（电脑上新增、改了文件后点）"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg></button>
     </div>
-    <div class="lib-search course-only"><input id="libSearch" placeholder="筛选文件名"><button type="button" class="btn icon-only small" data-area-text="library" title="调整列表文字"><b class="aa">Aa</b></button></div>
+    <div class="lib-search course-only"><input id="libSearch" placeholder="筛选文件名"><button type="button" class="btn icon-only small" id="btnLibSelect" title="多选批量排队整理">☑</button><button type="button" class="btn icon-only small" data-area-text="library" title="调整列表文字"><b class="aa">Aa</b></button></div>
+    <div class="lib-filters course-only" id="libFilters">
+      <button type="button" class="filter-chip active" data-filter="all">全部</button>
+      <button type="button" class="filter-chip" data-filter="unorganized">未整理</button>
+      <button type="button" class="filter-chip" data-filter="unreviewed">待校对</button>
+      <button type="button" class="filter-chip" data-filter="done">已完成</button>
+    </div>
     <div class="lib-search mentor-only" hidden><input id="mentorSearch" placeholder="搜索对话（标题和内容）"><button type="button" class="btn icon-only small" data-area-text="library" title="调整列表文字"><b class="aa">Aa</b></button></div>
     <div class="lib-body course-only" id="libBody"></div>
+    <div class="lib-batch-bar course-only" id="libBatchBar" hidden>
+      <span id="libSelCount">已选 0 项</span>
+      <span class="grow"></span>
+      <button type="button" class="btn small" id="btnLibBatchCancel">取消</button>
+      <button type="button" class="btn small primary" id="btnLibBatchQueue" disabled>批量排队整理</button>
+    </div>
     <div class="lib-body mentor-only mentor-list" id="mentorList" hidden></div>
   </aside>
   <div class="splitter" id="libSplit" title="拖动调整媒体库宽度"></div>
@@ -242,6 +255,9 @@
             <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
             <input id="search" placeholder="搜索字幕（Enter 下一个）">
             <span id="searchCount" class="muted"></span>
+            <button type="button" class="btn icon-only small" id="btnSearchPrev" title="上一条">↑</button>
+            <button type="button" class="btn icon-only small" id="btnSearchNext" title="下一条">↓</button>
+            <button type="button" class="btn small" id="btnToggleReplace" title="查找并批量替换">替换</button>
           </div>
           <span class="grow"></span>
           <button class="btn small doubt-btn" id="btnDoubts" hidden title="跳到下一句存疑句（单句循环回听）"></button>
@@ -273,8 +289,14 @@
             <div class="menu versions-menu" id="menuVersions"></div>
           </div>
           <button class="btn icon-only small" id="btnUndo" title="撤销（Ctrl+Z）" disabled><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
+          <button class="btn icon-only small" id="btnRedo" title="重做（Ctrl+Y）" disabled><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/></svg></button>
           <button class="btn small icon-only" data-pane-hide="subs" title="隐藏字幕栏"><svg viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 6.1A10 10 0 0 1 12 6c5 0 9 6 9 6a17 17 0 0 1-3 3.6M6.6 6.6A17 17 0 0 0 3 12s4 6 9 6a9 9 0 0 0 4-1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg></button>
           <button class="btn icon-only small" id="btnHelp" title="字幕区说明"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14m0 3v.01"/></svg></button>
+        </div>
+        <div class="sub-replace-bar" id="subReplaceBar" hidden>
+          <input id="replaceInput" placeholder="替换为…（修改自动记入校对记录）">
+          <button type="button" class="btn small" id="btnReplaceOne">替换当前</button>
+          <button type="button" class="btn small primary" id="btnReplaceAll">全部替换</button>
         </div>
         <div class="cues" id="cues"></div>
       </section>
@@ -1091,9 +1113,12 @@
 
       <section data-sec="tasks" hidden>
         <h3>每项 AI 工作</h3>
-        <p class="hint">每项工作可以单独选服务、模型和思考强度。模型留空 = 用那个服务在左边「AI 服务」里选的默认模型；思考强度留「默认」= 用模型自己的默认。</p>
+        <div class="tasks-toolbar">
+          <p class="hint">每项工作可单独选服务、模型和思考强度（ChatGPT / OpenAI / Gemini 均支持设置思考强度）。</p>
+          <button type="button" class="btn small primary" id="btnApplyGeminiPlanA">一键套用 Gemini 推荐方案</button>
+        </div>
         <div class="ai-tasks" id="aiTaskTable"></div>
-        <p class="hint">默认（2026-11 实测后定的）：AI 校对、找新术语、两种 AI 对话用 gpt-6.1-terra（效果和 sol 差不多，额度只用一半左右）；翻译填了 OpenAI 的 API Key 就用 OpenAI 的 terra（按用量付费，不占 ChatGPT 会员额度）；课程重点、查漏补缺、书籍整理、老师对话、蒸馏留空用 sol（terra 会漏写老师自述和原话）。思考强度越高越费额度，不一定更准；只有 ChatGPT 和 OpenAI 能设，其他服务按它自己的默认。</p>
+        <p class="hint">思考强度留「默认」= 用模型自己的默认；Gemini 支持设置思考强度（<code>gemini-4-neon</code> / <code>gemini-4-hydrogen</code> 支持极高 <code>xhigh</code>，<code>gemini-4-carbon</code> / <code>gemini-3.8-flash</code> 自动上限为 <code>high</code>）。</p>
         <p class="hint">标着「未设置」的服务要先在左边「AI 服务」里填写 API Key 或登录。书籍整理会把有图的书页一起交给 AI，DeepSeek 不能看图，用它时只看文字。</p>
       </section>
 
@@ -1320,10 +1345,6 @@
 
 <div class="ctx-menu" id="ctxMenu" hidden></div>
 <div class="toasts" id="toasts"></div>
-<script src="app.js"></script>
-<script src="shotedit.js"></script>
-<script src="tts.js"></script>
-<script src="mentor.js"></script>
-<script src="round.js"></script>
+<script src="dist/app.js"></script>
 </body>
 </html>
