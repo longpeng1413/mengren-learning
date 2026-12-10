@@ -2192,19 +2192,21 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
           probe,
           '<img class="file-img" src="file:///C:/test.png" onerror="alert(1)">'
           + '<img class="png-img" src="data:image/png;base64,iVBORw0KGgo=">'
+          + '<img class="html-img" src="data:text/html,<script>alert(1)</script>">'
           + '<img class="svg-img" src="data:image/svg+xml;base64,PHN2Zz4=">'
           + '<a class="js-a" href="javascript:alert(2)">x</a>'
           + '<a class="svg-a" href="data:image/svg+xml;base64,PHN2Zz4=">y</a>'
         );
         const imgSrc = probe.querySelector('img.file-img')?.getAttribute('src') || '';
         const pngSrc = probe.querySelector('img.png-img')?.getAttribute('src') || '';
+        const htmlImgSrc = probe.querySelector('img.html-img')?.getAttribute('src') || '';
         const svgImgSrc = probe.querySelector('img.svg-img')?.getAttribute('src') || '';
         const hasOnError = probe.querySelector('img.file-img')?.hasAttribute('onerror') || false;
         const linkHref = probe.querySelector('a.js-a')?.getAttribute('href') || '';
         const svgHref = probe.querySelector('a.svg-a')?.getAttribute('href') || '';
-        ok('DOMPurify(safeSetHtml)：放行 file:/// 与 png dataURI，剥离 onerror / javascript: / data:image/svg+xml',
-          imgSrc.startsWith('file:///C:/test.png') && pngSrc.startsWith('data:image/png;') && !svgImgSrc && !hasOnError && !linkHref.includes('javascript:') && !svgHref,
-          { imgSrc, pngSrc, svgImgSrc, hasOnError, linkHref, svgHref });
+        ok('DOMPurify(safeSetHtml)：放行 file:/// 与 png dataURI，剥离 onerror / javascript: / data:text/html / data:image/svg+xml',
+          imgSrc.startsWith('file:///C:/test.png') && pngSrc.startsWith('data:image/png;') && !htmlImgSrc && !svgImgSrc && !hasOnError && !linkHref.includes('javascript:') && !svgHref,
+          { imgSrc, pngSrc, htmlImgSrc, svgImgSrc, hasOnError, linkHref, svgHref });
 
         const sumHtmlKeep = $('#summaryBox').innerHTML;
         const lv = liveView();
@@ -2317,6 +2319,15 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       renderCues();
       await wait(60);
       const domCueCount = document.querySelectorAll('#cues .cue').length;
+      const cuesBox = $('#cues');
+      // 验证 3000 句虚拟滚动从顶部向下小步滚动不会链式失控暴涨窜底
+      cuesBox.scrollTop = 0;
+      cuesBox.dispatchEvent(new Event('scroll'));
+      await wait(40);
+      cuesBox.scrollTop = 360;
+      cuesBox.dispatchEvent(new Event('scroll'));
+      await wait(120);
+      const smallScrollStable = cuesBox.scrollTop >= 300 && cuesBox.scrollTop <= 900;
       const target2500 = ensureCueRendered(2500);
       await wait(40);
       const domCountAfter2500 = document.querySelectorAll('#cues .cue').length;
@@ -2326,7 +2337,6 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       const src2500 = target2500?.querySelector('.src');
       src2500?.focus();
       await wait(20);
-      const cuesBox = $('#cues');
       cuesBox.scrollTop = 0;
       cuesBox.dispatchEvent(new Event('scroll'));
       await wait(60);
@@ -2334,9 +2344,9 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       const domCountWhileEditing = document.querySelectorAll('#cues .cue').length;
       src2500?.blur();
       await wait(20);
-      ok('长字幕 3000 句虚拟滚动：跳第 2500 句节点 < 100、编辑态滚屏不丢焦点且不击穿',
-        domCueCount > 0 && domCueCount < 100 && domCountAfter2500 < 100 && domCountWhileEditing < 100 && el2500Visible && hasShotInRange && keptFocusOnEdit,
-        { domCueCount, domCountAfter2500, domCountWhileEditing, el2500Visible, hasShotInRange, keptFocusOnEdit });
+      ok('长字幕 3000 句虚拟滚动：小步滚动不窜底、跳第 2500 句节点 < 100、编辑态滚屏不丢焦点且不击穿',
+        smallScrollStable && domCueCount > 0 && domCueCount < 100 && domCountAfter2500 < 100 && domCountWhileEditing < 100 && el2500Visible && hasShotInRange && keptFocusOnEdit,
+        { smallScrollStable, scrollTopAfterSmall: cuesBox.scrollTop, domCueCount, domCountAfter2500, domCountWhileEditing, el2500Visible, hasShotInRange, keptFocusOnEdit });
 
       // 3. 字幕词级查找与批量替换（记入 fixes，含 2999 句、$& 转义、仅译文不污染 undo）
       const searchIn = $('#search');
@@ -2382,15 +2392,36 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true }));
       ok('统一多步 Undo / Redo 快捷键有效', afterUndo1 && afterRedo1 && S.doc.segments[0].text === origT0, { afterUndo1, afterRedo1, cur: S.doc.segments[0].text });
 
-      // 4. 全局命令面板 Ctrl+K
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+      // 4. 全局命令面板 Ctrl+P / Ctrl+Shift+K 与 Ctrl+K 随时播放/暂停
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, bubbles: true }));
       await until(() => $('#dlgCmdPalette')?.open, 2000);
       const cmdOpen = !!$('#dlgCmdPalette')?.open && document.querySelectorAll('#cmdList .cmd-item').length > 0;
       $('#cmdSearchInput').value = '设置';
       $('#cmdSearchInput').dispatchEvent(new Event('input', { bubbles: true }));
       const cmdFiltered = document.querySelectorAll('#cmdList .cmd-item').length >= 1;
       $('#dlgCmdPalette').close();
-      ok('全局命令面板 Ctrl+K 打开并支持搜索', cmdOpen && cmdFiltered, { cmdOpen, cmdFiltered });
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, shiftKey: true, bubbles: true }));
+      await until(() => $('#dlgCmdPalette')?.open, 2000);
+      const cmdOpenShiftK = !!$('#dlgCmdPalette')?.open;
+      $('#dlgCmdPalette').close();
+      ok('全局命令面板 Ctrl+P / Ctrl+Shift+K 打开并支持搜索', cmdOpen && cmdFiltered && cmdOpenShiftK, { cmdOpen, cmdFiltered, cmdOpenShiftK });
+
+      const vCtrlK = $('#video');
+      const keepMutedK = vCtrlK.muted;
+      vCtrlK.muted = true;
+      vCtrlK.pause();
+      vCtrlK.currentTime = 0;
+      const editSrcK = document.querySelector('#cues .cue .src');
+      editSrcK?.focus();
+      (editSrcK || document).dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+      const playedByCtrlK = await until(() => !vCtrlK.paused, 2000);
+      const noCmdOpenK = !$('#dlgCmdPalette')?.open;
+      (editSrcK || document).dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+      const pausedByCtrlK = await until(() => vCtrlK.paused, 2000);
+      vCtrlK.pause();
+      vCtrlK.muted = keepMutedK;
+      editSrcK?.blur();
+      ok('Ctrl+K：编辑字幕时也能切换播放/暂停且不误开命令面板', playedByCtrlK && pausedByCtrlK && noCmdOpenK, { playedByCtrlK, pausedByCtrlK, noCmdOpenK, nowPaused: vCtrlK.paused });
 
       // 5. __mrEmit 实时推送驱动任务中心与后台暂停/继续
       ok('window.__mrEmit 已挂载', typeof window.__mrEmit === 'function');

@@ -2989,7 +2989,7 @@ def _fake_cl_post(url, name, settings, cancel=None, **kw):
         {'type': 'message_start', 'message': {'usage': {'input_tokens': 50, 'cache_creation_input_tokens': 300, 'cache_read_input_tokens': 650, 'output_tokens': 1}}},
         {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': '{"译文": '}},
         {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': '{"0": "你好"}}'}},
-        {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': 40}},
+        {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'input_tokens': 0, 'cache_creation_input_tokens': 0, 'output_tokens': 40}},
         {'type': 'message_stop'},
     ])
 

@@ -32,7 +32,7 @@ from core.log import dump_threads, log, setup as setup_log  # noqa: E402
 
 setup_log(debug='--debug' in sys.argv)
 
-VERSION = '1.14.16'
+VERSION = '2.0.0'
 
 
 _instance = None  # 保持互斥锁的句柄，进程退出时自动释放

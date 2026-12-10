@@ -337,13 +337,8 @@ function bindGlobal(): void {
     const ctrl = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
 
-    // 全局快搜 & 命令面板 Ctrl+K / Ctrl+P（不在课程播放中或空状态均可用；在课程中按 Ctrl+K 优先呼出命令面板，也可播放控制）
-    if (ctrl && key === 'p') {
-      e.preventDefault();
-      openCommandPalette();
-      return;
-    }
-    if (ctrl && key === 'k' && !e.shiftKey) {
+    // 全局快搜 & 命令面板 Ctrl+P / Ctrl+Shift+K
+    if (ctrl && (key === 'p' || (key === 'k' && e.shiftKey))) {
       e.preventDefault();
       openCommandPalette();
       return;
@@ -354,6 +349,12 @@ function bindGlobal(): void {
     if (ctrl && key === 's') { e.preventDefault(); if (S.doc) { S.dirty = true; save(false); } return; }
     if (ctrl && key === 'o') { e.preventDefault(); pickAndOpen(); return; }
     if (!S.doc || S.mode === 'book') return;
+
+    if (ctrl && key === 'k' && !e.shiftKey) {
+      e.preventDefault();
+      v.paused ? v.play() : v.pause();
+      return;
+    }
 
     if (ctrl && e.key === 'ArrowLeft') { e.preventDefault(); v.currentTime = Math.max(0, v.currentTime - 3); return; }
     if (ctrl && e.key === 'ArrowRight') { e.preventDefault(); v.currentTime += 3; return; }

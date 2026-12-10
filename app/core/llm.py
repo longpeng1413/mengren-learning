@@ -493,7 +493,7 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
                         u = d.get('usage')
                         if isinstance(u, dict):
                             for k, v in u.items():
-                                if v is not None:
+                                if v is not None and (v or k not in usage):
                                     usage[k] = v
                     elif ev_type == 'error':
                         raise _claude_sse_error(d)
@@ -593,7 +593,7 @@ def list_models(settings, name):
                 proxies=px,
             )
             _raise_for(r, name)
-            return [{'id': m['id'], 'name': m.get('display_name') or m['id']} for m in r.json().get('data', []) if m.get('id')]
+            return [{'id': m['id'], 'name': m.get('display_name') or m['id']} for m in (r.json().get('data') or []) if m.get('id')]
         if name == 'gemini':
             seen = {}
             seen_tokens = set()

@@ -60,8 +60,10 @@ function ensureSvgDataUriBlocked(): void {
   svgHookInstalled = true;
   DOMPurify.addHook('uponSanitizeAttribute', (_node, data) => {
     if (!data || !data.attrValue) return;
+    const attr = String(data.attrName || '').toLowerCase();
+    if (attr !== 'src' && attr !== 'href' && attr !== 'xlink:href') return;
     const norm = String(data.attrValue).replace(/[\u0000-\u0020]+/g, '').toLowerCase();
-    if (norm.startsWith('data:image/svg+xml')) {
+    if (norm.startsWith('data:') && !/^data:image\/(?:png|jpe?g|gif|webp|bmp);/.test(norm)) {
       data.keepAttr = false;
     }
   });

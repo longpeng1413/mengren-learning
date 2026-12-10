@@ -8,7 +8,7 @@ export interface VirtualListCallbacks {
   highlightNodeText?: (el: HTMLElement, text: string, query: string) => void;
 }
 
-const VIRTUAL_THRESHOLD = 120;
+const VIRTUAL_THRESHOLD = 500;
 const OVERSCAN = 16;
 const EST_CUE_H = 68;
 const EST_SHOT_H = 210;
@@ -86,6 +86,7 @@ export class CueVirtualList {
           this.rebuildOffsets();
           this.updateSpacers();
           if (deltaAbove !== 0) {
+            this.programScrollUntil = performance.now() + 80;
             const behavior = this.box.style.scrollBehavior;
             this.box.style.scrollBehavior = 'auto';
             this.box.scrollTop = Math.max(0, this.box.scrollTop + deltaAbove);
@@ -291,9 +292,15 @@ export class CueVirtualList {
     }
 
     this.slots = slots;
-    this.heights = slots.map(s => (s.kind === 'shot'
-      ? (this.shotHeightCache.get(this.shotKey(s.shot)) ?? EST_SHOT_H)
-      : (this.cueHeightCache.get(s.cueIdx) ?? EST_CUE_H)));
+    this.heights = slots.map(s => {
+      if (s.kind === 'shot') return this.shotHeightCache.get(this.shotKey(s.shot)) ?? EST_SHOT_H;
+      const cached = this.cueHeightCache.get(s.cueIdx);
+      if (cached !== undefined) return cached;
+      const seg = segs[s.cueIdx];
+      const textLen = String(seg?.text || '').length;
+      const trLen = String(seg?.tr || '').length;
+      return Math.max(48, 30 + Math.ceil((textLen || 1) / 28) * 26 + (trLen ? Math.ceil(trLen / 32) * 22 + 4 : 0));
+    });
     this.rebuildOffsets();
   }
 

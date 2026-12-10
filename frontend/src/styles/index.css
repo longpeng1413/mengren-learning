@@ -325,7 +325,7 @@ select { height: 30px; border-radius: var(--radius); border: 1px solid var(--lin
 .search { display: flex; align-items: center; gap: 6px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 0 10px; height: 32px; flex: 0 1 240px; min-width: 130px; color: var(--muted); }
 .search input { flex: 1; border: 0; outline: 0; background: none; min-width: 0; color: var(--text); }
 .search:focus-within { border-color: var(--accent-line); }
-.cues { flex: 1; overflow-y: auto; min-height: 0; padding: 4px 6px 40vh 0; scroll-behavior: smooth; }
+.cues { flex: 1; overflow-y: auto; min-height: 0; padding: 4px 6px 40vh 0; overflow-anchor: none; }
 .cues-inner { max-width: var(--cue-width); }
 /* 字幕里手动插的截图：缩进到和字幕文字对齐，下面一排「上移 / 下移 / 删除」 */
 .sub-shot { margin: 4px var(--cue-pr) 8px 94px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--panel2); }
@@ -867,7 +867,7 @@ kbd { display: inline-block; min-width: 18px; padding: 0 6px; border: 1px solid 
 .modal-msg { white-space: pre-wrap; line-height: 1.6; font-size: 13.5px; color: var(--text); margin-bottom: 14px; max-height: 55vh; overflow: auto; }
 .modal-dlg #modalInput { width: 100%; }
 
-/* 全局快搜与命令面板 Ctrl+K / Ctrl+P */
+/* 全局快搜与命令面板 Ctrl+P / Ctrl+Shift+K */
 .cmd-dlg { width: min(620px, 92vw); padding: 0; border-radius: 14px; overflow: hidden; box-shadow: 0 24px 64px rgba(0,0,0,.55); }
 .cmd-wrap { display: flex; flex-direction: column; max-height: 70vh; }
 .cmd-input-row { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--panel2); }
