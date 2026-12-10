@@ -54,7 +54,21 @@ const PURIFY_CONFIG: DomPurifyConfig = {
   ALLOW_DATA_ATTR: true,
 };
 
+let svgHookInstalled = false;
+function ensureSvgDataUriBlocked(): void {
+  if (svgHookInstalled) return;
+  svgHookInstalled = true;
+  DOMPurify.addHook('uponSanitizeAttribute', (_node, data) => {
+    if (!data || !data.attrValue) return;
+    const norm = String(data.attrValue).replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+    if (norm.startsWith('data:image/svg+xml')) {
+      data.keepAttr = false;
+    }
+  });
+}
+
 export function sanitizeHtml(html: string): string {
+  ensureSvgDataUriBlocked();
   return String(DOMPurify.sanitize(html, PURIFY_CONFIG));
 }
 
