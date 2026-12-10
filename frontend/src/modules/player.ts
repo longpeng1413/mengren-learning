@@ -2,8 +2,9 @@ import { S } from '../core/state';
 import { $, clamp, fmt } from '../core/dom';
 import { api } from '../core/api';
 import { fail, toast } from '../components/toast';
-import { savePrefs, applyLayout, taskAi } from './theme';
+import { savePrefs, applyLayout } from './theme';
 import { cueEl, ensureCueRendered, findIndex, isEditing, renderCues, updateSaveLabel } from './subtitles';
+import { syncUndoButtons } from '../core/undo';
 
 export interface PlayerBridge {
   setMode: (mode: string) => void;
@@ -238,6 +239,14 @@ export async function openPath(path: string): Promise<void> {
     S.redo = [];
     S.sumUndo = [];
     S.sumRedo = [];
+    S.searchQuery = '';
+    S.hits = [];
+    S.hitPos = -1;
+    const searchEl = $<HTMLInputElement>('#search');
+    if (searchEl) searchEl.value = '';
+    const searchCnt = $('#searchCount');
+    if (searchCnt) searchCnt.textContent = '';
+    syncUndoButtons();
     S.active = -1;
     S.dirty = false;
     bridge?.revealInLibrary(d.path);

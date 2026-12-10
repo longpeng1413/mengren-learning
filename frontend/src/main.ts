@@ -1,6 +1,7 @@
 import { S } from './core/state';
-import { $, $$, clamp, esc, fmt, sleep } from './core/dom';
-import { api, bridgeReady, logToFile } from './core/api';
+import { $, $$, clamp, esc, fmt, safeSetHtml, sleep } from './core/dom';
+import { api, rawApi, bridgeReady, logToFile } from './core/api';
+import { hideCtx } from './components/contextMenu';
 import { installEventBridge } from './core/events';
 import { bookMd, md } from './core/markdown';
 import { showConfirm, showPrompt } from './components/modal';
@@ -79,6 +80,7 @@ import {
   sizeAllShots,
   stripTs,
   sumDelete,
+  sumRedo,
   sumUndo,
   systemPrint,
   toggleSummaryEdit,
@@ -147,8 +149,7 @@ import { bindHelp } from './modules/help';
 
 function closeMenus(): void {
   $$('.menu.open').forEach(m => m.classList.remove('open'));
-  const ctx = $('#ctxMenu');
-  if (ctx) ctx.hidden = true;
+  hideCtx();
 }
 
 function releaseMedia(): void {
@@ -364,7 +365,7 @@ function bindGlobal(): void {
       if (segs[i]) {
         seek(segs[i].start, !v.paused);
         S.loopIdx = i;
-        cueEl(i)?.scrollIntoView({ block: 'center' });
+        ensureCueRendered(i)?.scrollIntoView({ block: 'center' });
       }
       return;
     }
@@ -377,7 +378,9 @@ function bindGlobal(): void {
     }
     if (ctrl && (key === 'y' || (key === 'z' && e.shiftKey)) && !inField) {
       e.preventDefault();
-      redo();
+      if (S.undoTarget === 'sum') { if (!sumRedo()) redo(); }
+      else if (S.redo.length) redo();
+      else sumRedo();
       return;
     }
     if (ctrl && key === 'f') { e.preventDefault(); $('#search')?.focus(); return; }
@@ -429,6 +432,8 @@ bindSubtitles({
   followCue,
   showLightbox,
   sumUndo,
+  openSizeMenu,
+  sizeAllShots,
 });
 
 bindSubSearch({
@@ -540,6 +545,7 @@ bindSettings({
 initTaskCenter({
   applyBg,
   openPath,
+  pollBg,
 });
 
 initCommandPalette({
@@ -586,7 +592,8 @@ Object.assign(window as any, {
   TTS,
   TEXT_AREAS,
   BOOK_FILE_RE,
-  api,
+  api: rawApi,
+  safeSetHtml,
   md,
   bookMd,
   fmt,
@@ -607,6 +614,8 @@ Object.assign(window as any, {
   toggleSummaryEdit,
   sumDelete,
   sumUndo,
+  sumRedo,
+  refollowActiveCue,
   renderAiTasks,
   renderDoubaoAccounts,
   renderTeacherSelect,
@@ -727,7 +736,7 @@ Object.defineProperty(window, 'summaryEditing', {
   loadLibrary();
   api('bg_list').then(r => {
     applyBg(r.items, r.paused);
-    if (S.bg.some((x: any) => x.status === 'waiting' || x.status === 'running') && !S.bgPaused) pollBg();
+    if (S.bg.some((x: any) => x.status === 'running') || (S.bg.some((x: any) => x.status === 'waiting') && !S.bgPaused)) pollBg();
   }).catch(() => {});
   api('about').then(a => {
     if (a.bundled) toast('已自动导入软件文件夹里附带的设置（建议删掉旧设置文件）。', { ms: 12000 });

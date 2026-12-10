@@ -78,7 +78,7 @@ export function runSearch(jump: boolean): void {
 
 export function stepHit(delta: number): void {
   if (!S.hits.length) return;
-  if (S.hitPos < 0) S.hitPos = 0;
+  if (S.hitPos < 0) S.hitPos = delta < 0 ? S.hits.length - 1 : 0;
   else S.hitPos = (S.hitPos + delta + S.hits.length) % S.hits.length;
   $$('.cue.current', $('#cues')!).forEach(el => el.classList.remove('current'));
   const targetIdx = S.hits[S.hitPos];
@@ -91,12 +91,20 @@ export function stepHit(delta: number): void {
   $('#searchCount')!.textContent = `${S.hitPos + 1}/${S.hits.length}`;
 }
 
+function canReplaceInSegment(seg: any, findText: string, replaceText: string): boolean {
+  const re = new RegExp(findText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+  const before = seg.text || '';
+  if (!re.test(before)) return false;
+  re.lastIndex = 0;
+  return before.replace(re, () => replaceText) !== before;
+}
+
 function replaceInSegment(seg: any, findText: string, replaceText: string): boolean {
   const re = new RegExp(findText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
   const before = seg.text || '';
   if (!re.test(before)) return false;
   re.lastIndex = 0;
-  const after = before.replace(re, replaceText);
+  const after = before.replace(re, () => replaceText);
   if (after === before) return false;
   seg.text = after;
   bridge?.recordFix(S.doc, seg, before, after, 'manual');
@@ -110,13 +118,12 @@ export function replaceOne(): void {
   if (!findText) return;
   const idx = S.hitPos >= 0 ? S.hits[S.hitPos] : S.hits[0];
   const seg = S.doc.segments?.[idx];
-  if (!seg) return;
-  bridge?.snapshot();
-  const changed = replaceInSegment(seg, findText, replaceText);
-  if (!changed) {
-    toast('当前这一句原文里没有匹配词');
+  if (!seg || !canReplaceInSegment(seg, findText, replaceText)) {
+    toast('当前这一句原文里没有可替换的匹配词');
     return;
   }
+  bridge?.snapshot();
+  replaceInSegment(seg, findText, replaceText);
   bridge?.markDirty();
   bridge?.renderCues();
   toast('已替换 1 处并记入校对记录');
@@ -127,15 +134,19 @@ export function replaceAll(): void {
   const findText = ($<HTMLInputElement>('#search')?.value || '').trim();
   const replaceText = $<HTMLInputElement>('#replaceInput')?.value ?? '';
   if (!findText) return;
+  const hasChange = S.hits.some(idx => {
+    const seg = S.doc.segments?.[idx];
+    return seg && canReplaceInSegment(seg, findText, replaceText);
+  });
+  if (!hasChange) {
+    toast('没有可替换的原文内容');
+    return;
+  }
   bridge?.snapshot();
   let count = 0;
   for (const idx of S.hits) {
     const seg = S.doc.segments?.[idx];
     if (seg && replaceInSegment(seg, findText, replaceText)) count++;
-  }
-  if (!count) {
-    toast('没有可替换的原文内容');
-    return;
   }
   bridge?.markDirty();
   bridge?.renderCues();

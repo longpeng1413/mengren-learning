@@ -2,6 +2,7 @@
 :root {
   --accent: #e8b04a;
   --accent-ink: #1a1408;
+  --accent-fg: #141416;
   --accent-weak: color-mix(in srgb, var(--accent) 16%, transparent);
   --accent-line: color-mix(in srgb, var(--accent) 45%, transparent);
   --cue-size: 17px;
@@ -2120,6 +2121,46 @@ select {
   cursor: pointer;
   outline: 1px solid var(--line);
 }
+.accent-pick input[type=color] {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  padding: 0;
+  border: 1px solid var(--line);
+  background: none;
+  cursor: pointer;
+  overflow: hidden;
+}
+.accent-pick input[type=color]::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+.accent-pick input[type=color]::-webkit-color-swatch {
+  border: 0;
+  border-radius: 50%;
+}
+.toasts[popover] {
+  position: fixed;
+  inset: auto 18px 18px auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+}
+.ctx-menu[popover] {
+  margin: 0;
+  inset: auto;
+}
+.cue-editing-offscreen {
+  position: fixed !important;
+  left: -99999px !important;
+  top: 0 !important;
+  width: 320px !important;
+  height: 1px !important;
+  overflow: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
 .tos {
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -2316,10 +2357,16 @@ select {
   opacity: .45;
   outline: 2px dashed var(--accent);
 }
-body.sum-dragging,
-body.sum-dragging * {
-  cursor: grabbing !important;
-  user-select: none !important;
+body.sum-dragging {
+  user-select: none;
+}
+body.sum-dragging::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  cursor: grabbing;
+  background: transparent;
 }
 .sum-drop-line {
   position: fixed;

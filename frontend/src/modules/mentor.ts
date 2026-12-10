@@ -284,11 +284,6 @@ export async function mentorAsk(q?: string): Promise<void> {
     renderMentorHead();
     box.insertAdjacentHTML('beforeend', '<div class="msg assistant"><div class="bubble md typing">老师正在翻课程资料…</div></div>');
     const bubble = box.lastElementChild!.firstElementChild as HTMLElement;
-    renderer = new StreamMdRenderer(bubble, {
-      renderFn: t => answerHTML(t),
-      onAfterRender: markLabels,
-      scrollBox: box,
-    });
     const r = await api('mentor_ask', { id: mid, cid, question: q });
     M.job = r.job;
     $('#mentorSend')!.textContent = '停止';
@@ -302,7 +297,14 @@ export async function mentorAsk(q?: string): Promise<void> {
       since = job.total;
       if (job.items.length && M.chat && M.chat.id === cid) {
         text += job.items.join('');
-        bubble.classList.remove('typing');
+        if (!renderer) {
+          bubble.classList.remove('typing');
+          renderer = new StreamMdRenderer(bubble, {
+            renderFn: t => answerHTML(t),
+            onAfterRender: markLabels,
+            scrollBox: box,
+          });
+        }
         renderer.update(text);
       }
       if (job.status === 'error') throw new Error(job.error);
@@ -310,7 +312,7 @@ export async function mentorAsk(q?: string): Promise<void> {
       const waitMs = hasRecentPush(3000) ? 1500 : 150;
       await new Promise<void>(res => { wake = res; setTimeout(() => { if (wake === res) { wake = null; res(); } }, waitMs); });
     }
-    renderer.flush();
+    renderer?.flush();
   } catch (e) { fail(e); } finally {
     offItems?.();
     offStat?.();
@@ -411,11 +413,24 @@ export async function openDistill(preset: any = {}): Promise<void> {
   $<HTMLInputElement>('#dsName')!.disabled = !!add;
   const dsNote = $('#dsNote');
   if (dsNote) dsNote.hidden = !!add;
+  let targetTimer: any = null;
   const syncTarget = () => {
-    const v = (S.settings?.obsidian?.vault || '').replace(/[\\/]+$/, '');
-    const nm = ($<HTMLInputElement>('#dsName')?.value || '').trim() || '<老师名>';
+    clearTimeout(targetTimer);
     const el = $('#dsTarget');
-    if (el) el.textContent = v ? `${v}\\04、外部知识转化库\\01、老师分身蒸馏资料\\${nm}` : '';
+    if (!el) return;
+    const nm = ($<HTMLInputElement>('#dsName')?.value || '').trim();
+    if (!nm) { el.textContent = ''; return; }
+    targetTimer = setTimeout(async () => {
+      try {
+        const r = await api('distill_target', { name: nm });
+        if (($<HTMLInputElement>('#dsName')?.value || '').trim() !== nm) return;
+        el.textContent = `结果写到：${r.folder}` + (r.files?.length
+          ? `（那里已经有 ${r.files.length} 份文件。蒸馏完会先备份，再覆盖观点库、课程蒸馏、老师画像这三份，别的文件不动）`
+          : '');
+      } catch (e: any) {
+        el.textContent = e?.message || String(e);
+      }
+    }, 250);
   };
   $<HTMLInputElement>('#dsName')!.oninput = syncTarget;
   syncTarget();

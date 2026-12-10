@@ -12,19 +12,12 @@ export async function rawApi(name: string, body: Record<string, any> = {}): Prom
 }
 
 /**
- * 统一通过 window.api 调用后端，确保测试脚本替换 window.api 时所有模块同步生效。
+ * 统一通过 window.api 调用后端，确保测试脚本替换 window.api 时所有模块同步生效且支持并发异步调用。
  */
-let routingToWindow = false;
-
-export async function api(name: string, body: Record<string, any> = {}): Promise<any> {
+export function api(name: string, body: Record<string, any> = {}): Promise<any> {
   const fn = (window as any).api;
-  if (!routingToWindow && typeof fn === 'function' && fn !== api) {
-    routingToWindow = true;
-    try {
-      return await fn(name, body);
-    } finally {
-      routingToWindow = false;
-    }
+  if (typeof fn === 'function' && fn !== api && fn !== rawApi) {
+    return Promise.resolve(fn(name, body));
   }
   return rawApi(name, body);
 }

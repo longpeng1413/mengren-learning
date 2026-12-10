@@ -6,6 +6,7 @@ import { fail, toast } from './toast';
 export interface TaskCenterDeps {
   applyBg: (items: any[], paused: boolean) => void;
   openPath: (path: string) => void;
+  pollBg: () => void;
 }
 
 let deps: TaskCenterDeps | null = null;
@@ -35,6 +36,7 @@ function ensureDrawer(): HTMLElement {
     try {
       const r = await api(S.bgPaused ? 'bg_resume' : 'bg_pause', {});
       deps?.applyBg(r.items, r.paused);
+      if (!r.paused) deps?.pollBg();
       toast(r.paused ? '已暂停后台整理队列' : '已继续后台整理队列');
     } catch (e) {
       fail(e);
@@ -57,6 +59,17 @@ export function initTaskCenter(d: TaskCenterDeps): void {
   if (btn) {
     btn.onclick = () => toggleTaskCenter();
   }
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && drawerEl && !drawerEl.hidden && !document.querySelector('dialog[open]')) {
+      closeTaskCenter();
+    }
+  });
+  document.addEventListener('pointerdown', e => {
+    if (!drawerEl || drawerEl.hidden) return;
+    const t = e.target as Node | null;
+    if (t && (drawerEl.contains(t) || $('#btnTaskCenter')?.contains(t))) return;
+    closeTaskCenter();
+  });
   renderTaskCenter();
 }
 
@@ -78,7 +91,8 @@ export function toggleTaskCenter(): void {
 
 export function renderTaskCenter(): void {
   const bgActive = S.bg.filter(x => x.status === 'waiting' || x.status === 'running');
-  const liveCount = (S.job ? 1 : 0) + S.detached.size + bgActive.length;
+  const activeJobs = [...S.activeJobs.values()];
+  const liveCount = activeJobs.length + bgActive.length;
   const badge = $('#taskCenterBadge');
   const topBtn = $('#btnTaskCenter');
   if (badge) {
@@ -102,7 +116,6 @@ export function renderTaskCenter(): void {
   const blocks: string[] = [];
 
   // 1. 前台/切走任务
-  const activeJobs = [...S.activeJobs.values()];
   if (activeJobs.length) {
     blocks.push('<div class="td-sec-title">当前即时任务</div>');
     for (const j of activeJobs) {
@@ -140,7 +153,7 @@ export function renderTaskCenter(): void {
         <div class="td-card ${esc(b.status)}">
           <div class="td-row">
             <b>《${esc(b.title)}》</b>
-            <span class="tag ${b.status === 'done' ? 'ok' : b.status === 'failed' ? 'warn' : b.status === 'running' ? 'acc' : ''}">${statusLabel[b.status] || b.status}${b.status === 'running' ? ` ${pct}%` : ''}</span>
+            <span class="tag ${b.status === 'done' ? 'ok' : b.status === 'failed' ? 'warn' : b.status === 'running' ? 'acc' : ''}">${statusLabel[b.status] || esc(b.status)}${b.status === 'running' ? ` ${pct}%` : ''}</span>
           </div>
           ${b.message ? `<div class="td-msg">${esc(b.message)}</div>` : ''}
           ${b.error ? `<div class="td-err">${esc(b.error)}</div>` : ''}
@@ -163,6 +176,7 @@ export function renderTaskCenter(): void {
   body.querySelectorAll<HTMLButtonElement>('[data-td-cancel-job]').forEach(btn => {
     btn.onclick = async () => {
       try {
+        S.cancelPipeline = true;
         await api('cancel', { id: btn.dataset.tdCancelJob });
       } catch (e) {
         fail(e);

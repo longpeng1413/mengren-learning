@@ -1110,8 +1110,8 @@
     let document2 = window2.document;
     const originalDocument = document2;
     const currentScript = originalDocument.currentScript;
-    const HTMLTemplateElement = window2.HTMLTemplateElement, Node = window2.Node, Element = window2.Element, NodeFilter = window2.NodeFilter, DOMParser = window2.DOMParser, MutationObserver = window2.MutationObserver, trustedTypes = window2.trustedTypes;
-    const ElementPrototype = Element.prototype;
+    const HTMLTemplateElement = window2.HTMLTemplateElement, Node = window2.Node, Element2 = window2.Element, NodeFilter = window2.NodeFilter, DOMParser = window2.DOMParser, MutationObserver = window2.MutationObserver, trustedTypes = window2.trustedTypes;
+    const ElementPrototype = Element2.prototype;
     const remove = lookupGetter(ElementPrototype, "remove");
     const removeChild = lookupGetter(ElementPrototype, "removeChild");
     const removeAttributeNode = lookupGetter(ElementPrototype, "removeAttributeNode");
@@ -2389,6 +2389,7 @@
     ],
     FORBID_TAGS: ["script", "iframe", "object", "embed", "style"],
     FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus", "onblur"],
+    ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|file):|data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml);|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i,
     ALLOW_DATA_ATTR: true
   };
   function sanitizeHtml(html3) {
@@ -2412,16 +2413,10 @@
     if (!d || !d.ok) throw new Error(d && d.error || "出错了");
     return d;
   }
-  var routingToWindow = false;
-  async function api(name, body = {}) {
+  function api(name, body = {}) {
     const fn = window.api;
-    if (!routingToWindow && typeof fn === "function" && fn !== api) {
-      routingToWindow = true;
-      try {
-        return await fn(name, body);
-      } finally {
-        routingToWindow = false;
-      }
+    if (typeof fn === "function" && fn !== api && fn !== rawApi) {
+      return Promise.resolve(fn(name, body));
     }
     return rawApi(name, body);
   }
@@ -2438,6 +2433,46 @@
       }
     } catch (_) {
     }
+  }
+
+  // src/components/contextMenu.ts
+  function mountMenuTopLayer(m) {
+    const anyEl = m;
+    if (typeof anyEl.showPopover === "function") {
+      if (!m.hasAttribute("popover")) m.setAttribute("popover", "manual");
+      try {
+        if (m.matches(":popover-open")) anyEl.hidePopover();
+        anyEl.showPopover();
+        return;
+      } catch (_) {
+      }
+    }
+    const dlgs = document.querySelectorAll("dialog[open]");
+    const target = dlgs.length ? dlgs[dlgs.length - 1] : document.body;
+    if (m.parentElement !== target) target.appendChild(m);
+  }
+  function hideCtx() {
+    const m = $("#ctxMenu");
+    if (!m) return;
+    m.hidden = true;
+    const anyEl = m;
+    if (typeof anyEl.hidePopover === "function") {
+      try {
+        if (m.matches(":popover-open")) anyEl.hidePopover();
+      } catch (_) {
+      }
+    }
+  }
+  function showCtx(x, y, html3, bindings) {
+    const m = $("#ctxMenu");
+    if (!m) return;
+    safeSetHtml(m, html3);
+    m.hidden = false;
+    mountMenuTopLayer(m);
+    const r = m.getBoundingClientRect();
+    m.style.left = Math.max(4, Math.min(x, window.innerWidth - r.width - 8)) + "px";
+    m.style.top = Math.max(4, Math.min(y, window.innerHeight - r.height - 8)) + "px";
+    if (bindings) bindings(m);
   }
 
   // src/core/events.ts
@@ -5047,25 +5082,59 @@ ${text2}</tr>
   }
 
   // src/components/toast.ts
+  function topDialogHost() {
+    const dlgs = document.querySelectorAll("dialog[open]");
+    return dlgs.length ? dlgs[dlgs.length - 1] : document.body;
+  }
+  function showTopLayer(el) {
+    const anyEl = el;
+    if (typeof anyEl.showPopover === "function") {
+      if (!el.hasAttribute("popover")) el.setAttribute("popover", "manual");
+      try {
+        if (el.matches(":popover-open")) anyEl.hidePopover();
+        anyEl.showPopover();
+        return;
+      } catch (_) {
+      }
+    }
+    const hostParent = topDialogHost();
+    if (el.parentElement !== hostParent) hostParent.appendChild(el);
+  }
+  function hideTopLayer(el) {
+    const anyEl = el;
+    if (typeof anyEl.hidePopover === "function") {
+      try {
+        if (el.matches(":popover-open")) anyEl.hidePopover();
+      } catch (_) {
+      }
+    }
+  }
   function toast(msg, opts = {}) {
     const el = document.createElement("div");
     el.className = "toast" + (opts.error ? " error" : "");
     const span = document.createElement("span");
     span.textContent = msg;
     el.appendChild(span);
+    const host = $("#toasts");
+    const removeToast = () => {
+      el.remove();
+      if (host && !host.children.length) hideTopLayer(host);
+    };
     if (opts.action) {
       const b = document.createElement("button");
       b.className = "btn small";
       b.textContent = opts.action.label;
       b.onclick = () => {
         opts.action.run();
-        el.remove();
+        removeToast();
       };
       el.appendChild(b);
     }
-    const host = $("#toasts");
-    if (host) host.appendChild(el);
-    setTimeout(() => el.remove(), opts.ms || (opts.error ? 8e3 : 3500));
+    if (host) {
+      host.appendChild(el);
+      showTopLayer(host);
+    }
+    setTimeout(removeToast, opts.ms || (opts.error ? 8e3 : 3500));
     return el;
   }
   function fail(e) {
@@ -5141,8 +5210,11 @@ ${text2}</tr>
       { id: "cmd-view-mentor", group: "命令", title: "切换到「老师工作台」", keywords: "mentor teacher 老师 圆桌", run: () => deps.switchView("mentor") }
     ];
     if (S.doc) {
+      const canClip = S.mode === "book" ? (S.doc.chapters || []).some((c) => (c.md || "").trim()) : (S.doc.segments || []).length > 0;
       list2.push({ id: "cmd-save", group: "命令", title: "保存当前文档", sub: "Ctrl+S", keywords: "save 保存", run: () => deps.saveDoc() });
-      list2.push({ id: "cmd-clip", group: "命令", title: "剪藏到 Obsidian", sub: S.doc.title || "", keywords: "clip obsidian 剪藏", run: () => deps.doClip() });
+      if (canClip) {
+        list2.push({ id: "cmd-clip", group: "命令", title: "剪藏到 Obsidian", sub: S.doc.title || "", keywords: "clip obsidian 剪藏", run: () => deps.doClip() });
+      }
       if (S.mode !== "book") {
         list2.push({ id: "cmd-pipeline", group: "命令", title: "一键整理当前课程", sub: S.doc.title || "", keywords: "pipeline 整理", run: () => deps.openPipeline() });
       }
@@ -5257,6 +5329,7 @@ ${text2}</tr>
       try {
         const r = await api(S.bgPaused ? "bg_resume" : "bg_pause", {});
         deps2?.applyBg(r.items, r.paused);
+        if (!r.paused) deps2?.pollBg();
         toast(r.paused ? "已暂停后台整理队列" : "已继续后台整理队列");
       } catch (e) {
         fail(e);
@@ -5278,6 +5351,17 @@ ${text2}</tr>
     if (btn) {
       btn.onclick = () => toggleTaskCenter();
     }
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && drawerEl && !drawerEl.hidden && !document.querySelector("dialog[open]")) {
+        closeTaskCenter();
+      }
+    });
+    document.addEventListener("pointerdown", (e) => {
+      if (!drawerEl || drawerEl.hidden) return;
+      const t = e.target;
+      if (t && (drawerEl.contains(t) || $("#btnTaskCenter")?.contains(t))) return;
+      closeTaskCenter();
+    });
     renderTaskCenter();
   }
   function openTaskCenter() {
@@ -5295,7 +5379,8 @@ ${text2}</tr>
   }
   function renderTaskCenter() {
     const bgActive = S.bg.filter((x) => x.status === "waiting" || x.status === "running");
-    const liveCount = (S.job ? 1 : 0) + S.detached.size + bgActive.length;
+    const activeJobs = [...S.activeJobs.values()];
+    const liveCount = activeJobs.length + bgActive.length;
     const badge = $("#taskCenterBadge");
     const topBtn = $("#btnTaskCenter");
     if (badge) {
@@ -5314,7 +5399,6 @@ ${text2}</tr>
     pauseBtn.className = "btn small " + (S.bgPaused ? "primary" : "");
     clearBtn.hidden = !S.bg.some((x) => x.status !== "waiting" && x.status !== "running");
     const blocks = [];
-    const activeJobs = [...S.activeJobs.values()];
     if (activeJobs.length) {
       blocks.push('<div class="td-sec-title">当前即时任务</div>');
       for (const j of activeJobs) {
@@ -5350,7 +5434,7 @@ ${text2}</tr>
         <div class="td-card ${esc(b.status)}">
           <div class="td-row">
             <b>《${esc(b.title)}》</b>
-            <span class="tag ${b.status === "done" ? "ok" : b.status === "failed" ? "warn" : b.status === "running" ? "acc" : ""}">${statusLabel[b.status] || b.status}${b.status === "running" ? ` ${pct}%` : ""}</span>
+            <span class="tag ${b.status === "done" ? "ok" : b.status === "failed" ? "warn" : b.status === "running" ? "acc" : ""}">${statusLabel[b.status] || esc(b.status)}${b.status === "running" ? ` ${pct}%` : ""}</span>
           </div>
           ${b.message ? `<div class="td-msg">${esc(b.message)}</div>` : ""}
           ${b.error ? `<div class="td-err">${esc(b.error)}</div>` : ""}
@@ -5371,6 +5455,7 @@ ${text2}</tr>
     body.querySelectorAll("[data-td-cancel-job]").forEach((btn) => {
       btn.onclick = async () => {
         try {
+          S.cancelPipeline = true;
           await api("cancel", { id: btn.dataset.tdCancelJob });
         } catch (e) {
           fail(e);
@@ -5583,22 +5668,45 @@ ${text2}</tr>
       savePrefs();
     };
   }
-  function applyLook() {
-    const s = S.settings || {};
+  function applyAccentVars(accent) {
     const r = document.documentElement;
-    r.dataset.theme = s.theme || "dark";
-    const accent = s.accent || "#e8b04a";
-    r.style.setProperty("--accent", accent);
-    const m = accent.match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);
+    const val = accent || "#e8b04a";
+    r.style.setProperty("--accent", val);
+    const m = val.match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);
     if (m) {
       const [R2, G, B] = [1, 2, 3].map((i) => parseInt(m[i], 16));
       r.style.setProperty("--accent-weak", `rgba(${R2},${G},${B},.14)`);
       r.style.setProperty("--accent-line", `rgba(${R2},${G},${B},.42)`);
-      r.style.setProperty("--accent-fg", (0.299 * R2 + 0.587 * G + 0.114 * B) / 255 > 0.6 ? "#141416" : "#ffffff");
+      const fg = (0.299 * R2 + 0.587 * G + 0.114 * B) / 255 > 0.6 ? "#141416" : "#ffffff";
+      r.style.setProperty("--accent-fg", fg);
+      r.style.setProperty("--accent-ink", fg);
     }
+  }
+  function applyLook(override) {
+    const s = S.settings || {};
+    const theme = override?.theme || s.theme || "dark";
+    const accent = override?.accent || s.accent || "#e8b04a";
+    document.documentElement.dataset.theme = theme;
+    applyAccentVars(accent);
     const txTheme = $("#txTheme");
-    if (txTheme) txTheme.value = s.theme || "dark";
+    if (txTheme) txTheme.value = theme;
     applyLayout();
+  }
+  function renderThemePickers(curTheme, curAccent) {
+    const th = curTheme || S.settings?.theme || "dark";
+    const ac = curAccent || S.settings?.accent || "#e8b04a";
+    const themePick = $("#themePick");
+    if (themePick) {
+      themePick.innerHTML = THEMES.map(
+        (t) => `<button type="button" class="theme-chip${th === t.id ? " active" : ""}" data-theme="${t.id}" data-th="${t.id}" style="background:${t.bg};color:${t.fg}">${t.name}</button>`
+      ).join("");
+    }
+    const accentPick = $("#accentPick");
+    if (accentPick) {
+      accentPick.innerHTML = ACCENTS.map(
+        (c) => `<button type="button" class="accent-dot${ac.toLowerCase() === c.toLowerCase() ? " active" : ""}" data-accent="${c}" data-ac="${c}" style="background:${c}"></button>`
+      ).join("") + `<input type="color" id="accentCustom" value="${esc(ac)}" title="自己选颜色">`;
+    }
   }
   function taskAi(task) {
     const s = S.settings || {};
@@ -5743,14 +5851,7 @@ ${text2}</tr>
   function populateThemeSelects() {
     const txTheme = $("#txTheme");
     if (txTheme) txTheme.innerHTML = THEMES.map((t) => `<option value="${t.id}">${t.name}</option>`).join("");
-    const themePick = $("#themePick");
-    if (themePick) {
-      themePick.innerHTML = THEMES.map((t) => `<button type="button" class="theme-chip" data-th="${t.id}" style="background:${t.bg};color:${t.fg}">${t.name}</button>`).join("");
-    }
-    const accentPick = $("#accentPick");
-    if (accentPick) {
-      accentPick.innerHTML = ACCENTS.map((c) => `<button type="button" class="accent-dot" data-ac="${c}" style="background:${c}"></button>`).join("") + '<input type="color" id="accentCustom" title="自己选颜色">';
-    }
+    renderThemePickers();
   }
   function initThemeAndLayoutUi() {
     populateThemeSelects();
@@ -5882,18 +5983,6 @@ ${text2}</tr>
       S.settings.print_ts_subs = e.target.checked;
       savePrefs();
     };
-  }
-
-  // src/components/contextMenu.ts
-  function showCtx(x, y, html3, bindings) {
-    const m = $("#ctxMenu");
-    if (!m) return;
-    safeSetHtml(m, html3);
-    m.hidden = false;
-    const r = m.getBoundingClientRect();
-    m.style.left = Math.max(4, Math.min(x, window.innerWidth - r.width - 8)) + "px";
-    m.style.top = Math.max(4, Math.min(y, window.innerHeight - r.height - 8)) + "px";
-    if (bindings) bindings(m);
   }
 
   // src/modules/jobs.ts
@@ -6981,6 +7070,7 @@ ${text2}</tr>
         SE.panY = 0;
       }
       applyStageTransform();
+      seRender();
       seInfo(SE.zoom === 1 ? "" : `缩放 ${Math.round(SE.zoom * 100)}%（双指/滚轮缩放，中键或空格拖拽平移）`);
     }, { passive: false });
     $("#seBar").addEventListener("click", (e) => {
@@ -7010,7 +7100,7 @@ ${text2}</tr>
     stage.addEventListener("contextmenu", (e) => e.preventDefault());
     stage.addEventListener("pointerdown", (e) => {
       if (!SE.img || e.target === ta) return;
-      if (e.button === 1 || e.button === 0 && spaceDown && SE.zoom > 1) {
+      if (e.button === 1 || e.button === 0 && spaceDown && SE.zoom !== 1) {
         e.preventDefault();
         try {
           stage.setPointerCapture(e.pointerId);
@@ -7120,19 +7210,19 @@ ${text2}</tr>
       if (d.kind === "textdrag") {
         const dx = p[0] - d.p0[0];
         const dy = p[1] - d.p0[1];
-        if (!d.moved && Math.hypot(dx, dy) * SE.scale < 3) return;
+        if (!d.moved && Math.hypot(dx, dy) * SE.scale * SE.zoom < 3) return;
         d.moved = true;
         Object.assign(SE.items[d.i], { x: +(d.start[0] + dx).toFixed(1), y: +(d.start[1] + dy).toFixed(1) });
       } else if (d.kind === "shapedrag") {
         const dx = p[0] - d.p0[0];
         const dy = p[1] - d.p0[1];
-        if (!d.moved && Math.hypot(dx, dy) * SE.scale < 3) return;
+        if (!d.moved && Math.hypot(dx, dy) * SE.scale * SE.zoom < 3) return;
         d.moved = true;
         SE.items[d.i].p = d.origP.map(([ox, oy]) => [+(ox + dx).toFixed(1), +(oy + dy).toFixed(1)]);
       } else if (d.kind === "stroke") {
         const pts = d.item.p;
         const last = pts[pts.length - 1];
-        if (Math.hypot(p[0] - last[0], p[1] - last[1]) * SE.scale < 1.5) return;
+        if (Math.hypot(p[0] - last[0], p[1] - last[1]) * SE.scale * SE.zoom < 1.5) return;
         if (d.item.k === "erase") seEraseTexts(last, p, d.item.w);
         pts.push(p);
       } else if (d.kind === "shape") {
@@ -7161,7 +7251,7 @@ ${text2}</tr>
         SE.items.push(d.item);
       } else if (d.kind === "shape") {
         const [a, b] = d.item.p;
-        if (Math.hypot(b[0] - a[0], b[1] - a[1]) * SE.scale >= 3) {
+        if (Math.hypot(b[0] - a[0], b[1] - a[1]) * SE.scale * SE.zoom >= 3) {
           seCommit(d.snap);
           SE.items.push(d.item);
         }
@@ -8074,9 +8164,13 @@ ${text2}</tr>
     cueSlotIndex = /* @__PURE__ */ new Map();
     cueDomMap = /* @__PURE__ */ new Map();
     shotPool = /* @__PURE__ */ new Map();
+    cueHeightCache = /* @__PURE__ */ new Map();
+    shotHeightCache = /* @__PURE__ */ new Map();
+    lastDocPath = "";
     mountedRange = [0, -1];
     isVirtual = false;
     rafPending = false;
+    programScrollUntil = 0;
     ro = null;
     onScrollBound;
     constructor(box, cb) {
@@ -8084,6 +8178,7 @@ ${text2}</tr>
       this.cb = cb;
       this.onScrollBound = () => {
         if (!this.isVirtual || this.rafPending) return;
+        if (performance.now() < this.programScrollUntil) return;
         this.rafPending = true;
         requestAnimationFrame(() => {
           this.rafPending = false;
@@ -8094,19 +8189,37 @@ ${text2}</tr>
       if (typeof ResizeObserver !== "undefined") {
         this.ro = new ResizeObserver((entries2) => {
           let changed = false;
+          let deltaAbove = 0;
+          const viewTop = this.box.scrollTop;
           for (const entry of entries2) {
             const el = entry.target;
+            if (el.classList.contains("cue-editing-offscreen")) continue;
             const slotIdx = +(el.dataset.vslot ?? -1);
             if (slotIdx < 0 || slotIdx >= this.heights.length) continue;
             const h = Math.max(24, Math.ceil(el.getBoundingClientRect().height));
-            if (Math.abs(h - this.heights[slotIdx]) > 1) {
+            const oldH = this.heights[slotIdx];
+            if (Math.abs(h - oldH) > 1) {
+              if (this.offsets[slotIdx] + oldH <= viewTop + 1) {
+                deltaAbove += h - oldH;
+              }
               this.heights[slotIdx] = h;
+              const slot = this.slots[slotIdx];
+              if (slot) {
+                if (slot.kind === "cue") this.cueHeightCache.set(slot.cueIdx, h);
+                else if (slot.shot) this.shotHeightCache.set(this.shotKey(slot.shot), h);
+              }
               changed = true;
             }
           }
           if (changed && this.isVirtual) {
             this.rebuildOffsets();
             this.updateSpacers();
+            if (deltaAbove !== 0) {
+              const behavior = this.box.style.scrollBehavior;
+              this.box.style.scrollBehavior = "auto";
+              this.box.scrollTop = Math.max(0, this.box.scrollTop + deltaAbove);
+              this.box.style.scrollBehavior = behavior;
+            }
           }
         });
       }
@@ -8134,15 +8247,24 @@ ${text2}</tr>
     }
     renderAll(preserveShots = []) {
       const segs = S.doc && S.doc.segments || [];
+      const curPath = S.path || "";
+      const sameDoc = curPath === this.lastDocPath && segs.length > 0;
+      this.lastDocPath = curPath;
       this.ro?.disconnect();
       this.cueDomMap.clear();
       this.cueSlotIndex.clear();
       this.mountedRange = [0, -1];
-      const oldShots = preserveShots.length ? preserveShots : [...this.box.querySelectorAll(".sub-shot")];
-      for (const el of oldShots) {
-        el.remove();
-        const key = el.dataset.key;
-        if (key && !this.shotPool.has(key)) this.shotPool.set(key, el);
+      if (!sameDoc) {
+        this.shotPool.clear();
+        this.cueHeightCache.clear();
+        this.shotHeightCache.clear();
+      } else {
+        const oldShots = preserveShots.length ? preserveShots : [...this.box.querySelectorAll(".sub-shot")];
+        for (const el of oldShots) {
+          el.remove();
+          const key = el.dataset.key;
+          if (key && !this.shotPool.has(key)) this.shotPool.set(key, el);
+        }
       }
       if (!segs.length) {
         this.isVirtual = false;
@@ -8213,14 +8335,18 @@ ${text2}</tr>
     }
     ensureRendered(cueIndex) {
       const existing = this.cueEl(cueIndex);
-      if (existing) return existing;
-      if (!this.isVirtual) return null;
+      if (existing && !existing.classList.contains("cue-editing-offscreen")) return existing;
+      if (!this.isVirtual) return existing || null;
       const slotIdx = this.cueSlotIndex.get(cueIndex);
       if (slotIdx == null) return null;
       const targetTop = this.offsets[slotIdx] || 0;
       const viewH = this.box.clientHeight || 600;
-      this.box.scrollTop = Math.max(0, targetTop - viewH * 0.35);
+      const behavior = this.box.style.scrollBehavior;
+      this.box.style.scrollBehavior = "auto";
+      this.programScrollUntil = performance.now() + 120;
       this.renderWindow(true, slotIdx);
+      this.box.scrollTop = Math.max(0, targetTop - viewH * 0.35);
+      this.box.style.scrollBehavior = behavior;
       return this.cueEl(cueIndex);
     }
     scrollToCue(cueIndex, block2 = "center") {
@@ -8243,7 +8369,11 @@ ${text2}</tr>
         if (tr && document.activeElement !== tr) highlight(tr, seg.tr || "", q);
       }
     }
+    shotKey(x) {
+      return `${S.path}|${x.t}|${x.crop ? x.crop.join(",") : ""}|${window.marksKey ? window.marksKey(x.marks) : ""}`;
+    }
     buildSlots(segs) {
+      this.cueSlotIndex.clear();
       const slots = [];
       const shots = S.doc && S.doc.sub_shots || [];
       const grouped = /* @__PURE__ */ new Map();
@@ -8269,7 +8399,7 @@ ${text2}</tr>
         }
       }
       this.slots = slots;
-      this.heights = slots.map((s) => s.kind === "shot" ? EST_SHOT_H : EST_CUE_H);
+      this.heights = slots.map((s) => s.kind === "shot" ? this.shotHeightCache.get(this.shotKey(s.shot)) ?? EST_SHOT_H : this.cueHeightCache.get(s.cueIdx) ?? EST_CUE_H);
       this.rebuildOffsets();
     }
     rebuildOffsets() {
@@ -8303,48 +8433,66 @@ ${text2}</tr>
       if (!total) return;
       const top = this.box.scrollTop;
       const viewH = this.box.clientHeight || 600;
-      let start = Math.max(0, this.slotAtY(top) - OVERSCAN);
-      let end = Math.min(total - 1, this.slotAtY(top + viewH) + OVERSCAN);
-      if (anchorSlot != null) {
-        start = Math.min(start, Math.max(0, anchorSlot - OVERSCAN));
-        end = Math.max(end, Math.min(total - 1, anchorSlot + OVERSCAN));
-      }
+      let start = anchorSlot != null ? Math.max(0, anchorSlot - OVERSCAN) : Math.max(0, this.slotAtY(top) - OVERSCAN);
+      let end = anchorSlot != null ? Math.min(total - 1, anchorSlot + OVERSCAN) : Math.min(total - 1, this.slotAtY(top + viewH) + OVERSCAN);
       if (!force && start === this.mountedRange[0] && end === this.mountedRange[1]) {
         return;
       }
-      const editingCueEl = S.editing && S.editing.isConnected ? S.editing.closest(".cue") : null;
+      const activeCue = document.activeElement instanceof Element ? document.activeElement.closest(".cue") : null;
+      const editingCueEl = (S.editing && S.editing.isConnected ? S.editing.closest(".cue") : null) || (activeCue && this.contentHost.contains(activeCue) ? activeCue : null);
       const editingIdx = editingCueEl ? +(editingCueEl.dataset.i ?? -1) : -1;
-      if (editingIdx >= 0) {
-        const es = this.cueSlotIndex.get(editingIdx);
-        if (es != null) {
-          if (es < start) start = es;
-          if (es > end) end = es;
-        }
-      }
+      const editingSlot = editingIdx >= 0 ? this.cueSlotIndex.get(editingIdx) : void 0;
       this.mountedRange = [start, end];
       this.ro?.disconnect();
       for (const sh of [...this.contentHost.querySelectorAll(".sub-shot")]) {
         const key = sh.dataset.key;
         if (key && !this.shotPool.has(key)) this.shotPool.set(key, sh);
       }
-      const frag = document.createDocumentFragment();
-      const keepCue = editingCueEl && editingIdx >= 0 ? editingCueEl : null;
+      const keepInHost = !!(editingCueEl && editingCueEl.parentElement === this.contentHost && editingIdx >= 0);
       this.cueDomMap.clear();
-      for (let s = start; s <= end; s++) {
-        const slot = this.slots[s];
-        let el;
-        if (keepCue && slot.kind === "cue" && slot.cueIdx === editingIdx) {
-          el = keepCue;
-          el.dataset.vslot = String(s);
-          this.cueDomMap.set(slot.cueIdx, el);
-        } else {
-          el = this.buildSlotNode(s);
+      if (keepInHost && editingCueEl) {
+        for (const child of [...this.contentHost.children]) {
+          if (child !== editingCueEl) child.remove();
         }
-        frag.appendChild(el);
-        this.ro?.observe(el);
+        if (editingSlot != null && editingSlot >= start && editingSlot <= end) {
+          editingCueEl.classList.remove("cue-editing-offscreen");
+          editingCueEl.dataset.vslot = String(editingSlot);
+          this.cueDomMap.set(editingIdx, editingCueEl);
+          this.ro?.observe(editingCueEl);
+          const beforeFrag = document.createDocumentFragment();
+          for (let s = start; s < editingSlot; s++) {
+            const el = this.buildSlotNode(s);
+            beforeFrag.appendChild(el);
+            this.ro?.observe(el);
+          }
+          const afterFrag = document.createDocumentFragment();
+          for (let s = editingSlot + 1; s <= end; s++) {
+            const el = this.buildSlotNode(s);
+            afterFrag.appendChild(el);
+            this.ro?.observe(el);
+          }
+          this.contentHost.insertBefore(beforeFrag, editingCueEl);
+          this.contentHost.appendChild(afterFrag);
+        } else {
+          editingCueEl.classList.add("cue-editing-offscreen");
+          this.cueDomMap.set(editingIdx, editingCueEl);
+          const frag = document.createDocumentFragment();
+          for (let s = start; s <= end; s++) {
+            const el = this.buildSlotNode(s);
+            frag.appendChild(el);
+            this.ro?.observe(el);
+          }
+          this.contentHost.appendChild(frag);
+        }
+      } else {
+        const frag = document.createDocumentFragment();
+        for (let s = start; s <= end; s++) {
+          const el = this.buildSlotNode(s);
+          frag.appendChild(el);
+          this.ro?.observe(el);
+        }
+        this.contentHost.replaceChildren(frag);
       }
-      this.contentHost.textContent = "";
-      this.contentHost.appendChild(frag);
       this.updateSpacers();
     }
     updateSpacers() {
@@ -8357,7 +8505,7 @@ ${text2}</tr>
       this.bottomSpacer.style.height = bottomH + "px";
     }
     getOrCreateShot(x, k) {
-      const key = `${S.path}|${x.t}|${x.crop ? x.crop.join(",") : ""}|${window.marksKey ? window.marksKey(x.marks) : ""}`;
+      const key = this.shotKey(x);
       let el = this.shotPool.get(key);
       if (el) {
         this.shotPool.delete(key);
@@ -8482,7 +8630,7 @@ ${text2}</tr>
   }
   function stepHit(delta) {
     if (!S.hits.length) return;
-    if (S.hitPos < 0) S.hitPos = 0;
+    if (S.hitPos < 0) S.hitPos = delta < 0 ? S.hits.length - 1 : 0;
     else S.hitPos = (S.hitPos + delta + S.hits.length) % S.hits.length;
     $$(".cue.current", $("#cues")).forEach((el2) => el2.classList.remove("current"));
     const targetIdx = S.hits[S.hitPos];
@@ -8494,12 +8642,19 @@ ${text2}</tr>
     }
     $("#searchCount").textContent = `${S.hitPos + 1}/${S.hits.length}`;
   }
+  function canReplaceInSegment(seg, findText, replaceText) {
+    const re = new RegExp(findText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+    const before = seg.text || "";
+    if (!re.test(before)) return false;
+    re.lastIndex = 0;
+    return before.replace(re, () => replaceText) !== before;
+  }
   function replaceInSegment(seg, findText, replaceText) {
     const re = new RegExp(findText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
     const before = seg.text || "";
     if (!re.test(before)) return false;
     re.lastIndex = 0;
-    const after = before.replace(re, replaceText);
+    const after = before.replace(re, () => replaceText);
     if (after === before) return false;
     seg.text = after;
     bridge2?.recordFix(S.doc, seg, before, after, "manual");
@@ -8512,13 +8667,12 @@ ${text2}</tr>
     if (!findText) return;
     const idx = S.hitPos >= 0 ? S.hits[S.hitPos] : S.hits[0];
     const seg = S.doc.segments?.[idx];
-    if (!seg) return;
-    bridge2?.snapshot();
-    const changed = replaceInSegment(seg, findText, replaceText);
-    if (!changed) {
-      toast("当前这一句原文里没有匹配词");
+    if (!seg || !canReplaceInSegment(seg, findText, replaceText)) {
+      toast("当前这一句原文里没有可替换的匹配词");
       return;
     }
+    bridge2?.snapshot();
+    replaceInSegment(seg, findText, replaceText);
     bridge2?.markDirty();
     bridge2?.renderCues();
     toast("已替换 1 处并记入校对记录");
@@ -8528,15 +8682,19 @@ ${text2}</tr>
     const findText = ($("#search")?.value || "").trim();
     const replaceText = $("#replaceInput")?.value ?? "";
     if (!findText) return;
+    const hasChange = S.hits.some((idx) => {
+      const seg = S.doc.segments?.[idx];
+      return seg && canReplaceInSegment(seg, findText, replaceText);
+    });
+    if (!hasChange) {
+      toast("没有可替换的原文内容");
+      return;
+    }
     bridge2?.snapshot();
     let count = 0;
     for (const idx of S.hits) {
       const seg = S.doc.segments?.[idx];
       if (seg && replaceInSegment(seg, findText, replaceText)) count++;
-    }
-    if (!count) {
-      toast("没有可替换的原文内容");
-      return;
     }
     bridge2?.markDirty();
     bridge2?.renderCues();
@@ -8576,8 +8734,1755 @@ ${text2}</tr>
     if (btnAll) btnAll.onclick = replaceAll;
   }
 
-  // src/modules/summary.ts
+  // src/modules/subtitles.ts
   var bridge3 = null;
+  var vlist = null;
+  var lastCaret = { i: -1, field: "src", pos: null };
+  var ICONS = {
+    split: '<svg viewBox="0 0 24 24"><path d="M4 12h16M12 4v4m0 8v4"/></svg>',
+    merge: '<svg viewBox="0 0 24 24"><path d="M7 4v6a5 5 0 0 0 10 0V4M12 15v5"/></svg>',
+    del: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>'
+  };
+  var cueToolsHTML = () => `<button data-act="split" title="在光标处拆成两句，并从拆开处播放">${ICONS.split}</button><button data-act="merge" title="与下一句合并">${ICONS.merge}</button><button data-act="del" title="删除这一句">${ICONS.del}</button>`;
+  function doubtOf(seg) {
+    const ds = S.doc && S.doc.doubts;
+    return ds && seg ? ds.find((d) => Math.abs(d.t - seg.start) < 0.02) || null : null;
+  }
+  async function frameUrl(t, small = false, crop, marks) {
+    const key = `${S.path}|${t}|${small ? "s" : ""}|${crop ? crop.join(",") : ""}|${marksKey(marks)}`;
+    const cache = S.frameUrls;
+    if (!cache[key]) {
+      cache[key] = api("frame_url", { path: S.path, t, small, crop: crop || null, marks: marks || null }).then((r) => r.url || "").catch(() => {
+        delete cache[key];
+        return "";
+      });
+    }
+    return cache[key];
+  }
+  function setShotProp(x, k, v) {
+    if (v) x[k] = v;
+    else delete x[k];
+    return x;
+  }
+  function createShotElement(x, k) {
+    const tpl = document.createElement("template");
+    tpl.innerHTML = `<div class="sub-shot" data-key="">
+    <img alt="" title="点击看大图">
+    <div class="sub-shot-bar"><a class="tslink" data-t="${x.t}">[${fmt(x.t)}]</a> 截图
+      <span class="grow"></span>
+      <button data-ss="up" title="挪到上一句后面">↑ 上移</button><button data-ss="down" title="挪到下一句后面">↓ 下移</button><button data-ss="edit" title="编辑截图：裁剪、画箭头方框、写字、翻译、复制、保存">✏ 编辑</button><button data-ss="size" title="调整大小">⇲ 大小</button><button data-ss="copy" title="复制这张截图到剪贴板">复制</button><button data-ss="save" title="另存为这张截图">另存为</button><button data-ss="del" title="删掉这张截图">删除</button></div>
+  </div>`;
+    const el = tpl.content.firstElementChild;
+    el.dataset.sk = String(k);
+    el.classList.toggle("sized", !!x.w);
+    el.style.maxWidth = x.w ? `${x.w + 2}px` : "";
+    const img = $("img", el);
+    img.onload = () => bridge3?.refollowActiveCue();
+    img.onerror = () => bridge3?.refollowActiveCue();
+    frameUrl(x.t, false, x.crop, x.marks).then((u) => {
+      if (u && img) img.src = u;
+    }).catch(() => {
+    });
+    return el;
+  }
+  function ensureVList() {
+    const box = $("#cues");
+    if (!box) return null;
+    if (!vlist) {
+      vlist = new CueVirtualList(box, {
+        doubtOf,
+        cueToolsHTML,
+        createShotElement,
+        highlightNodeText: highlightPlainText
+      });
+    }
+    return vlist;
+  }
+  function cueEl(i) {
+    return ensureVList()?.cueEl(i) || null;
+  }
+  function ensureCueRendered(i) {
+    return ensureVList()?.ensureRendered(i) || null;
+  }
+  function updateCueHighlights() {
+    ensureVList()?.updateCueHighlights();
+  }
+  function findIndex(t) {
+    const segs = S.doc ? S.doc.segments : [];
+    let lo = 0, hi = segs.length - 1, ans = -1;
+    while (lo <= hi) {
+      const mid = lo + hi >> 1;
+      if (segs[mid].start <= t + 0.05) {
+        ans = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return ans;
+  }
+  function isEditing() {
+    const el = S.editing;
+    if (el && el.isConnected && document.activeElement === el) return true;
+    S.editing = null;
+    return false;
+  }
+  function cuePlaybackTop() {
+    const v = $("#video");
+    if (!v || v.paused || !S.settings?.follow || isEditing() || Date.now() - S.userScrollAt < 2500) return null;
+    const el = cueEl(S.active) || cueEl(findIndex(v.currentTime || 0));
+    if (!el) return null;
+    const box = $("#cues").getBoundingClientRect();
+    const rect = el.getBoundingClientRect();
+    return rect.bottom > box.top && rect.top < box.bottom ? rect.top : null;
+  }
+  function restoreCuePlayback(top) {
+    const v = $("#video");
+    const box = $("#cues");
+    if (top == null || !v || !box || v.paused || !S.settings?.follow) return;
+    const i = findIndex(v.currentTime || 0);
+    const el = ensureCueRendered(i);
+    if (!el) return;
+    const behavior = box.style.scrollBehavior;
+    box.style.scrollBehavior = "auto";
+    box.scrollTop += el.getBoundingClientRect().top - top;
+    box.style.scrollBehavior = behavior;
+    bridge3?.followCue(i);
+  }
+  function renderCues() {
+    const box = $("#cues");
+    if (!box) return;
+    const playbackTop = cuePlaybackTop();
+    const segs = S.doc ? S.doc.segments : [];
+    const oldShots = [...$$(".sub-shot", box)];
+    ensureVList()?.renderAll(oldShots);
+    S.active = -1;
+    $("#cueCount").textContent = segs.length ? `${segs.length} 句` : "";
+    updateDoubtBtn();
+    bridge3?.runSearch(false);
+    const behavior = box.style.scrollBehavior;
+    if (playbackTop != null) box.style.scrollBehavior = "auto";
+    bridge3?.updateActive(true, playbackTop != null);
+    if (playbackTop != null) {
+      restoreCuePlayback(playbackTop);
+      box.style.scrollBehavior = behavior;
+    }
+    syncUndoButtons();
+  }
+  function placeSubShots(_old, preservePlayback = true) {
+    const playbackTop = preservePlayback ? cuePlaybackTop() : null;
+    ensureVList()?.refreshShotsOnly();
+    if (playbackTop != null) restoreCuePlayback(playbackTop);
+  }
+  function keepCueInPlace(i, fn) {
+    const playbackTop = cuePlaybackTop();
+    if (playbackTop != null) {
+      fn();
+      return;
+    }
+    const box = $("#cues");
+    const a = cueEl(i);
+    const top0 = a ? a.getBoundingClientRect().top : null;
+    const st0 = box.scrollTop;
+    fn();
+    const segs = S.doc.segments;
+    const el = ensureCueRendered(Math.min(i, segs.length - 1));
+    box.style.scrollBehavior = "auto";
+    if (el && top0 != null) box.scrollTop += el.getBoundingClientRect().top - top0;
+    else box.scrollTop = st0;
+    box.style.scrollBehavior = "";
+  }
+  function insertSubShot() {
+    const v = $("#video");
+    if (!S.doc || !v.getAttribute("src")) return;
+    if (!S.info || !S.info.has_video) {
+      toast("这是音频，没有画面可以截");
+      return;
+    }
+    if (!S.doc.segments.length) {
+      toast("还没有字幕，先生成字幕再插截图");
+      return;
+    }
+    v.pause();
+    const t = +v.currentTime.toFixed(2);
+    const i = Math.max(0, findIndex(t));
+    S.doc.sub_shots = S.doc.sub_shots || [];
+    if (S.doc.sub_shots.some((x) => Math.abs(x.t - t) < 0.5)) {
+      toast("这个时间已经插过一张了");
+      return;
+    }
+    snapshot();
+    S.doc.sub_shots.push({ t, at: S.doc.segments[i].start });
+    placeSubShots();
+    markDirty();
+    ensureCueRendered(i);
+    const el = $(`.sub-shot[data-sk="${S.doc.sub_shots.length - 1}"]`);
+    if (el) el.scrollIntoView({ block: "nearest" });
+    toast("截图插在这一句后面了；位置不对可以点图下面的「上移 / 下移」", { ms: 5e3 });
+  }
+  async function moveSubShot(k, act) {
+    const x = (S.doc.sub_shots || [])[k];
+    const segs = S.doc.segments;
+    if (!x) return;
+    if (act === "edit") {
+      const r = await openShotEdit(x.t, x);
+      if (r) {
+        snapshot();
+        setShotProp(x, "crop", r.crop);
+        setShotProp(x, "marks", r.marks);
+        placeSubShots();
+        markDirty();
+        bridge3?.refollowActiveCue();
+      }
+      return;
+    }
+    let focusCue = -1;
+    if (act === "del") {
+      if (!await showConfirm("删掉这张截图？", { okText: "删除", danger: true })) return;
+      snapshot();
+      S.doc.sub_shots.splice(k, 1);
+    } else {
+      const i = findIndex(x.at);
+      const j = act === "up" ? i - 1 : i + 1;
+      if (j < -1 || j >= segs.length) {
+        toast(act === "up" ? "已经在最前面了" : "已经在最后面了");
+        return;
+      }
+      snapshot();
+      x.at = j < 0 ? -1 : segs[j].start;
+      focusCue = Math.max(0, j);
+    }
+    placeSubShots();
+    markDirty();
+    if (act !== "del") ensureCueRendered(focusCue);
+    const el = $(`.sub-shot[data-sk="${k}"]`);
+    if (el && $("#video")?.paused) el.scrollIntoView({ block: "nearest" });
+    else bridge3?.refollowActiveCue();
+  }
+  function doubtIndexes() {
+    if (!S.doc || !(S.doc.doubts || []).length) return [];
+    return S.doc.segments.map((seg, i) => doubtOf(seg) ? i : -1).filter((i) => i >= 0);
+  }
+  function updateDoubtBtn() {
+    const n = doubtIndexes().length;
+    const btn = $("#btnDoubts");
+    btn.hidden = !n;
+    btn.textContent = `存疑 ${n}`;
+  }
+  function playLoop(i) {
+    const seg = S.doc.segments[i];
+    if (!seg) return;
+    $("#optLoop").checked = true;
+    S.loopIdx = i;
+    bridge3?.seek(seg.start, true);
+    const el = ensureCueRendered(i);
+    if (el) {
+      el.scrollIntoView({ block: "center" });
+      S.userScrollAt = Date.now();
+    }
+  }
+  function nextDoubt() {
+    const list2 = doubtIndexes();
+    if (!list2.length) return;
+    const i = list2.find((x) => x > S.active) ?? list2[0];
+    playLoop(i);
+  }
+  function resolveDoubt(i) {
+    const seg = S.doc.segments[i];
+    const d = doubtOf(seg);
+    if (!d) return;
+    snapshot();
+    S.doc.doubts = S.doc.doubts.filter((x) => x !== d);
+    const el = cueEl(i);
+    if (el) {
+      el.classList.remove("doubt");
+      const tag2 = $(".doubt-tag", el);
+      if (tag2) tag2.remove();
+    }
+    updateDoubtBtn();
+    markDirty();
+  }
+  function recordFix(doc, seg, before, after, by) {
+    if (!doc || !seg || !before || before === after) return;
+    const list2 = doc.fixes || (doc.fixes = []);
+    const old = list2.find((f) => Math.abs(f.t - seg.start) < 0.05 && f.after === before);
+    if (old) {
+      old.after = after;
+      if (by === "manual") old.by = "manual";
+    } else {
+      list2.push({ t: seg.start, before, after, by });
+    }
+    if (list2.length > 1500) list2.splice(0, list2.length - 1500);
+  }
+  function snapshot() {
+    pushCueUndo();
+  }
+  function undo() {
+    if (!S.undo.length) return false;
+    const box = $("#cues");
+    const top = box.getBoundingClientRect().top;
+    const first = [...$$(".cue", box)].find((el) => el.getBoundingClientRect().bottom > top);
+    S.redo.push(makeSnapshot());
+    if (S.redo.length > MAX_UNDO) S.redo.shift();
+    applyCueSnapshot(S.undo.pop());
+    syncUndoButtons();
+    keepCueInPlace(first ? +(first.dataset.i || -1) : -1, renderCues);
+    markDirty();
+    toast("已撤销");
+    return true;
+  }
+  function redo() {
+    if (!S.redo.length) return false;
+    const box = $("#cues");
+    const top = box.getBoundingClientRect().top;
+    const first = [...$$(".cue", box)].find((el) => el.getBoundingClientRect().bottom > top);
+    S.undo.push(makeSnapshot());
+    if (S.undo.length > MAX_UNDO) S.undo.shift();
+    applyCueSnapshot(S.redo.pop());
+    syncUndoButtons();
+    keepCueInPlace(first ? +(first.dataset.i || -1) : -1, renderCues);
+    markDirty();
+    toast("已重做");
+    return true;
+  }
+  function caretOffset(el) {
+    const sel = getSelection();
+    if (!sel || !sel.rangeCount || !el.contains(sel.anchorNode)) return null;
+    const r = sel.getRangeAt(0).cloneRange();
+    r.selectNodeContents(el);
+    r.setEnd(sel.anchorNode, sel.anchorOffset);
+    return r.toString().length;
+  }
+  function cueAction(act, i) {
+    const segs = S.doc.segments;
+    const seg = segs[i];
+    if (!seg) return;
+    let split = null;
+    if (act === "split") {
+      const pos = lastCaret.i === i && lastCaret.field === "src" && lastCaret.pos != null ? lastCaret.pos : null;
+      const text2 = seg.text;
+      const at = pos != null && pos > 0 && pos < text2.length ? pos : Math.round(text2.length / 2);
+      snapshot();
+      const mid = +(seg.start + (seg.end - seg.start) * at / Math.max(1, text2.length)).toFixed(2);
+      const part2 = { start: mid, end: seg.end, text: text2.slice(at).trim(), tr: "" };
+      split = { part1: seg, part2, mid, req: { start: seg.start, end: seg.end, before: text2.slice(0, at), after: text2.slice(at), guess: mid } };
+      segs.splice(i + 1, 0, part2);
+      seg.text = text2.slice(0, at).trim();
+      seg.end = mid;
+    } else if (act === "merge") {
+      const next = segs[i + 1];
+      if (!next) {
+        toast("这已经是最后一句了");
+        return;
+      }
+      snapshot();
+      const sep = /[A-Za-z0-9,.!?]$/.test(seg.text) && /^[A-Za-z0-9]/.test(next.text) ? " " : "";
+      seg.text = seg.text + sep + next.text;
+      seg.tr = [seg.tr, next.tr].filter(Boolean).join("");
+      seg.end = next.end;
+      segs.splice(i + 1, 1);
+    } else if (act === "del") {
+      snapshot();
+      segs.splice(i, 1);
+    }
+    keepCueInPlace(i, renderCues);
+    markDirty();
+    if (split) snapSplit(i, split);
+  }
+  async function snapSplit(i, sp) {
+    const v = $("#video");
+    const doc = S.doc;
+    const path = S.path;
+    v.pause();
+    let t = null;
+    try {
+      const r = await Promise.race([
+        api("split_time", { path, lang: doc.lang || "zh", ...sp.req }),
+        new Promise((res) => setTimeout(() => res({}), 15e3))
+      ]);
+      t = r && typeof r.t === "number" ? r.t : null;
+    } catch (_) {
+    }
+    const segs = S.doc === doc ? doc.segments : [];
+    const still = segs[i] === sp.part1 && segs[i + 1] === sp.part2 && sp.part2.start === sp.mid && sp.part1.end === sp.mid;
+    if (!still) return;
+    if (t != null && Math.abs(t - sp.mid) >= 0.05) {
+      sp.part1.end = sp.part2.start = t;
+      keepCueInPlace(i, renderCues);
+      markDirty();
+    }
+    S.userScrollAt = Date.now();
+    bridge3?.seek(sp.part2.start, true);
+  }
+  function markDirty() {
+    if (!S.doc) return;
+    S.dirty = true;
+    updateSaveLabel();
+    clearTimeout(S.saveTimer);
+    S.saveTimer = setTimeout(() => save(), 1200);
+  }
+  function updateSaveLabel() {
+    const b = $("#btnSave");
+    if (!b) return;
+    b.classList.toggle("dirty", S.dirty);
+    b.title = S.dirty ? "有修改还没保存（会自动保存）" : S.lastSaved ? `已保存 ${S.lastSaved}` : "保存（Ctrl+S）";
+    const lbl = $("#saveLabel");
+    if (lbl) lbl.textContent = S.saving ? "保存中…" : S.dirty ? "保存" : S.lastSaved ? "已保存" : "保存";
+  }
+  async function save(quiet = true) {
+    if (!S.doc || !S.path) return;
+    clearTimeout(S.saveTimer);
+    if (S.saving) {
+      await S.saving;
+      if (!S.dirty) return;
+    }
+    const deferClean = !!(S.doc.summary_stale_dismissed && !Array.isArray(S.doc.summary_stale_dismissed_src));
+    if (!deferClean) S.dirty = false;
+    let conflict = false;
+    const run = (async () => {
+      try {
+        const r = await api("save", { path: S.path, doc: S.doc, base_rev: S.rev || 0, force: !!S.forceSave });
+        if (r.conflict) {
+          S.dirty = true;
+          conflict = true;
+          return;
+        }
+        S.rev = r.rev;
+        S.lastSaved = r.updated;
+        S.docStale = !!r.stale;
+        if (Array.isArray(r.summary_stale_dismissed_src)) S.doc.summary_stale_dismissed_src = r.summary_stale_dismissed_src;
+        else delete S.doc.summary_stale_dismissed_src;
+        if (deferClean) S.dirty = false;
+        const staleChanged = "summary_outdated" in r && !!r.summary_outdated !== S.summaryOutdated;
+        if ("summary_outdated" in r) S.summaryOutdated = !!r.summary_outdated;
+        const changesChanged = "summary_changes" in r && r.summary_changes !== S.summaryChanges;
+        if ("summary_changes" in r) S.summaryChanges = r.summary_changes;
+        if (staleChanged || changesChanged) bridge3?.renderSummaryStale();
+        bridge3?.syncLibFromDoc();
+        if (!quiet) toast("已保存");
+      } catch (e) {
+        S.dirty = true;
+        fail(new Error("保存失败：" + e.message));
+      }
+    })();
+    S.saving = run;
+    updateSaveLabel();
+    await run;
+    S.saving = null;
+    updateSaveLabel();
+    if (conflict) await onSaveConflict();
+  }
+  async function onSaveConflict() {
+    if (S.closing) {
+      S.dirty = false;
+      return;
+    }
+    if (S.conflictAsking) return;
+    S.conflictAsking = true;
+    try {
+      const reload = await showConfirm(
+        "这节课刚刚被后台的自动整理更新了（字幕、课程重点等）。\n\n确定：重新打开，看自动整理的结果（你刚才没保存的修改会丢掉）\n取消：保留你现在的版本，覆盖自动整理的结果",
+        { title: "文件已被后台更新", okText: "重新打开", cancelText: "保留我的版本" }
+      );
+      if (reload) {
+        S.dirty = false;
+        clearTimeout(S.saveTimer);
+        await bridge3?.openPath(S.path);
+      } else {
+        S.forceSave = true;
+        try {
+          await save();
+        } finally {
+          S.forceSave = false;
+        }
+      }
+    } finally {
+      S.conflictAsking = false;
+    }
+  }
+  async function flushSave() {
+    await bridge3?.savePosition(true);
+    if (S.dirty) await save();
+    else if (S.saving) await S.saving;
+    return true;
+  }
+  async function useVersion(which) {
+    if (!S.doc) return;
+    if (which === "clear") {
+      if (!S.doc.segments.length) return;
+      if (!await showConfirm("清空这节课的字幕？清空前会自动留一个历史版本，随时能恢复。", { okText: "清空", danger: true })) return;
+      S.doc.versions = S.doc.versions || [];
+      S.doc.versions.unshift({ at: (/* @__PURE__ */ new Date()).toLocaleString("zh-CN", { hour12: false }), count: S.doc.segments.length, segments: S.doc.segments });
+      S.doc.versions = S.doc.versions.slice(0, 5);
+      S.doc.segments = [];
+      S.doc.doubts = [];
+      S.undo = [];
+      S.redo = [];
+      renderCues();
+      markDirty();
+      bridge3?.updateButtons();
+      return;
+    }
+    const idx = +which;
+    const ver = S.doc.versions?.[idx];
+    if (!ver) return;
+    if (!await showConfirm(`恢复到 ${ver.at} 的版本（${ver.count} 句）？现在的字幕会放进历史版本里。`, { okText: "恢复" })) return;
+    const cur = S.doc.segments;
+    S.doc.versions.splice(idx, 1);
+    if (cur.length) S.doc.versions.unshift({ at: (/* @__PURE__ */ new Date()).toLocaleString("zh-CN", { hour12: false }), count: cur.length, segments: cur });
+    S.doc.versions = S.doc.versions.slice(0, 5);
+    S.doc.segments = ver.segments;
+    S.undo = [];
+    S.redo = [];
+    renderCues();
+    markDirty();
+    bridge3?.updateButtons();
+  }
+  function bindSubtitles(b) {
+    bridge3 = b;
+    const cues = $("#cues");
+    if (!cues) return;
+    cues.addEventListener("wheel", () => {
+      S.userScrollAt = Date.now();
+    }, { passive: true });
+    cues.addEventListener("pointerdown", () => {
+      S.userScrollAt = Date.now();
+    });
+    cues.addEventListener("click", (e) => {
+      const target = e.target;
+      const ss = target.closest("[data-ss]");
+      if (ss) {
+        const k = +(ss.closest(".sub-shot")?.dataset.sk ?? -1);
+        const x = S.doc?.sub_shots?.[k];
+        if (!x) return;
+        if (ss.dataset.ss === "copy" || ss.dataset.ss === "save") {
+          api(ss.dataset.ss === "copy" ? "shot_copy" : "shot_save", {
+            path: S.path,
+            t: x.t,
+            crop: x.crop || null,
+            marks: x.marks || null,
+            name: `${S.doc.title}_${fmt(x.t).replace(/:/g, "-")}`
+          }).then((r) => toast(ss.dataset.ss === "copy" ? "已复制到剪贴板" : r.path ? "已保存：" + r.path : "")).catch(fail);
+          return;
+        }
+        if (ss.dataset.ss === "size") {
+          e.stopPropagation();
+          const shotEl = ss.closest(".sub-shot");
+          const imgEl = shotEl?.querySelector("img");
+          bridge3?.openSizeMenu(ss, {
+            w: x.w || null,
+            cur: imgEl ? imgEl.clientWidth : 480,
+            set: (v) => {
+              setShotProp(x, "w", v);
+              if (shotEl) {
+                shotEl.style.maxWidth = v ? `${v + 2}px` : "";
+                shotEl.classList.toggle("sized", !!v);
+              }
+            },
+            all: (w) => bridge3?.sizeAllShots(w)
+          });
+          return;
+        }
+        moveSubShot(k, ss.dataset.ss);
+        return;
+      }
+      const simg = target.closest(".sub-shot img");
+      if (simg?.src) {
+        bridge3?.showLightbox(simg.src);
+        return;
+      }
+      const ts = target.closest(".ts, .tslink");
+      if (ts) {
+        const t = ts.dataset.t != null ? +ts.dataset.t : S.doc.segments[+(ts.closest(".cue")?.dataset.i ?? -1)]?.start;
+        if (t != null) bridge3?.seek(t, true);
+        return;
+      }
+      const db = target.closest("[data-doubt]");
+      if (db) {
+        const i = +(db.closest(".cue")?.dataset.i ?? -1);
+        if (db.dataset.doubt === "play") playLoop(i);
+        else resolveDoubt(i);
+        return;
+      }
+      const act = target.closest("[data-act]");
+      if (act) {
+        const i = +(act.closest(".cue")?.dataset.i ?? -1);
+        cueAction(act.dataset.act, i);
+        return;
+      }
+      const cue = target.closest(".cue");
+      if (cue && !target.closest(".cue-tools, [data-act], [data-doubt], [data-ss]") && !(getSelection()?.toString() || "")) {
+        const i = +(cue.dataset.i ?? -1);
+        const seg = S.doc?.segments?.[i];
+        if (seg) bridge3?.seek(seg.start, true);
+      }
+    });
+    cues.addEventListener("focusin", (e) => {
+      const el = e.target.closest(".src, .tr");
+      if (!el) return;
+      S.editing = el;
+      const i = +(el.closest(".cue")?.dataset.i ?? -1);
+      const seg = S.doc?.segments?.[i];
+      if (seg) {
+        const raw = el.classList.contains("src") ? seg.text : seg.tr || "";
+        if (el.querySelector("mark")) el.textContent = raw;
+        el.dataset.before = raw;
+      }
+      el.dataset.snap = "0";
+    });
+    cues.addEventListener("focusout", (e) => {
+      const el = e.target.closest(".src, .tr");
+      if (el) {
+        if (el.classList.contains("src") && el.dataset.before !== void 0) {
+          const i = +(el.closest(".cue")?.dataset.i ?? -1);
+          recordFix(S.doc, S.doc?.segments?.[i], el.dataset.before, el.textContent || "", "manual");
+          delete el.dataset.before;
+        }
+        if (S.searchQuery) {
+          const i = +(el.closest(".cue")?.dataset.i ?? -1);
+          const seg = S.doc?.segments?.[i];
+          if (seg) highlightPlainText(el, el.classList.contains("src") ? seg.text : seg.tr || "", S.searchQuery);
+        }
+      }
+      if (S.editing === el) S.editing = null;
+    });
+    cues.addEventListener("input", (e) => {
+      const el = e.target.closest(".src, .tr");
+      if (!el) return;
+      if (el.dataset.snap !== "1") {
+        snapshot();
+        el.dataset.snap = "1";
+      }
+      const i = +(el.closest(".cue")?.dataset.i ?? -1);
+      const seg = S.doc?.segments?.[i];
+      if (!seg) return;
+      if (el.classList.contains("src")) seg.text = el.textContent || "";
+      else seg.tr = el.textContent || "";
+      markDirty();
+    });
+    cues.addEventListener("keyup", (e) => {
+      const el = e.target.closest(".src, .tr");
+      if (el) lastCaret = { i: +(el.closest(".cue")?.dataset.i ?? -1), field: el.classList.contains("src") ? "src" : "tr", pos: caretOffset(el) };
+    });
+    cues.addEventListener("mouseup", (e) => {
+      const el = e.target.closest(".src, .tr");
+      if (el) lastCaret = { i: +(el.closest(".cue")?.dataset.i ?? -1), field: el.classList.contains("src") ? "src" : "tr", pos: caretOffset(el) };
+    });
+    $("#btnUndo").onclick = () => undo();
+    const btnRedo = $("#btnRedo");
+    if (btnRedo) btnRedo.onclick = () => redo();
+    $("#btnDoubts").onclick = nextDoubt;
+    $("#btnSubShot").onclick = () => {
+      if (!S.job) insertSubShot();
+    };
+    $("#optReviewed").onchange = (e) => {
+      if (S.doc) {
+        S.doc.reviewed = e.target.checked;
+        markDirty();
+      }
+    };
+  }
+
+  // src/modules/player.ts
+  var bridge4 = null;
+  var posAt = 0;
+  var cueFollowFrame = 0;
+  var lastOverlayKey = "";
+  function resetOverlayCache() {
+    lastOverlayKey = "";
+  }
+  function savePosition(force = false) {
+    const v = $("#video");
+    if (!v || !S.path || S.resumePending || !v.getAttribute("src") || !isFinite(v.duration) || !v.duration) {
+      return Promise.resolve();
+    }
+    const now = Date.now();
+    if (!force && now - posAt < 5e3) return Promise.resolve();
+    posAt = now;
+    const t = v.currentTime > v.duration - 3 ? 0 : v.currentTime;
+    bridge4?.patchLibDomOnly(S.path, { pos: t, duration: v.duration });
+    return api("position", { path: S.path, t, d: v.duration }).catch(() => {
+    });
+  }
+  function setupPlayer(d) {
+    const v = $("#video");
+    const audio = !d.info.has_video;
+    $("#playerWrap").classList.toggle("audio", audio);
+    $("#audioCover").hidden = !audio;
+    $("#audioName").textContent = d.doc.title;
+    S.srcSeq = (S.srcSeq || 0) + 1;
+    v.removeAttribute("src");
+    v.load();
+    resetOverlayCache();
+    applyLayout();
+    if (d.src) setSource(d.src);
+  }
+  function setSource(src) {
+    const v = $("#video");
+    const seq = S.srcSeq = (S.srcSeq || 0) + 1;
+    const path = S.path;
+    S.resumePending = S.resumeAt > 3;
+    v.src = src;
+    v.playbackRate = +($("#speed")?.value || 1);
+    v.addEventListener("loadedmetadata", () => {
+      if (seq !== S.srcSeq || S.path !== path) return;
+      const j = S.jumpTo;
+      if (j && S.path && j.path === S.path.toLowerCase()) {
+        S.jumpTo = null;
+        S.resumePending = false;
+        v.currentTime = Math.min(j.t, Math.max(0, (v.duration || j.t) - 1));
+        v.play().catch(() => {
+        });
+        return;
+      }
+      const t = S.resumeAt;
+      if (S.resumePending && t < (v.duration || 0) - 3) {
+        v.currentTime = t;
+        toast(`从上次的 ${fmt(t)} 继续`, {
+          action: { label: "从头播放", run: () => {
+            v.currentTime = 0;
+            savePosition(true);
+          } },
+          ms: 6e3
+        });
+      }
+      S.resumePending = false;
+    }, { once: true });
+  }
+  var FOLLOW_KEEP = 3;
+  function followCue(i) {
+    const box = $("#cues");
+    if (!box) return;
+    const el = ensureCueRendered(i);
+    if (!el) return;
+    const B = box.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    const below = cueEl(Math.min(i + FOLLOW_KEEP, S.doc.segments.length - 1)) || el;
+    if (r.top >= B.top && r.bottom <= B.bottom && below.getBoundingClientRect().bottom <= B.bottom) return;
+    const top = cueEl(Math.max(0, i - FOLLOW_KEEP + 1)) || el;
+    const preferred = top.getBoundingClientRect().top - B.top - 4;
+    const ensureVisible = r.height <= B.height - 8 ? r.bottom - B.bottom + 4 : r.top - B.top - 4;
+    box.scrollTo({ top: box.scrollTop + Math.max(preferred, ensureVisible), behavior: "smooth" });
+  }
+  function refollowActiveCue() {
+    const v = $("#video");
+    const box = $("#cues");
+    if (!v || !box || v.paused || !S.settings?.follow || isEditing() || Date.now() - S.userScrollAt < 2500 || cueFollowFrame) return;
+    cueFollowFrame = requestAnimationFrame(() => {
+      cueFollowFrame = 0;
+      if (v.paused || !S.settings?.follow || isEditing()) return;
+      const behavior = box.style.scrollBehavior;
+      box.style.scrollBehavior = "auto";
+      updateActive(true);
+      box.style.scrollBehavior = behavior;
+    });
+  }
+  function updateLoopHint() {
+    const on = $("#optLoop")?.checked;
+    const seg = on && S.doc && S.loopIdx != null ? S.doc.segments[S.loopIdx] : null;
+    const text2 = !on ? "" : seg ? `正在循环 ${fmt(seg.start)} 这一句` : "单句循环已打开";
+    const h = $("#loopHint");
+    if (!h) return;
+    if (h.textContent !== text2) h.textContent = text2;
+    h.hidden = !on;
+  }
+  function updateActive(force = false, preservePlayback = false) {
+    if (!S.doc) return;
+    const v = $("#video");
+    const t = v.currentTime || 0;
+    const segs = S.doc.segments || [];
+    let i = findIndex(t);
+    if ($("#optLoop")?.checked && S.loopIdx != null && segs[S.loopIdx] && !v.paused) {
+      const seg = segs[S.loopIdx];
+      if (t >= seg.end - 0.03 || t < seg.start - 0.5) {
+        v.currentTime = seg.start;
+        return;
+      }
+      i = S.loopIdx;
+    }
+    if (i !== S.active || force) {
+      const old = cueEl(S.active);
+      if (old) old.classList.remove("active");
+      S.active = i;
+      const el = cueEl(i) || (!preservePlayback && S.settings?.follow && !v.paused ? ensureCueRendered(i) : null);
+      if (el) {
+        el.classList.add("active");
+        const recentlyScrolled = Date.now() - S.userScrollAt < 2500;
+        if (S.settings?.follow && !isEditing() && !recentlyScrolled && !v.paused && !preservePlayback) {
+          followCue(i);
+        }
+      }
+    }
+    updateLoopHint();
+    if (S.settings?.overlay) {
+      const seg = segs[i];
+      const show = !!(seg && t <= seg.end + 0.6);
+      const srcText = show ? seg.text || "" : "";
+      const trText = show && S.settings.show_tr && seg.tr ? seg.tr : "";
+      const key = `${i}|${show ? 1 : 0}|${srcText}|${trText}`;
+      if (key !== lastOverlayKey) {
+        lastOverlayKey = key;
+        const ov = $("#overlay");
+        ov.textContent = "";
+        if (show) {
+          ov.appendChild(document.createTextNode(srcText));
+          if (trText) {
+            const sp = document.createElement("span");
+            sp.className = "o-tr";
+            sp.textContent = trText;
+            ov.appendChild(sp);
+          }
+        }
+      }
+    } else if (lastOverlayKey) {
+      lastOverlayKey = "";
+      const ov = $("#overlay");
+      if (ov) ov.textContent = "";
+    }
+  }
+  function seek(t, play = false) {
+    const v = $("#video");
+    if (!v || !v.getAttribute("src")) return;
+    v.currentTime = Math.max(0, t + 0.01);
+    if (play) v.play().catch(() => {
+    });
+    setTimeout(() => updateActive(true), 30);
+  }
+  async function openPath(path) {
+    if (S.job && !(S.jobInfo && S.jobInfo.id === S.job && S.jobInfo.detachable)) {
+      toast("这个任务做完前不能切换（只要几十秒），请稍等或点上方的「取消」", { error: true });
+      return;
+    }
+    const seq = S.openSeq = (S.openSeq || 0) + 1;
+    if (S.chatAbort && S.chatAbort.isChat) {
+      try {
+        S.chatAbort.abort();
+      } catch (_) {
+      }
+      S.chatAbort = null;
+    }
+    const BOOK_RE = window.BOOK_FILE_RE;
+    const want = BOOK_RE.test(path) ? "book" : "course";
+    if (S.view !== want) bridge4?.switchView(want);
+    try {
+      await bridge4?.flushSave();
+      if (seq !== S.openSeq) return;
+      const d = await api("open", { path });
+      if (seq !== S.openSeq) return;
+      if (S.job && S.jobInfo && S.jobInfo.path !== d.path) {
+        S.detached.set(S.job, S.jobInfo);
+        if (S.jobInfo.label !== "正在准备播放…") {
+          toast(`《${S.jobInfo.title}》的「${S.jobInfo.label.replace(/[…\s]+$/, "").replace(/中$/, "")}」会在后台接着做，做完会提示你`, { ms: 7e3 });
+        }
+        S.job = null;
+        S.chatAbort = null;
+        bridge4?.updateButtons();
+      }
+      bridge4?.stopTts();
+      if (d.kind === "book") {
+        bridge4?.openBook(d);
+        return;
+      }
+      bridge4?.setMode("media");
+      S.resumeAt = d.position || 0;
+      S.path = d.path;
+      S.doc = d.doc;
+      S.info = d.info;
+      S.undo = [];
+      S.redo = [];
+      S.sumUndo = [];
+      S.sumRedo = [];
+      S.searchQuery = "";
+      S.hits = [];
+      S.hitPos = -1;
+      const searchEl = $("#search");
+      if (searchEl) searchEl.value = "";
+      const searchCnt = $("#searchCount");
+      if (searchCnt) searchCnt.textContent = "";
+      syncUndoButtons();
+      S.active = -1;
+      S.dirty = false;
+      bridge4?.revealInLibrary(d.path);
+      $("#optLoop").checked = false;
+      S.loopIdx = null;
+      updateLoopHint();
+      S.docStale = (bridge4?.libFiles() || []).some((it) => it.stale && it.path.toLowerCase() === d.path.toLowerCase());
+      S.lastSaved = d.doc.updated || null;
+      S.rev = d.doc.rev || 0;
+      S.summaryChanges = d.summary_changes || 0;
+      S.summaryOutdated = !!d.summary_outdated;
+      S.pending = d.pending || [];
+      S.noSummary = !!d.no_summary;
+      S.folderAsr = d.folder_asr || "";
+      $("#btnUndo").disabled = true;
+      $("#empty").hidden = true;
+      $("#stageMain").hidden = false;
+      $("#fileTitle").textContent = d.doc.title;
+      $("#fileTitle").title = d.path;
+      document.title = `${d.doc.title} - 猛人学习`;
+      if (bridge4?.isSummaryEditing()) bridge4.toggleSummaryEdit(false);
+      setupPlayer(d);
+      bridge4?.renderTeacherSelect();
+      renderCues();
+      bridge4?.renderSummary();
+      bridge4?.renderChat();
+      bridge4?.updateButtons();
+      updateSaveLabel();
+      $("#optReviewed").checked = !!S.doc.reviewed;
+      bridge4?.renderLibrary();
+      bridge4?.busyNotice(d);
+      if (d.convert_job) {
+        bridge4?.runJob(d.convert_job, "正在准备播放…", {
+          onDone: (job) => setSource(job.result.src),
+          detachable: true,
+          quiet: true
+        });
+      }
+    } catch (e) {
+      if (seq === S.openSeq) fail(e);
+    }
+  }
+  function bindPlayer(b) {
+    bridge4 = b;
+    const v = $("#video");
+    if (!v) return;
+    v.addEventListener("timeupdate", () => {
+      updateActive();
+      savePosition();
+    });
+    v.addEventListener("pause", () => savePosition(true));
+    v.addEventListener("ended", () => {
+      savePosition(true);
+    });
+    v.addEventListener("seeked", () => updateActive(true));
+    $("#speed").onchange = (e) => {
+      v.playbackRate = +e.target.value;
+    };
+    $("#optFollow").onchange = (e) => {
+      S.settings.follow = e.target.checked;
+      savePrefs();
+    };
+    $("#optTr").onchange = (e) => {
+      S.settings.show_tr = e.target.checked;
+      applyLayout();
+      savePrefs();
+    };
+    $("#optOverlay").onchange = (e) => {
+      S.settings.overlay = e.target.checked;
+      resetOverlayCache();
+      applyLayout();
+      savePrefs();
+      updateActive(true);
+    };
+    $("#optLoop").onchange = (e) => {
+      const on = e.target.checked;
+      S.loopIdx = on ? S.active >= 0 ? S.active : Math.max(0, findIndex(v.currentTime || 0)) : null;
+      updateLoopHint();
+    };
+    $("#loopHint").onclick = () => {
+      $("#optLoop").checked = false;
+      S.loopIdx = null;
+      updateLoopHint();
+    };
+  }
+
+  // src/modules/library.ts
+  var BOOK_EXTS = ["pdf", "docx", "doc", "epub", "mobi", "azw3", "azw", "pptx", "ppt", "txt", "md"];
+  var BOOK_FILE_RE = new RegExp(`\\.(${BOOK_EXTS.join("|")})$`, "i");
+  var bridge5 = null;
+  var patchLibTimer = null;
+  var libSelectedOriginals = /* @__PURE__ */ new Map();
+  var normLibPath = (p) => String(p || "").toLowerCase();
+  function pruneLibSelection() {
+    if (!S.libSelected.size) {
+      libSelectedOriginals.clear();
+      return;
+    }
+    const q = ($("#libSearch")?.value || "").trim().toLowerCase();
+    const visible = new Set(
+      libFiles().filter((it) => kindOf(it) === libKind() && itemMatchFilter(it) && (!q || String(it.path || it.name || "").toLowerCase().includes(q))).map((it) => normLibPath(it.path))
+    );
+    for (const k of [...S.libSelected]) {
+      if (!visible.has(k)) {
+        S.libSelected.delete(k);
+        libSelectedOriginals.delete(k);
+      }
+    }
+  }
+  var libKind = () => S.view === "book" ? "book" : "media";
+  var kindOf = (it) => it.kind || (BOOK_FILE_RE.test(it.path) ? "book" : "media");
+  function libFiles(nodes = S.lib) {
+    const out = [];
+    for (const n of nodes || []) {
+      if (n.type === "folder") out.push(...libFiles(n.children));
+      else out.push(n);
+    }
+    return out;
+  }
+  function libNode(path, nodes = S.lib) {
+    const p = (path || "").toLowerCase();
+    for (const n of nodes || []) {
+      if (n.path.toLowerCase() === p) return n;
+      if (n.type === "folder") {
+        const f = libNode(path, n.children);
+        if (f) return f;
+      }
+    }
+    return null;
+  }
+  function insideDir(file, dir) {
+    const a = (file || "").toLowerCase().replace(/[\\/]+$/, "");
+    const b = (dir || "").toLowerCase().replace(/[\\/]+$/, "");
+    return !!a && !!b && a.startsWith(b + "\\");
+  }
+  function libAsr(path) {
+    let found = "";
+    const walk = (nodes) => {
+      for (const n of nodes || []) {
+        if (n.type !== "folder" || !insideDir(path, n.path)) continue;
+        if (n.asr) found = n.asr;
+        walk(n.children);
+      }
+    };
+    walk(S.lib);
+    return found;
+  }
+  function asrDefault(lang) {
+    return lang === "en" ? S.settings.asr_en : S.folderAsr || S.settings.asr_zh;
+  }
+  function libNoSummary(path) {
+    let no = false;
+    const walk = (nodes) => {
+      for (const n of nodes || []) {
+        if (n.type !== "folder" || !insideDir(path, n.path)) continue;
+        if (n.summary === "off") no = true;
+        else if (n.summary === "on") no = false;
+        walk(n.children);
+      }
+    };
+    walk(S.lib);
+    return no;
+  }
+  var STEP_LABEL = {
+    transcribe: "生成字幕",
+    correct: "AI 校对",
+    frames: "找关键帧（已去掉）",
+    recheck: "用画面复核存疑句（已去掉）",
+    translate: "翻译",
+    summary: "课程重点",
+    review: "查漏补缺",
+    terms: "新术语",
+    chapters: "分章",
+    organize: "逐章整理",
+    overview: "全书总览"
+  };
+  function pendingTag(it) {
+    const left = it.pending || [];
+    const done = it.book ? it.book.total && it.book.done === it.book.total : it.summary || it.no_summary && it.subs;
+    if (!done || !left.length) return "";
+    return `<span class="tag warn" title="一键整理还差：${left.map((n) => STEP_LABEL[n] || n).join("、")}">未整理完</span>`;
+  }
+  function itemMatchFilter(it) {
+    const f = S.libFilter || "all";
+    if (f === "all") return true;
+    if (f === "unorganized") return it.book ? !(it.book.done > 0) : !it.subs && !it.summary;
+    if (f === "unreviewed") return !it.reviewed && (!!it.subs || (it.doubts || 0) > 0);
+    if (f === "done") return it.book ? it.book.total > 0 && it.book.done === it.book.total : !!it.reviewed || !!it.clipped;
+    return true;
+  }
+  function itemHTML(it, depth = 0, parent = "") {
+    const tags = [];
+    if (it.book) tags.push(`<span class="tag ${it.book.done ? "ok" : ""}">整理 ${it.book.done}/${it.book.total}</span>`);
+    if (it.subs) tags.push(`<span class="tag ok" title="这节课的字幕有 ${it.subs} 句">字幕 ${it.subs} 句</span>`);
+    if (it.doubts && !it.reviewed) tags.push(`<span class="tag warn" title="AI 校对标出 ${it.doubts} 句存疑">存疑 ${it.doubts}</span>`);
+    const summaryOutdated = it.summary_outdated == null ? !it.summary_stale_dismissed && (it.summary_changes || 0) >= SUMMARY_STALE_AT : it.summary_outdated;
+    if (it.summary) {
+      tags.push(summaryOutdated ? `<span class="tag warn" title="生成课程重点之后，字幕又改了 ${it.summary_changes} 句">重点待更新</span>` : '<span class="tag acc">重点</span>');
+    }
+    if (pendingTag(it)) tags.push(pendingTag(it));
+    if (bgTag(it)) tags.push(bgTag(it));
+    if (it.reviewed) tags.push('<span class="tag ok">已校对</span>');
+    if (it.clipped) {
+      tags.push(it.stale ? '<span class="tag warn" title="剪藏后又改过，再剪藏一次才会更新 Obsidian">待更新剪藏</span>' : '<span class="tag" title="Obsidian 里的笔记和软件里的内容一致">已剪藏</span>');
+    }
+    if (it.pos && it.duration) tags.push(`<span class="lib-pos-txt">看到 ${fmt(it.pos)}</span>`);
+    const pct = it.pos && it.duration ? Math.min(100, it.pos / it.duration * 100) : 0;
+    const dot = it.clipped && !it.stale ? "done" : it.subs || it.book && it.book.done ? "has" : "";
+    const checked = S.libSelected.has(normLibPath(it.path)) ? " checked" : "";
+    const active2 = S.path && it.path.toLowerCase() === S.path.toLowerCase() ? " active" : "";
+    return `<div class="lib-item${active2}${checked ? " selected" : ""}" data-open="${esc(it.path)}" title="${esc(it.path)}"
+    draggable="true" data-drag="${esc(it.path)}" data-parent="${esc(parent)}" data-fname="${esc(it.fname || "")}" data-num="${it.num ? 1 : 0}" style="--depth:${depth}">
+    ${S.libSelectMode ? `<input type="checkbox" class="lib-chk"${checked}>` : ""}
+    <i class="dot ${dot}"></i><div class="lib-name">${esc(it.name)}</div>
+    ${tags.length ? `<div class="lib-meta">${tags.join("")}</div>` : ""}
+    ${pct ? `<div class="lib-prog"><i style="width:${pct.toFixed(1)}%"></i></div>` : ""}</div>`;
+  }
+  function kindCount(n) {
+    if (n.type !== "folder") return kindOf(n) === libKind() && itemMatchFilter(n) ? 1 : 0;
+    return n.children.reduce((s, c) => s + kindCount(c), 0);
+  }
+  function libMatch(n, q, chain) {
+    if (n.type === "folder") {
+      if (!kindCount(n) && !(n.top && (!n.count || n.missing) && S.libFilter === "all")) return false;
+      if (!q) return true;
+      return (chain + " " + n.name).toLowerCase().includes(q) || n.children.some((c) => libMatch(c, q, chain + " " + n.name));
+    }
+    if (kindOf(n) !== libKind() || !itemMatchFilter(n)) return false;
+    return !q || (chain + " " + n.name).toLowerCase().includes(q);
+  }
+  function folderHTML(n, depth, parent, q, chain) {
+    const kids = n.children.filter((c) => libMatch(c, q, chain + " " + n.name));
+    const open = q || S.libFilter !== "all" || !n.collapsed;
+    const t = n.teacher && bridge5?.teacherById(n.teacher);
+    return `<div class="lib-group ${open ? "" : "collapsed"} ${n.top ? "top" : ""}">
+    <div class="lib-ghead" data-folder="${esc(n.path)}" draggable="true" data-drag="${esc(n.path)}" data-parent="${esc(parent)}"
+      data-fname="${esc(n.fname || "")}" data-num="${n.num ? 1 : 0}" style="--depth:${depth}" title="${esc(n.path)}">
+      <svg class="caret" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+      <span class="lib-gname">${esc(n.name)}</span>
+      ${t ? `<span class="lib-gteacher" title="这个文件夹的课用这位老师的术语表">${esc(t.name)}</span>` : ""}
+      ${n.summary === "off" ? '<span class="lib-gteacher" title="这个文件夹的课不写课程重点">不写重点</span>' : n.summary === "on" ? '<span class="lib-gteacher" title="上层设了不写课程重点，这个文件夹单独设成要写">写重点</span>' : ""}
+      ${n.asr ? `<span class="lib-gteacher" title="这个文件夹的中文课用${n.asr === "doubao" ? "豆包语音" : "本机识别"}生成字幕">${n.asr === "doubao" ? "豆包" : "本机识别"}</span>` : ""}
+      <span class="lib-gcount">${kindCount(n)}</span>
+      <button class="lib-more" data-more="${esc(n.path)}" title="更多">⋯</button>
+    </div>
+    ${n.missing ? `<div class="lib-missing" style="--depth:${depth}">找不到这个文件夹，可能被移动或删除了</div>` : ""}
+    <div class="lib-items">${kids.map((c) => nodeHTML(c, depth + 1, n.path, q, chain + " " + n.name)).join("") || (n.missing ? "" : `<div class="lib-missing muted" style="--depth:${depth + 1}">${n.count ? libKind() === "book" ? "这里没有匹配的书和文档" : "这里没有匹配的课程" : "没有音视频和文档"}</div>`)}</div>
+  </div>`;
+  }
+  function nodeHTML(n, depth, parent, q, chain) {
+    return n.type === "folder" ? folderHTML(n, depth, parent, q, chain) : itemHTML(n, depth, parent);
+  }
+  function revealInLibrary(path) {
+    let changed = false;
+    const walk = (nodes) => {
+      for (const n of nodes || []) {
+        if (n.type !== "folder" || !insideDir(path, n.path)) continue;
+        if (n.collapsed) {
+          n.collapsed = false;
+          changed = true;
+          api("library_set", { path: n.path, collapsed: false }).catch(() => {
+          });
+        }
+        walk(n.children);
+      }
+    };
+    walk(S.lib);
+    if (changed) renderLibrary();
+  }
+  function renderLibrary() {
+    const searchEl = $("#libSearch");
+    const q = (searchEl?.value || "").trim().toLowerCase();
+    const body = $("#libBody");
+    if (!body) return;
+    pruneLibSelection();
+    if (S.libError && !S.lib.length) {
+      body.innerHTML = `<div class="lib-empty">媒体库暂时读不出来：<br>${esc(S.libError)}<br>点上面的「刷新」重试。</div>`;
+      return;
+    }
+    if (!S.lib.length) {
+      body.innerHTML = '<div class="lib-empty">还没有添加文件。<br>点上面的 <b>＋文件夹</b> 一次加入整个文件夹（含子文件夹）里的视频、音频和文档，以后点哪个看哪个。</div>';
+      return;
+    }
+    const scroll = body.scrollTop;
+    body.innerHTML = S.lib.filter((n) => libMatch(n, q, "")).map((n) => nodeHTML(n, 0, "", q, "")).join("") || `<div class="lib-empty">${q || S.libFilter !== "all" ? "没有找到匹配的文件。" : libKind() === "book" ? "媒体库里还没有书。<br>加进来的文件夹里的 PDF、Word、EPUB、MOBI、PPT 会列在这里；也可以点上面的 <b>＋文件</b> 单独加一本。" : "媒体库里还没有视频、音频。<br>加进来的文件夹里的视频、音频会列在这里。"}</div>`;
+    body.scrollTop = scroll;
+    syncBatchBar();
+  }
+  function syncBatchBar() {
+    const bar = $("#libBatchBar");
+    if (!bar) return;
+    bar.hidden = !S.libSelectMode;
+    const cnt = $("#libSelCount");
+    if (cnt) cnt.textContent = `已选 ${S.libSelected.size} 项`;
+    const btn = $("#btnLibBatchQueue");
+    if (btn) btn.disabled = S.libSelected.size === 0;
+  }
+  function patchLibDomOnly(path, patch) {
+    if (!path) return;
+    const p = path.toLowerCase();
+    for (const it of libFiles()) {
+      if (it.path.toLowerCase() === p) Object.assign(it, patch);
+    }
+    const el = $$("#libBody .lib-item").find((e) => (e.dataset.open || "").toLowerCase() === p);
+    if (!el) return;
+    const pct = patch.pos && patch.duration ? Math.min(100, patch.pos / patch.duration * 100) : 0;
+    let prog = $(".lib-prog", el);
+    if (pct > 0) {
+      if (!prog) {
+        prog = document.createElement("div");
+        prog.className = "lib-prog";
+        prog.innerHTML = "<i></i>";
+        el.appendChild(prog);
+      }
+      const bar = $("i", prog);
+      if (bar) bar.style.width = `${pct.toFixed(1)}%`;
+    } else if (prog) {
+      prog.remove();
+    }
+    let posSpan = $(".lib-pos-txt", el);
+    if (patch.pos && patch.duration) {
+      if (!posSpan) {
+        let meta = $(".lib-meta", el);
+        if (!meta) {
+          meta = document.createElement("div");
+          meta.className = "lib-meta";
+          el.appendChild(meta);
+        }
+        posSpan = document.createElement("span");
+        posSpan.className = "lib-pos-txt";
+        meta.appendChild(posSpan);
+      }
+      posSpan.textContent = `看到 ${fmt(patch.pos)}`;
+    } else if (posSpan) {
+      posSpan.remove();
+    }
+  }
+  function patchLib(path, patch, later = false) {
+    if (!path) return;
+    const p = path.toLowerCase();
+    for (const it of libFiles()) if (it.path.toLowerCase() === p) Object.assign(it, patch);
+    clearTimeout(patchLibTimer);
+    if (later) patchLibTimer = setTimeout(renderLibrary, 800);
+    else renderLibrary();
+  }
+  function syncLibFromDoc() {
+    if (!S.doc || !S.path) return;
+    if (S.doc.kind === "book") {
+      const chs = S.doc.chapters || [];
+      patchLib(S.path, { book: { done: chs.filter((c) => (c.md || "").trim()).length, total: chs.length }, clipped: !!S.doc.clip, pending: S.pending || [] });
+      return;
+    }
+    patchLib(S.path, {
+      subs: S.doc.segments.length,
+      summary: !!(S.doc.summary || "").trim(),
+      clipped: !!S.doc.clip,
+      stale: !!S.docStale,
+      reviewed: !!S.doc.reviewed,
+      duration: S.doc.duration,
+      doubts: (S.doc.doubts || []).length,
+      summary_changes: S.summaryChanges || 0,
+      summary_outdated: S.summaryOutdated,
+      pending: S.pending || []
+    });
+  }
+  async function loadLibrary(groups) {
+    if (groups) {
+      S.lib = groups;
+      S.libError = "";
+    } else {
+      try {
+        const r = await api("library");
+        S.lib = r.groups;
+        S.libError = "";
+      } catch (e) {
+        S.libError = e.message || String(e);
+        if (!S.lib.length) fail(e);
+      }
+    }
+    renderLibrary();
+    applyAreaText();
+    if (S.path && S.mode !== "book") {
+      const cur = libFiles().find((it) => it.path.toLowerCase() === S.path.toLowerCase());
+      if (cur) S.docStale = !!cur.stale;
+    }
+  }
+  function folderMenu(path, x, y) {
+    const n = libNode(path);
+    if (!n || !bridge5) return;
+    showCtx(x, y, `<div class="menu-label">这个文件夹的老师 / 术语表</div>
+    <select data-a="teacher">${bridge5.teacherOptions(n.teacher, n.top ? "不指定" : "不指定（沿用上一层）")}</select>
+    <div class="menu-label">生成字幕用（这里的中文课）</div>
+    <select data-a="asr">${[["", n.top ? "按设置里的默认" : "沿用上一层"], ["local", "本机识别（免费）"], ["doubao", "豆包语音（术语多的课）"]].map(([v, t]) => `<option value="${v}" ${v === (n.asr || "") ? "selected" : ""}>${t}</option>`).join("")}</select>
+    <button class="menu-item" data-a="bgall" title="定好整理规则，把这个文件夹里没整理完的课排进后台整理">整个文件夹排进后台整理…</button>
+    <button class="menu-item" data-a="nosum">${n.no_summary ? "✓ " : ""}这里的课不写课程重点</button>
+    <button class="menu-item" data-a="rename">重命名…</button>
+    <button class="menu-item" data-a="rescan">重新扫描</button>
+    <button class="menu-item" data-a="reveal">在资源管理器中打开</button>
+    <button class="menu-item" data-a="distill">用这个文件夹的课蒸馏一位老师…</button>
+    ${n.top ? '<button class="menu-item danger" data-a="remove">从媒体库移除（不删除文件）</button>' : ""}`, (m) => {
+      $("[data-a=distill]", m).onclick = () => {
+        m.hidden = true;
+        bridge5?.switchView("mentor");
+        bridge5?.openDistill({ folder: n.path, name: n.name });
+      };
+      $("[data-a=teacher]", m).onchange = async (e) => {
+        n.teacher = e.target.value;
+        m.hidden = true;
+        await api("library_set", { path: n.path, teacher: n.teacher });
+        renderLibrary();
+        toast(n.teacher ? "已设置：这个文件夹和它下面没单独绑定的文件夹，里面的课都用这位老师的术语表" : n.top ? "已取消绑定" : "已取消绑定，沿用上一层文件夹的设置");
+      };
+      $("[data-a=asr]", m).onchange = async (e) => {
+        const v = e.target.value;
+        m.hidden = true;
+        try {
+          await loadLibrary((await api("library_set", { path: n.path, asr: v, refresh: true })).groups);
+        } catch (err) {
+          fail(err);
+          return;
+        }
+        if (S.path && insideDir(S.path, n.path)) S.folderAsr = libAsr(S.path);
+        toast(v ? `「${n.name}」里的中文课以后用${v === "doubao" ? "豆包语音" : "本机识别"}生成字幕` : `「${n.name}」恢复成默认识别方式`, { ms: 6e3 });
+      };
+      $("[data-a=bgall]", m).onclick = () => {
+        m.hidden = true;
+        openFolderBg(n);
+      };
+      $("[data-a=nosum]", m).onclick = async () => {
+        m.hidden = true;
+        const off = !n.no_summary;
+        try {
+          await loadLibrary((await api("library_set", { path: n.path, no_summary: off, refresh: true })).groups);
+        } catch (e) {
+          fail(e);
+          return;
+        }
+        if (S.path && insideDir(S.path, n.path)) S.noSummary = libNoSummary(S.path);
+        toast(off ? `「${n.name}」里的课以后不写课程重点` : `「${n.name}」里的课以后照常写课程重点`, { ms: 6e3 });
+      };
+      $("[data-a=rename]", m).onclick = () => {
+        m.hidden = true;
+        renameNode(n);
+      };
+      $("[data-a=rescan]", m).onclick = () => {
+        m.hidden = true;
+        loadLibrary();
+      };
+      $("[data-a=reveal]", m).onclick = () => {
+        m.hidden = true;
+        api("reveal", { target: n.path });
+      };
+      const rm = $("[data-a=remove]", m);
+      if (rm) {
+        rm.onclick = async () => {
+          m.hidden = true;
+          if (await showConfirm(`从媒体库移除「${n.name}」？
+不会删除电脑上的文件。`, { okText: "移除", danger: true })) {
+            loadLibrary((await api("library_remove", { kind: "folder", path: n.path })).groups);
+          }
+        };
+      }
+    });
+  }
+  function itemMenu(path, x, y) {
+    const n = libNode(path);
+    if (!n) return;
+    showCtx(x, y, `<button class="menu-item" data-a="open">打开</button>
+    ${bgOf(path) ? "" : '<button class="menu-item" data-a="bg">排进后台整理</button>'}
+    <button class="menu-item" data-a="rename">重命名…</button>
+    <button class="menu-item" data-a="reveal">在资源管理器中显示</button>
+    ${n.top ? '<button class="menu-item danger" data-a="remove">从媒体库移除（不删除文件）</button>' : ""}`, (m) => {
+      $("[data-a=open]", m).onclick = () => {
+        m.hidden = true;
+        bridge5?.openPath(path);
+      };
+      const bg = $("[data-a=bg]", m);
+      if (bg) {
+        bg.onclick = async () => {
+          m.hidden = true;
+          if (S.path && S.path.toLowerCase() === path.toLowerCase()) await bridge5?.flushSave();
+          try {
+            await bgAdd({ path });
+            toast(`《${n.name}》排进后台整理了：只做还没做完的步骤，整理完会提示你`);
+          } catch (e) {
+            fail(e);
+          }
+        };
+      }
+      $("[data-a=rename]", m).onclick = () => {
+        m.hidden = true;
+        renameNode(n);
+      };
+      $("[data-a=reveal]", m).onclick = () => {
+        m.hidden = true;
+        api("reveal", { target: path });
+      };
+      const rm = $("[data-a=remove]", m);
+      if (rm) {
+        rm.onclick = async () => {
+          m.hidden = true;
+          loadLibrary((await api("library_remove", { kind: "file", path })).groups);
+        };
+      }
+    });
+  }
+  var FB_DEFAULT = ["transcribe", "correct", "translate", "summary", "review", "terms"];
+  async function openFolderBg(n) {
+    let info;
+    try {
+      info = await api("folder_rule", { path: n.path });
+    } catch (e) {
+      fail(e);
+      return;
+    }
+    const dlg = $("#dlgFolderBg");
+    const rule = info.rule || {};
+    const has = new Set(rule.steps || FB_DEFAULT.filter((s) => !(info.no_summary && (s === "summary" || s === "review"))));
+    $("#fbTitle").textContent = `整个文件夹排进后台整理：${n.name}`;
+    $("#fbInfo").textContent = `里面有 ${info.lessons} 节音视频${info.books ? `（另有 ${info.books} 本书 / 文档，步骤不一样，这次不排）` : ""}。` + (info.rule ? "下面是上次定的规则，可以改。" : "定好下面的规则，点「开始排队」。");
+    $("#fbAsr").checked = has.has("transcribe");
+    $("#fbCorrect").checked = has.has("correct");
+    $("#fbTranslate").checked = has.has("translate");
+    $("#fbSummary").checked = has.has("summary");
+    $("#fbTerms").checked = has.has("terms");
+    $("#fbTeacher").innerHTML = bridge5?.teacherOptions(info.teacher || "") || "";
+    const lang = rule.lang || (bridge5?.teacherById(info.teacher) || {}).lang || S.settings.last_lang || "zh";
+    $$("input[name=fbLang]").forEach((r) => {
+      r.checked = r.value === lang;
+    });
+    const fbDbModel = $("#fbDbModel");
+    const fbDbAcct = $("#fbDbAcct");
+    bridge5?.fillDbPickers(fbDbModel, fbDbAcct);
+    for (const [el, v] of [[fbDbModel, rule.doubao_model], [fbDbAcct, rule.doubao_account]]) {
+      if (v && [...el.options].some((o) => o.value === v)) el.value = v;
+    }
+    const fbProv = $("#fbProvider");
+    fbProv.value = info.asr || "";
+    fbProv.dataset.was = info.asr || "";
+    const syncDb = () => {
+      const l = $("input[name=fbLang]:checked").value;
+      const prov = l === "en" ? S.settings.asr_en : fbProv.value || S.settings.asr_zh;
+      $("#fbDbField").hidden = !$("#fbAsr").checked || prov !== "doubao";
+    };
+    fbProv.onchange = syncDb;
+    $("#fbAsr").onchange = syncDb;
+    $$("input[name=fbLang]").forEach((r) => {
+      r.onchange = syncDb;
+    });
+    syncDb();
+    dlg.returnValue = "";
+    dlg.showModal();
+    dlg.onclose = () => {
+      if (dlg.returnValue === "ok") startFolderBg(n);
+    };
+  }
+  async function startFolderBg(n) {
+    const steps = [];
+    if ($("#fbAsr").checked) steps.push("transcribe");
+    if ($("#fbCorrect").checked) steps.push("correct");
+    if ($("#fbTranslate").checked) steps.push("translate");
+    if ($("#fbSummary").checked) steps.push("summary", "review");
+    if ($("#fbTerms").checked) steps.push("terms");
+    if (!steps.length) {
+      toast("没有勾选要做的步骤，没有排队", { error: true });
+      return;
+    }
+    const inside = S.path && insideDir(S.path, n.path);
+    try {
+      if (inside) await bridge5?.flushSave();
+      const fbProv = $("#fbProvider");
+      const asrNow = fbProv.value;
+      const asrWas = fbProv.dataset.was || "";
+      const r = await api("bg_add_folder", Object.assign({
+        path: n.path,
+        steps,
+        lang: $("input[name=fbLang]:checked").value,
+        teacher: $("#fbTeacher").value,
+        doubao_model: $("#fbDbModel").value,
+        doubao_account: $("#fbDbAcct").value
+      }, asrNow !== asrWas ? { asr: asrNow } : {}));
+      applyBg(r.items, r.paused);
+      if (!S.bgPaused) pollBg();
+      await loadLibrary();
+      if (inside) S.noSummary = libNoSummary(S.path);
+      const more = [
+        r.done ? `${r.done} 节已经按这个规则整理完` : "",
+        r.busy ? `${r.busy} 节本来就在排队或正在整理` : "",
+        r.books ? `${r.books} 本书 / 文档不排` : "",
+        r.errors ? `${r.errors} 节读不出字幕文件，跳过了（详见日志）` : ""
+      ].filter(Boolean).join("，");
+      toast(r.added ? `「${n.name}」排进后台整理 ${r.added} 节，一节一节做，可以照常看课、校对。${more ? more + "。" : ""}` : `「${n.name}」里没有要整理的课${more ? "：" + more : ""}`, { ms: 1e4, error: !!r.errors && !r.added });
+    } catch (e) {
+      fail(e);
+    }
+  }
+  async function renameNode(n, suggested) {
+    const isDir = n.type === "folder";
+    const cur = isDir ? n.fname || n.path.split(/[\\/]/).pop() : n.name;
+    const raw = await showPrompt(
+      `给这个${isDir ? "文件夹" : "文件"}改名（电脑上的${isDir ? "文件夹" : "文件"}也会改名${isDir ? "" : "，扩展名不变"}）：`,
+      suggested || cur,
+      { title: "重命名" }
+    );
+    const name = (raw || "").trim();
+    if (!name || name === cur) return false;
+    const affected = !!S.path && (S.path.toLowerCase() === n.path.toLowerCase() || isDir && insideDir(S.path, n.path));
+    if (affected && S.job) {
+      toast("这节课还有任务在进行，等它完成后再改名", { error: true });
+      return false;
+    }
+    const oldOpen = S.path;
+    if (affected) {
+      await bridge5?.flushSave();
+      bridge5?.releaseMedia();
+    }
+    try {
+      const r = await api("rename", { path: n.path, name });
+      S.lib = r.groups;
+      renderLibrary();
+      if (affected) await bridge5?.openPath(isDir ? r.path + oldOpen.slice(n.path.length) : r.path);
+      toast("已改名" + (n.clipped || isDir ? "。Obsidian 里已经剪藏的笔记保留原来的文件名" : ""), { ms: 6e3 });
+      return true;
+    } catch (e) {
+      fail(e);
+      if (affected && oldOpen) await bridge5?.openPath(oldOpen);
+      return false;
+    }
+  }
+  async function addFolder() {
+    try {
+      toast("选择窗口里只显示文件夹，看不到里面的文件是正常的：选中要加的文件夹，点「选择文件夹」就行", { ms: 8e3 });
+      let r = await api("library_add_folder");
+      if (r.status === "cancel") return;
+      if (r.status === "need_merge") {
+        const what = [r.children.length ? `文件夹「${r.children.join("」「")}」` : "", r.files ? `${r.files} 个单独加的文件` : ""].filter(Boolean).join("和");
+        const merge = await showConfirm(
+          `媒体库里已经单独加了它下面的${what}。
+
+确定：合并。按实际层级显示，原来单独加的并进这个文件夹里。
+取消：重复加入。原来的不动，它们会在媒体库里出现两次。`,
+          { title: "发现已添加的子项", okText: "合并", cancelText: "重复加入" }
+        );
+        r = await api("library_add_folder", { path: r.path, merge });
+      }
+      if (r.status === "exists") {
+        toast("这个文件夹已经在媒体库里了");
+        return;
+      }
+      if (r.status === "inside") {
+        toast(`这个文件夹已经在「${r.parent_name}」里面了，展开它就能看到`, { ms: 6e3 });
+        return;
+      }
+      loadLibrary(r.groups);
+      if (!S.settings.sidebar) savePrefs();
+      const got = [r.video ? `视频 ${r.video} 个` : "", r.audio ? `音频 ${r.audio} 个` : "", r.doc ? `文档 ${r.doc} 个` : ""].filter(Boolean).join("、");
+      toast(got ? `已加入：${got}` : "这个文件夹里没有找到视频、音频或文档", { ms: 1e4 });
+    } catch (e) {
+      fail(e);
+    }
+  }
+  async function addFiles() {
+    try {
+      const r = await api("library_add_files");
+      if (!r.added?.length) return;
+      loadLibrary(r.groups);
+      toast(`已加入 ${r.added.length} 个文件`);
+    } catch (e) {
+      fail(e);
+    }
+  }
+  function libDrag() {
+    const body = $("#libBody");
+    if (!body) return;
+    let drag = null;
+    const siblings = (parent) => $$("[data-drag]", body).filter((el) => el.dataset.parent === parent);
+    const clear = () => $$(".drop-before,.drop-after", body).forEach((el) => el.classList.remove("drop-before", "drop-after"));
+    body.addEventListener("dragstart", (e) => {
+      const el = e.target.closest("[data-drag]");
+      if (!el || ($("#libSearch")?.value || "").trim()) {
+        e.preventDefault();
+        return;
+      }
+      drag = { el, path: el.dataset.drag, parent: el.dataset.parent };
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", drag.path);
+      }
+    });
+    body.addEventListener("dragover", (e) => {
+      if (!drag) return;
+      const el = e.target.closest("[data-drag]");
+      clear();
+      if (!el || el === drag.el || el.dataset.parent !== drag.parent) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const r = el.getBoundingClientRect();
+      el.classList.add(e.clientY < r.top + r.height / 2 ? "drop-before" : "drop-after");
+    });
+    body.addEventListener("dragleave", (e) => {
+      if (!body.contains(e.relatedTarget)) clear();
+    });
+    body.addEventListener("dragend", () => {
+      clear();
+      drag = null;
+    });
+    body.addEventListener("drop", async (e) => {
+      if (!drag) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const el = e.target.closest("[data-drag]");
+      const d = drag;
+      drag = null;
+      const before = el && el.classList.contains("drop-before");
+      clear();
+      if (!el || el === d.el || el.dataset.parent !== d.parent) return;
+      const list2 = siblings(d.parent).filter((x) => x !== d.el);
+      list2.splice(list2.indexOf(el) + (before ? 0 : 1), 0, d.el);
+      await libReorder(d, list2);
+    });
+  }
+  async function libReorder(d, list2) {
+    const top = !d.parent;
+    if (!top && d.el.dataset.num === "1") {
+      const nums = list2.filter((x) => x.dataset.num === "1").map((x) => x.dataset.drag);
+      const now = siblings0(d.parent).filter((x) => x.dataset.num === "1").map((x) => x.dataset.drag);
+      if (nums.join("\n") !== now.join("\n")) {
+        const n = libNode(d.path);
+        toast("带序号的文件按序号排列。要把它排到这里，请改一下序号", { ms: 9e3 });
+        if (n) await renameNode(n);
+        return;
+      }
+    }
+    const names = list2.map((x) => top ? x.dataset.drag : x.dataset.fname);
+    const all = top ? S.lib : (libNode(d.parent) || {}).children || [];
+    for (const n of all) {
+      const name = top ? n.path : n.fname;
+      if (name && !list2.some((x) => x.dataset.drag.toLowerCase() === n.path.toLowerCase())) names.push(name);
+    }
+    try {
+      loadLibrary((await api("library_reorder", { parent: d.parent, names })).groups);
+    } catch (e) {
+      fail(e);
+    }
+  }
+  var siblings0 = (parent) => $$("[data-drag]", $("#libBody")).filter((el) => el.dataset.parent === parent);
+  function bindLibrary(b) {
+    bridge5 = b;
+    libDrag();
+    $("#libAddFolder").onclick = addFolder;
+    $("#btnAddFolder2").onclick = addFolder;
+    $("#libAddFiles").onclick = addFiles;
+    $("#libRefresh").onclick = () => loadLibrary();
+    $("#libSearch").oninput = renderLibrary;
+    $("#libFilters")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-filter]");
+      if (!btn) return;
+      S.libFilter = btn.dataset.filter || "all";
+      $$("#libFilters .filter-chip").forEach((c) => c.classList.toggle("active", c === btn));
+      renderLibrary();
+    });
+    const btnSelect = $("#btnLibSelect");
+    if (btnSelect) {
+      btnSelect.onclick = () => {
+        S.libSelectMode = !S.libSelectMode;
+        if (!S.libSelectMode) {
+          S.libSelected.clear();
+          libSelectedOriginals.clear();
+        }
+        btnSelect.classList.toggle("active", S.libSelectMode);
+        renderLibrary();
+      };
+    }
+    $("#btnLibBatchCancel")?.addEventListener("click", () => {
+      S.libSelectMode = false;
+      S.libSelected.clear();
+      libSelectedOriginals.clear();
+      $("#btnLibSelect")?.classList.remove("active");
+      renderLibrary();
+    });
+    $("#btnLibBatchQueue")?.addEventListener("click", async () => {
+      pruneLibSelection();
+      const keys = [...S.libSelected];
+      if (!keys.length) {
+        syncBatchBar();
+        return;
+      }
+      const paths = keys.map((k) => libSelectedOriginals.get(k) || k);
+      let added = 0;
+      let skipped = 0;
+      const errors = [];
+      let lastRes = null;
+      if (S.path && paths.some((p) => normLibPath(p) === normLibPath(S.path))) {
+        try {
+          await bridge5?.flushSave();
+        } catch (_) {
+        }
+      }
+      for (const p of paths) {
+        if (bgOf(p)) {
+          skipped++;
+          continue;
+        }
+        try {
+          lastRes = await api("bg_add", { path: p });
+          added++;
+        } catch (e) {
+          errors.push(`${p.split(/[\\/]/).pop() || p}：${e?.message || e}`);
+        }
+      }
+      if (lastRes) {
+        applyBg(lastRes.items, lastRes.paused);
+        if (!lastRes.paused) pollBg();
+      }
+      S.libSelectMode = false;
+      S.libSelected.clear();
+      libSelectedOriginals.clear();
+      $("#btnLibSelect")?.classList.remove("active");
+      renderLibrary();
+      if (errors.length && !added) {
+        toast(`批量排入失败：${errors[0]}`, { error: true, ms: 7e3 });
+      } else {
+        const tail = [skipped ? `跳过 ${skipped} 项` : "", errors.length ? `失败 ${errors.length} 项` : ""].filter(Boolean).join("，");
+        toast(
+          `已将 ${added} 项排入后台整理` + (tail ? `（${tail}）` : "") + (lastRes?.paused ? "（队列已暂停）" : ""),
+          { error: errors.length > 0, ms: errors.length ? 7e3 : 4e3 }
+        );
+      }
+    });
+    $("#libBody").addEventListener("click", (e) => {
+      const target = e.target;
+      const more = target.closest("[data-more]");
+      if (more) {
+        e.stopPropagation();
+        const r = more.getBoundingClientRect();
+        folderMenu(more.dataset.more, r.left, r.bottom + 4);
+        return;
+      }
+      const gh = target.closest(".lib-ghead");
+      if (gh) {
+        const n = libNode(gh.dataset.folder);
+        if (n) {
+          n.collapsed = !n.collapsed;
+          gh.parentElement.classList.toggle("collapsed", n.collapsed);
+          api("library_set", { path: n.path, collapsed: n.collapsed }).catch(() => {
+          });
+        }
+        return;
+      }
+      const it = target.closest("[data-open]");
+      if (!it) return;
+      const path = it.dataset.open;
+      if (S.libSelectMode || e.ctrlKey) {
+        if (!S.libSelectMode) {
+          S.libSelectMode = true;
+          $("#btnLibSelect")?.classList.add("active");
+        }
+        const key = normLibPath(path);
+        if (S.libSelected.has(key)) {
+          S.libSelected.delete(key);
+          libSelectedOriginals.delete(key);
+        } else {
+          S.libSelected.add(key);
+          libSelectedOriginals.set(key, path);
+        }
+        renderLibrary();
+        return;
+      }
+      bridge5?.openPath(path);
+    });
+    $("#libBody").addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const target = e.target;
+      const gh = target.closest(".lib-ghead");
+      if (gh) {
+        folderMenu(gh.dataset.folder, e.clientX, e.clientY);
+        return;
+      }
+      const it = target.closest("[data-open]");
+      if (it) itemMenu(it.dataset.open, e.clientX, e.clientY);
+    });
+  }
+
+  // src/modules/summary.ts
+  var bridge6 = null;
   var summaryEditing = false;
   var FIG_LINE = /^\s*!\[\[\s*画面\s*\d{1,2}:\d{2}(?::\d{2})?\s*\]\]\s*$/;
   var TS_T = String.raw`\d{1,2}:\d{2}(?::\d{2})?`;
@@ -8710,7 +10615,7 @@ ${text2}</tr>
     if (show) {
       $("#summaryStaleText").textContent = `生成课程重点之后，字幕又改了 ${n} 句，重点里可能还是改之前的说法。建议重新生成（不另花钱，约 1～2 分钟）。`;
     }
-    bridge3?.syncLibFromDoc();
+    bridge6?.syncLibFromDoc();
   }
   function refreshCoverage() {
     const doc = S.doc;
@@ -8731,7 +10636,7 @@ ${text2}</tr>
   function renderSummary(preservePlayback = false) {
     const box = $("#summaryBox");
     if (!box) return;
-    const playback = preservePlayback ? bridge3?.ttsBeforeSummaryRender?.(box) : null;
+    const playback = preservePlayback ? bridge6?.ttsBeforeSummaryRender?.(box) : null;
     const s = S.doc && S.doc.summary;
     S.sumEditing = false;
     hideSumTools();
@@ -8745,14 +10650,14 @@ ${text2}</tr>
     $("#btnEditSummary").disabled = !S.doc;
     $("#summaryHint").textContent = s ? "可以编辑；剪藏时放在笔记上半部分" : "";
     renderSummaryStale();
-    bridge3?.updateButtons();
+    bridge6?.updateButtons();
     if (s) refreshCoverage();
     hydrateFigures(box);
     $$(".shot-fig", box).forEach((fig, n) => fig.querySelector("figcaption")?.insertAdjacentHTML(
       "beforeend",
       `<span class="fig-tools tts-skip" data-n="${n}"><button data-sf="drag" title="拖动图片到其他位置">⠿ 拖动</button><button data-sf="up" title="挪到上一条重点前面">↑ 上移</button><button data-sf="down" title="挪到下一条重点后面">↓ 下移</button>${fig.querySelector(".redraw-svg, .redraw-code") ? "" : '<button data-sf="edit" title="编辑截图">✏ 编辑</button><button data-sf="copy" title="复制这张截图到剪贴板">复制</button><button data-sf="save" title="另存为这张截图">另存为</button>'}${fig.querySelector(".redraw-code") ? "" : '<button data-sf="size" title="调整大小">⇲ 大小</button>'}<button data-sf="del" title="从课程重点里删掉这张图">删除</button></span>`
     ));
-    if (playback) bridge3?.ttsAfterSummaryRender?.(playback);
+    if (playback) bridge6?.ttsAfterSummaryRender?.(playback);
   }
   function keepSumViewport(box, fn, skipRange) {
     const bounds = box.getBoundingClientRect();
@@ -8908,6 +10813,7 @@ ${text2}</tr>
     S.sumUndo = S.sumUndo || [];
     S.sumUndo.push({ summary: S.doc.summary || "", sum_shots: (S.doc.sum_shots || []).slice() });
     if (S.sumUndo.length > 40) S.sumUndo.shift();
+    S.sumRedo = [];
     S.undoTarget = "sum";
   }
   var ITEM_RE = /^(\s*)([-*+]|\d+[.)])(\s+)(.*)$/;
@@ -9112,6 +11018,9 @@ ${text2}</tr>
   function sumUndo() {
     if (!S.doc || !(S.sumUndo || []).length) return false;
     const prev = S.sumUndo.pop();
+    S.sumRedo = S.sumRedo || [];
+    S.sumRedo.push({ summary: S.doc.summary || "", sum_shots: (S.doc.sum_shots || []).slice() });
+    if (S.sumRedo.length > 40) S.sumRedo.shift();
     const box = $("#summaryBox");
     const apply3 = () => {
       if (typeof prev === "string") {
@@ -9126,7 +11035,32 @@ ${text2}</tr>
     };
     if (summaryEditing) apply3();
     else keepSumViewport(box, apply3);
+    S.undoTarget = "sum";
     toast("已撤销课程重点的修改");
+    return true;
+  }
+  function sumRedo() {
+    if (!S.doc || !(S.sumRedo || []).length) return false;
+    const next = S.sumRedo.pop();
+    S.sumUndo = S.sumUndo || [];
+    S.sumUndo.push({ summary: S.doc.summary || "", sum_shots: (S.doc.sum_shots || []).slice() });
+    if (S.sumUndo.length > 40) S.sumUndo.shift();
+    const box = $("#summaryBox");
+    const apply3 = () => {
+      if (typeof next === "string") {
+        S.doc.summary = next;
+      } else if (next) {
+        S.doc.summary = next.summary;
+        if (Array.isArray(next.sum_shots)) S.doc.sum_shots = next.sum_shots;
+      }
+      if (summaryEditing) $("#summaryEdit").value = S.doc.summary;
+      else renderSummary(true);
+      markDirty();
+    };
+    if (summaryEditing) apply3();
+    else keepSumViewport(box, apply3);
+    S.undoTarget = "sum";
+    toast("已重做课程重点的修改");
     return true;
   }
   function sumDelete(l0, l1, kind) {
@@ -9246,7 +11180,7 @@ ${text2}</tr>
   }
   function toggleSummaryEdit(on) {
     summaryEditing = on ?? !summaryEditing;
-    if (summaryEditing) bridge3?.ttsPauseSummaryEdit?.($("#summaryBox"));
+    if (summaryEditing) bridge6?.ttsPauseSummaryEdit?.($("#summaryBox"));
     $("#summaryEdit").hidden = !summaryEditing;
     $("#summaryBox").hidden = summaryEditing;
     $("#summaryFormatBar").hidden = !summaryEditing;
@@ -9258,7 +11192,7 @@ ${text2}</tr>
       $("#summaryEdit").focus();
     } else {
       renderSummary(true);
-      bridge3?.ttsResumeSummaryEdit?.();
+      bridge6?.ttsResumeSummaryEdit?.();
     }
   }
   function applySummaryFormat(action, ta = $("#summaryEdit")) {
@@ -9334,7 +11268,7 @@ ${text2}</tr>
     const kind = sumKind(block2);
     const canSplit = kind === "item";
     S.sumEditing = true;
-    bridge3?.ttsPauseSummaryEdit?.(box);
+    bridge6?.ttsPauseSummaryEdit?.(box);
     hideSumTools();
     const ed = document.createElement("div");
     ed.className = "sum-edit";
@@ -9352,8 +11286,9 @@ ${text2}</tr>
       ${canSplit ? '<button type="button" class="btn small" data-se="split">在光标处拆成两条</button>' : ""}
     </div>`;
     const im = kind === "item" && a === b ? raw.match(ITEM_RE) : null;
+    const hm = kind === "head" && a === b ? raw.match(HEAD_RE) : null;
     const itemPre = im ? im[1] + im[2] + im[3] : "";
-    const initVal = init2 !== void 0 ? init2 : isNew ? "" : im ? im[4] : raw;
+    const initVal = init2 !== void 0 ? init2 : isNew ? "" : im ? im[4] : hm ? hm[2] : raw;
     const ta = $("textarea", ed);
     ta.value = initVal;
     const fit = () => {
@@ -9398,20 +11333,16 @@ ${text2}</tr>
       if (S.path !== editPath || S.doc !== editDoc) return;
       const cur = (S.doc.summary || "").split("\n");
       const txt = ta.value;
-      if (!doSave) {
+      if (!doSave || isNew && !txt.trim()) {
         if (isNew) {
           cur.splice(a, b - a + 1);
           S.doc.summary = sumTidy(cur);
+          if ((S.sumUndo || []).length) S.sumUndo.pop();
           renderSummary(true);
-          return;
+        } else {
+          keepSumViewport(box, () => renderSummary(true), [a, b]);
         }
-        keepSumViewport(box, () => renderSummary(true), [a, b]);
-        return;
-      }
-      if (isNew && !txt.trim()) {
-        cur.splice(a, b - a + 1);
-        S.doc.summary = sumTidy(cur);
-        renderSummary(true);
+        bridge6?.ttsResumeSummaryEdit?.();
         return;
       }
       let rep = [];
@@ -9428,31 +11359,52 @@ ${text2}</tr>
           const parts = txt.split("\n").map((t) => t.trim().replace(/^([-*+]|\d+[.)])\s+/, "")).filter(Boolean);
           rep = parts.map((t, k) => indent + (isNaN(num) ? marker : num + k + marker.slice(-1)) + space + t);
         }
+      } else if (kind === "head") {
+        const rawLine = txt.replace(/\s*\n\s*/g, " ").trim();
+        const heading2 = rawLine.match(/^(#{1,6})\s+(.*)$/);
+        const titleText = (heading2 ? heading2[2] : rawLine).trim();
+        const prefix = heading2 ? heading2[1] : hm ? hm[1] : "##";
+        rep = titleText ? [prefix + " " + titleText] : [];
       } else {
-        rep = txt.split("\n");
+        rep = txt.trim() ? txt.replace(/\s+$/, "").split("\n") : [];
       }
+      const outputKind = rep.length && HEAD_RE.test(rep[0]) ? "head" : kind;
       const changed = rep.join("\n") !== raw;
       if (isNew || changed) {
         if (!isNew) pushSumUndo();
         cur.splice(a, b - a + 1, ...rep);
       }
-      if (nextLine && kind === "item" && rep.length) {
-        const lastSavedIdx = a + rep.length - 1;
-        const unitEnd = sumUnitEnd(cur, lastSavedIdx, "item", lastSavedIdx);
-        const m = (cur[lastSavedIdx] || "").match(ITEM_RE);
-        const indent = m ? m[1] : "";
-        const marker = m ? m[2] : "-";
-        const space = m ? m[3] : " ";
-        const num = parseInt(marker, 10);
-        const nextMarker = isNaN(num) ? marker : num + 1 + marker.slice(-1);
-        const at = unitEnd + 1;
-        cur.splice(at, 0, indent + nextMarker + space + "…");
+      if (nextLine && rep.length) {
+        let at = a + rep.length;
+        let ins;
+        let nl;
+        if (outputKind === "head") {
+          at = a + 1;
+          ins = ["", "- …", ""];
+          nl = at + 1;
+        } else if (kind === "item") {
+          const lastSavedIdx = a + rep.length - 1;
+          const unitEnd = sumUnitEnd(cur, lastSavedIdx, "item", lastSavedIdx);
+          const m = (cur[lastSavedIdx] || "").match(ITEM_RE);
+          const indent = m ? m[1] : "";
+          const marker = m ? m[2] : "-";
+          const space = m ? m[3] : " ";
+          const num = parseInt(marker, 10);
+          const nextMarker = isNaN(num) ? marker : num + 1 + marker.slice(-1);
+          at = unitEnd + 1;
+          ins = [indent + nextMarker + space + "…"];
+          nl = at;
+        } else {
+          ins = ["", "…", ""];
+          nl = at + 1;
+        }
+        cur.splice(at, 0, ...ins);
         S.doc.summary = cur.join("\n");
         markDirty();
         const prevTop = box.scrollTop;
         renderSummary(true);
         box.scrollTop = prevTop;
-        const nextEl = $(`[data-l^="${at}-"]`, box);
+        const nextEl = $(`[data-l^="${nl}-"]`, box);
         if (nextEl) openSumEditor(nextEl, true, false);
         return;
       }
@@ -9461,7 +11413,7 @@ ${text2}</tr>
         markDirty();
       }
       keepSumViewport(box, () => renderSummary(true), [a, b]);
-      bridge3?.ttsResumeSummaryEdit?.();
+      bridge6?.ttsResumeSummaryEdit?.();
     };
     if (kind === "item") {
       block2.textContent = "";
@@ -9514,7 +11466,7 @@ ${text2}</tr>
         S.doc.summary = sumTidy(cur);
         markDirty();
         keepSumViewport(box, () => renderSummary(true), [a, b]);
-        bridge3?.ttsResumeSummaryEdit?.();
+        bridge6?.ttsResumeSummaryEdit?.();
       }
     });
     ta.addEventListener("input", () => {
@@ -9700,7 +11652,7 @@ ${text2}</tr>
       return true;
     }
     await api("clip_record", { path, clip });
-    bridge3?.loadLibrary();
+    bridge6?.loadLibrary();
     return false;
   }
   async function doClip() {
@@ -9781,7 +11733,7 @@ ${text2}</tr>
       suppressFigClick = Date.now() + 250;
       const unchanged = S.doc === d.doc && S.path === d.path && S.doc.summary === d.summary;
       if (apply3 && unchanged && d.at != null) dropSumShot(d.n, d.at);
-      bridge3?.ttsResumeSummaryEdit?.();
+      bridge6?.ttsResumeSummaryEdit?.();
     };
     const locate = () => {
       if (!drag || !drag.active) return;
@@ -9853,7 +11805,7 @@ ${text2}</tr>
       if (!d.active && Math.hypot(d.x - d.x0, d.y - d.y0) >= 5) {
         d.active = true;
         hideSumTools();
-        bridge3?.ttsPauseSummaryEdit?.(box);
+        bridge6?.ttsPauseSummaryEdit?.(box);
         d.fig.classList.add("sum-drag-source");
         document.body.classList.add("sum-dragging");
         d.line = document.createElement("div");
@@ -9886,7 +11838,7 @@ ${text2}</tr>
     });
   }
   function bindSummary(b) {
-    bridge3 = b;
+    bridge6 = b;
     const box = $("#summaryBox");
     if (!box) return;
     bindSumShotDrag(box);
@@ -9939,7 +11891,7 @@ ${text2}</tr>
       }
       const ts = target.closest(".tslink");
       if (ts && ts.dataset.t != null) {
-        bridge3?.seek(+ts.dataset.t, true);
+        bridge6?.seek(+ts.dataset.t, true);
       }
     });
     document.addEventListener("keydown", (e) => {
@@ -9994,1696 +11946,6 @@ ${text2}</tr>
       markDirty();
       window.save?.();
     };
-  }
-
-  // src/modules/subtitles.ts
-  var bridge4 = null;
-  var vlist = null;
-  var lastCaret = { i: -1, field: "src", pos: null };
-  var ICONS = {
-    split: '<svg viewBox="0 0 24 24"><path d="M4 12h16M12 4v4m0 8v4"/></svg>',
-    merge: '<svg viewBox="0 0 24 24"><path d="M7 4v6a5 5 0 0 0 10 0V4M12 15v5"/></svg>',
-    del: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>'
-  };
-  var cueToolsHTML = () => `<button data-act="split" title="在光标处拆成两句，并从拆开处播放">${ICONS.split}</button><button data-act="merge" title="与下一句合并">${ICONS.merge}</button><button data-act="del" title="删除这一句">${ICONS.del}</button>`;
-  function doubtOf(seg) {
-    const ds = S.doc && S.doc.doubts;
-    return ds && seg ? ds.find((d) => Math.abs(d.t - seg.start) < 0.02) || null : null;
-  }
-  async function frameUrl(t, small = false, crop, marks) {
-    const key = `${S.path}|${t}|${small ? "s" : ""}|${crop ? crop.join(",") : ""}|${marksKey(marks)}`;
-    const cache = S.frameUrls;
-    if (!cache[key]) {
-      cache[key] = api("frame_url", { path: S.path, t, small, crop: crop || null, marks: marks || null }).then((r) => r.url || "").catch(() => {
-        delete cache[key];
-        return "";
-      });
-    }
-    return cache[key];
-  }
-  function setShotProp(x, k, v) {
-    if (v) x[k] = v;
-    else delete x[k];
-    return x;
-  }
-  function createShotElement(x, k) {
-    const tpl = document.createElement("template");
-    tpl.innerHTML = `<div class="sub-shot" data-key="">
-    <img alt="" title="点击看大图">
-    <div class="sub-shot-bar"><a class="tslink" data-t="${x.t}">[${fmt(x.t)}]</a> 截图
-      <span class="grow"></span>
-      <button data-ss="up" title="挪到上一句后面">↑ 上移</button><button data-ss="down" title="挪到下一句后面">↓ 下移</button><button data-ss="edit" title="编辑截图：裁剪、画箭头方框、写字、翻译、复制、保存">✏ 编辑</button><button data-ss="size" title="调整大小">⇲ 大小</button><button data-ss="copy" title="复制这张截图到剪贴板">复制</button><button data-ss="save" title="另存为这张截图">另存为</button><button data-ss="del" title="删掉这张截图">删除</button></div>
-  </div>`;
-    const el = tpl.content.firstElementChild;
-    el.dataset.sk = String(k);
-    el.classList.toggle("sized", !!x.w);
-    el.style.maxWidth = x.w ? `${x.w + 2}px` : "";
-    const img = $("img", el);
-    img.onload = () => bridge4?.refollowActiveCue();
-    img.onerror = () => bridge4?.refollowActiveCue();
-    frameUrl(x.t, false, x.crop, x.marks).then((u) => {
-      if (u && img) img.src = u;
-    }).catch(() => {
-    });
-    return el;
-  }
-  function ensureVList() {
-    const box = $("#cues");
-    if (!box) return null;
-    if (!vlist) {
-      vlist = new CueVirtualList(box, {
-        doubtOf,
-        cueToolsHTML,
-        createShotElement,
-        highlightNodeText: highlightPlainText
-      });
-    }
-    return vlist;
-  }
-  function cueEl(i) {
-    return ensureVList()?.cueEl(i) || null;
-  }
-  function ensureCueRendered(i) {
-    return ensureVList()?.ensureRendered(i) || null;
-  }
-  function updateCueHighlights() {
-    ensureVList()?.updateCueHighlights();
-  }
-  function findIndex(t) {
-    const segs = S.doc ? S.doc.segments : [];
-    let lo = 0, hi = segs.length - 1, ans = -1;
-    while (lo <= hi) {
-      const mid = lo + hi >> 1;
-      if (segs[mid].start <= t + 0.05) {
-        ans = mid;
-        lo = mid + 1;
-      } else hi = mid - 1;
-    }
-    return ans;
-  }
-  function isEditing() {
-    const el = S.editing;
-    if (el && el.isConnected && document.activeElement === el) return true;
-    S.editing = null;
-    return false;
-  }
-  function cuePlaybackTop() {
-    const v = $("#video");
-    if (!v || v.paused || !S.settings?.follow || isEditing() || Date.now() - S.userScrollAt < 2500) return null;
-    const el = cueEl(S.active) || cueEl(findIndex(v.currentTime || 0));
-    if (!el) return null;
-    const box = $("#cues").getBoundingClientRect();
-    const rect = el.getBoundingClientRect();
-    return rect.bottom > box.top && rect.top < box.bottom ? rect.top : null;
-  }
-  function restoreCuePlayback(top) {
-    const v = $("#video");
-    const box = $("#cues");
-    if (top == null || !v || !box || v.paused || !S.settings?.follow) return;
-    const i = findIndex(v.currentTime || 0);
-    const el = ensureCueRendered(i);
-    if (!el) return;
-    const behavior = box.style.scrollBehavior;
-    box.style.scrollBehavior = "auto";
-    box.scrollTop += el.getBoundingClientRect().top - top;
-    box.style.scrollBehavior = behavior;
-    bridge4?.followCue(i);
-  }
-  function renderCues() {
-    const box = $("#cues");
-    if (!box) return;
-    const playbackTop = cuePlaybackTop();
-    const segs = S.doc ? S.doc.segments : [];
-    const oldShots = [...$$(".sub-shot", box)];
-    ensureVList()?.renderAll(oldShots);
-    S.active = -1;
-    $("#cueCount").textContent = segs.length ? `${segs.length} 句` : "";
-    updateDoubtBtn();
-    bridge4?.runSearch(false);
-    const behavior = box.style.scrollBehavior;
-    if (playbackTop != null) box.style.scrollBehavior = "auto";
-    bridge4?.updateActive(true, playbackTop != null);
-    if (playbackTop != null) {
-      restoreCuePlayback(playbackTop);
-      box.style.scrollBehavior = behavior;
-    }
-    syncUndoButtons();
-  }
-  function placeSubShots(_old, preservePlayback = true) {
-    const playbackTop = preservePlayback ? cuePlaybackTop() : null;
-    ensureVList()?.refreshShotsOnly();
-    if (playbackTop != null) restoreCuePlayback(playbackTop);
-  }
-  function keepCueInPlace(i, fn) {
-    const playbackTop = cuePlaybackTop();
-    if (playbackTop != null) {
-      fn();
-      return;
-    }
-    const box = $("#cues");
-    const a = cueEl(i);
-    const top0 = a ? a.getBoundingClientRect().top : null;
-    const st0 = box.scrollTop;
-    fn();
-    const segs = S.doc.segments;
-    const el = ensureCueRendered(Math.min(i, segs.length - 1));
-    box.style.scrollBehavior = "auto";
-    if (el && top0 != null) box.scrollTop += el.getBoundingClientRect().top - top0;
-    else box.scrollTop = st0;
-    box.style.scrollBehavior = "";
-  }
-  function insertSubShot() {
-    const v = $("#video");
-    if (!S.doc || !v.getAttribute("src")) return;
-    if (!S.info || !S.info.has_video) {
-      toast("这是音频，没有画面可以截");
-      return;
-    }
-    if (!S.doc.segments.length) {
-      toast("还没有字幕，先生成字幕再插截图");
-      return;
-    }
-    v.pause();
-    const t = +v.currentTime.toFixed(2);
-    const i = Math.max(0, findIndex(t));
-    S.doc.sub_shots = S.doc.sub_shots || [];
-    if (S.doc.sub_shots.some((x) => Math.abs(x.t - t) < 0.5)) {
-      toast("这个时间已经插过一张了");
-      return;
-    }
-    snapshot();
-    S.doc.sub_shots.push({ t, at: S.doc.segments[i].start });
-    placeSubShots();
-    markDirty();
-    const el = $(`.sub-shot[data-sk="${S.doc.sub_shots.length - 1}"]`);
-    if (el) el.scrollIntoView({ block: "nearest" });
-    toast("截图插在这一句后面了；位置不对可以点图下面的「上移 / 下移」", { ms: 5e3 });
-  }
-  async function moveSubShot(k, act) {
-    const x = (S.doc.sub_shots || [])[k];
-    const segs = S.doc.segments;
-    if (!x) return;
-    if (act === "edit") {
-      const r = await openShotEdit(x.t, x);
-      if (r) {
-        snapshot();
-        setShotProp(x, "crop", r.crop);
-        setShotProp(x, "marks", r.marks);
-        placeSubShots();
-        markDirty();
-        bridge4?.refollowActiveCue();
-      }
-      return;
-    }
-    if (act === "del") {
-      if (!await showConfirm("删掉这张截图？", { okText: "删除", danger: true })) return;
-      snapshot();
-      S.doc.sub_shots.splice(k, 1);
-    } else {
-      const i = findIndex(x.at);
-      const j = act === "up" ? i - 1 : i + 1;
-      if (j < -1 || j >= segs.length) {
-        toast(act === "up" ? "已经在最前面了" : "已经在最后面了");
-        return;
-      }
-      snapshot();
-      x.at = j < 0 ? -1 : segs[j].start;
-    }
-    placeSubShots();
-    markDirty();
-    const el = $(`.sub-shot[data-sk="${k}"]`);
-    if (el && $("#video")?.paused) el.scrollIntoView({ block: "nearest" });
-    else bridge4?.refollowActiveCue();
-  }
-  function doubtIndexes() {
-    if (!S.doc || !(S.doc.doubts || []).length) return [];
-    return S.doc.segments.map((seg, i) => doubtOf(seg) ? i : -1).filter((i) => i >= 0);
-  }
-  function updateDoubtBtn() {
-    const n = doubtIndexes().length;
-    const btn = $("#btnDoubts");
-    btn.hidden = !n;
-    btn.textContent = `存疑 ${n}`;
-  }
-  function playLoop(i) {
-    const seg = S.doc.segments[i];
-    if (!seg) return;
-    $("#optLoop").checked = true;
-    S.loopIdx = i;
-    bridge4?.seek(seg.start, true);
-    const el = ensureCueRendered(i);
-    if (el) {
-      el.scrollIntoView({ block: "center" });
-      S.userScrollAt = Date.now();
-    }
-  }
-  function nextDoubt() {
-    const list2 = doubtIndexes();
-    if (!list2.length) return;
-    const i = list2.find((x) => x > S.active) ?? list2[0];
-    playLoop(i);
-  }
-  function resolveDoubt(i) {
-    const seg = S.doc.segments[i];
-    const d = doubtOf(seg);
-    if (!d) return;
-    snapshot();
-    S.doc.doubts = S.doc.doubts.filter((x) => x !== d);
-    const el = cueEl(i);
-    if (el) {
-      el.classList.remove("doubt");
-      const tag2 = $(".doubt-tag", el);
-      if (tag2) tag2.remove();
-    }
-    updateDoubtBtn();
-    markDirty();
-  }
-  function recordFix(doc, seg, before, after, by) {
-    if (!doc || !seg || !before || before === after) return;
-    const list2 = doc.fixes || (doc.fixes = []);
-    const old = list2.find((f) => Math.abs(f.t - seg.start) < 0.05 && f.after === before);
-    if (old) {
-      old.after = after;
-      if (by === "manual") old.by = "manual";
-    } else {
-      list2.push({ t: seg.start, before, after, by });
-    }
-    if (list2.length > 1500) list2.splice(0, list2.length - 1500);
-  }
-  function snapshot() {
-    pushCueUndo();
-  }
-  function undo() {
-    if (!S.undo.length) return false;
-    const box = $("#cues");
-    const top = box.getBoundingClientRect().top;
-    const first = [...$$(".cue", box)].find((el) => el.getBoundingClientRect().bottom > top);
-    const curSnap = JSON.stringify({
-      segments: JSON.parse(JSON.stringify(S.doc.segments || [])),
-      sub_shots: JSON.parse(JSON.stringify(S.doc.sub_shots || [])),
-      doubts: JSON.parse(JSON.stringify(S.doc.doubts || [])),
-      fixes: JSON.parse(JSON.stringify(S.doc.fixes || []))
-    });
-    S.redo.push(JSON.parse(curSnap));
-    applyCueSnapshot(S.undo.pop());
-    syncUndoButtons();
-    keepCueInPlace(first ? +(first.dataset.i || -1) : -1, renderCues);
-    markDirty();
-    toast("已撤销");
-    return true;
-  }
-  function redo() {
-    if (!S.redo.length) return false;
-    const box = $("#cues");
-    const top = box.getBoundingClientRect().top;
-    const first = [...$$(".cue", box)].find((el) => el.getBoundingClientRect().bottom > top);
-    S.undo.push(JSON.parse(JSON.stringify({
-      segments: S.doc.segments || [],
-      sub_shots: S.doc.sub_shots || [],
-      doubts: S.doc.doubts || [],
-      fixes: S.doc.fixes || []
-    })));
-    applyCueSnapshot(S.redo.pop());
-    syncUndoButtons();
-    keepCueInPlace(first ? +(first.dataset.i || -1) : -1, renderCues);
-    markDirty();
-    toast("已重做");
-    return true;
-  }
-  function caretOffset(el) {
-    const sel = getSelection();
-    if (!sel || !sel.rangeCount || !el.contains(sel.anchorNode)) return null;
-    const r = sel.getRangeAt(0).cloneRange();
-    r.selectNodeContents(el);
-    r.setEnd(sel.anchorNode, sel.anchorOffset);
-    return r.toString().length;
-  }
-  function cueAction(act, i) {
-    const segs = S.doc.segments;
-    const seg = segs[i];
-    if (!seg) return;
-    let split = null;
-    if (act === "split") {
-      const pos = lastCaret.i === i && lastCaret.field === "src" && lastCaret.pos != null ? lastCaret.pos : null;
-      const text2 = seg.text;
-      const at = pos != null && pos > 0 && pos < text2.length ? pos : Math.round(text2.length / 2);
-      snapshot();
-      const mid = +(seg.start + (seg.end - seg.start) * at / Math.max(1, text2.length)).toFixed(2);
-      const part2 = { start: mid, end: seg.end, text: text2.slice(at).trim(), tr: "" };
-      split = { part1: seg, part2, mid, req: { start: seg.start, end: seg.end, before: text2.slice(0, at), after: text2.slice(at), guess: mid } };
-      segs.splice(i + 1, 0, part2);
-      seg.text = text2.slice(0, at).trim();
-      seg.end = mid;
-    } else if (act === "merge") {
-      const next = segs[i + 1];
-      if (!next) {
-        toast("这已经是最后一句了");
-        return;
-      }
-      snapshot();
-      const sep = /[A-Za-z0-9,.!?]$/.test(seg.text) && /^[A-Za-z0-9]/.test(next.text) ? " " : "";
-      seg.text = seg.text + sep + next.text;
-      seg.tr = [seg.tr, next.tr].filter(Boolean).join("");
-      seg.end = next.end;
-      segs.splice(i + 1, 1);
-    } else if (act === "del") {
-      snapshot();
-      segs.splice(i, 1);
-    }
-    keepCueInPlace(i, renderCues);
-    markDirty();
-    if (split) snapSplit(i, split);
-  }
-  async function snapSplit(i, sp) {
-    const v = $("#video");
-    const doc = S.doc;
-    const path = S.path;
-    v.pause();
-    let t = null;
-    try {
-      const r = await Promise.race([
-        api("split_time", { path, lang: doc.lang || "zh", ...sp.req }),
-        new Promise((res) => setTimeout(() => res({}), 15e3))
-      ]);
-      t = r && typeof r.t === "number" ? r.t : null;
-    } catch (_) {
-    }
-    const segs = S.doc === doc ? doc.segments : [];
-    const still = segs[i] === sp.part1 && segs[i + 1] === sp.part2 && sp.part2.start === sp.mid && sp.part1.end === sp.mid;
-    if (!still) return;
-    if (t != null && Math.abs(t - sp.mid) >= 0.05) {
-      sp.part1.end = sp.part2.start = t;
-      keepCueInPlace(i, renderCues);
-      markDirty();
-    }
-    S.userScrollAt = Date.now();
-    bridge4?.seek(sp.part2.start, true);
-  }
-  function markDirty() {
-    if (!S.doc) return;
-    S.dirty = true;
-    updateSaveLabel();
-    clearTimeout(S.saveTimer);
-    S.saveTimer = setTimeout(() => save(), 1200);
-  }
-  function updateSaveLabel() {
-    const b = $("#btnSave");
-    if (!b) return;
-    b.classList.toggle("dirty", S.dirty);
-    b.title = S.dirty ? "有修改还没保存（会自动保存）" : S.lastSaved ? `已保存 ${S.lastSaved}` : "保存（Ctrl+S）";
-    const lbl = $("#saveLabel");
-    if (lbl) lbl.textContent = S.saving ? "保存中…" : S.dirty ? "保存" : S.lastSaved ? "已保存" : "保存";
-  }
-  async function save(quiet = true) {
-    if (!S.doc || !S.path) return;
-    clearTimeout(S.saveTimer);
-    if (S.saving) {
-      await S.saving;
-      if (!S.dirty) return;
-    }
-    const deferClean = !!(S.doc.summary_stale_dismissed && !Array.isArray(S.doc.summary_stale_dismissed_src));
-    if (!deferClean) S.dirty = false;
-    let conflict = false;
-    const run = (async () => {
-      try {
-        const r = await api("save", { path: S.path, doc: S.doc, base_rev: S.rev || 0, force: !!S.forceSave });
-        if (r.conflict) {
-          S.dirty = true;
-          conflict = true;
-          return;
-        }
-        S.rev = r.rev;
-        S.lastSaved = r.updated;
-        S.docStale = !!r.stale;
-        if (Array.isArray(r.summary_stale_dismissed_src)) S.doc.summary_stale_dismissed_src = r.summary_stale_dismissed_src;
-        else delete S.doc.summary_stale_dismissed_src;
-        if (deferClean) S.dirty = false;
-        const staleChanged = "summary_outdated" in r && !!r.summary_outdated !== S.summaryOutdated;
-        if ("summary_outdated" in r) S.summaryOutdated = !!r.summary_outdated;
-        const changesChanged = "summary_changes" in r && r.summary_changes !== S.summaryChanges;
-        if ("summary_changes" in r) S.summaryChanges = r.summary_changes;
-        if (staleChanged || changesChanged) bridge4?.renderSummaryStale();
-        bridge4?.syncLibFromDoc();
-        if (!quiet) toast("已保存");
-      } catch (e) {
-        S.dirty = true;
-        fail(new Error("保存失败：" + e.message));
-      }
-    })();
-    S.saving = run;
-    updateSaveLabel();
-    await run;
-    S.saving = null;
-    updateSaveLabel();
-    if (conflict) await onSaveConflict();
-  }
-  async function onSaveConflict() {
-    if (S.closing) {
-      S.dirty = false;
-      return;
-    }
-    if (S.conflictAsking) return;
-    S.conflictAsking = true;
-    try {
-      const reload = await showConfirm(
-        "这节课刚刚被后台的自动整理更新了（字幕、课程重点等）。\n\n确定：重新打开，看自动整理的结果（你刚才没保存的修改会丢掉）\n取消：保留你现在的版本，覆盖自动整理的结果",
-        { title: "文件已被后台更新", okText: "重新打开", cancelText: "保留我的版本" }
-      );
-      if (reload) {
-        S.dirty = false;
-        clearTimeout(S.saveTimer);
-        await bridge4?.openPath(S.path);
-      } else {
-        S.forceSave = true;
-        try {
-          await save();
-        } finally {
-          S.forceSave = false;
-        }
-      }
-    } finally {
-      S.conflictAsking = false;
-    }
-  }
-  async function flushSave() {
-    await bridge4?.savePosition(true);
-    if (S.dirty) await save();
-    else if (S.saving) await S.saving;
-    return true;
-  }
-  async function useVersion(which) {
-    if (!S.doc) return;
-    if (which === "clear") {
-      if (!S.doc.segments.length) return;
-      if (!await showConfirm("清空这节课的字幕？清空前会自动留一个历史版本，随时能恢复。", { okText: "清空", danger: true })) return;
-      S.doc.versions = S.doc.versions || [];
-      S.doc.versions.unshift({ at: (/* @__PURE__ */ new Date()).toLocaleString("zh-CN", { hour12: false }), count: S.doc.segments.length, segments: S.doc.segments });
-      S.doc.versions = S.doc.versions.slice(0, 5);
-      S.doc.segments = [];
-      S.doc.doubts = [];
-      S.undo = [];
-      S.redo = [];
-      renderCues();
-      markDirty();
-      bridge4?.updateButtons();
-      return;
-    }
-    const idx = +which;
-    const ver = S.doc.versions?.[idx];
-    if (!ver) return;
-    if (!await showConfirm(`恢复到 ${ver.at} 的版本（${ver.count} 句）？现在的字幕会放进历史版本里。`, { okText: "恢复" })) return;
-    const cur = S.doc.segments;
-    S.doc.versions.splice(idx, 1);
-    if (cur.length) S.doc.versions.unshift({ at: (/* @__PURE__ */ new Date()).toLocaleString("zh-CN", { hour12: false }), count: cur.length, segments: cur });
-    S.doc.versions = S.doc.versions.slice(0, 5);
-    S.doc.segments = ver.segments;
-    S.undo = [];
-    S.redo = [];
-    renderCues();
-    markDirty();
-    bridge4?.updateButtons();
-  }
-  function bindSubtitles(b) {
-    bridge4 = b;
-    const cues = $("#cues");
-    if (!cues) return;
-    cues.addEventListener("wheel", () => {
-      S.userScrollAt = Date.now();
-    }, { passive: true });
-    cues.addEventListener("pointerdown", () => {
-      S.userScrollAt = Date.now();
-    });
-    cues.addEventListener("click", (e) => {
-      const target = e.target;
-      const ss = target.closest("[data-ss]");
-      if (ss) {
-        const k = +(ss.closest(".sub-shot")?.dataset.sk ?? -1);
-        const x = S.doc?.sub_shots?.[k];
-        if (!x) return;
-        if (ss.dataset.ss === "copy" || ss.dataset.ss === "save") {
-          api(ss.dataset.ss === "copy" ? "shot_copy" : "shot_save", {
-            path: S.path,
-            t: x.t,
-            crop: x.crop || null,
-            marks: x.marks || null,
-            name: `${S.doc.title}_${fmt(x.t).replace(/:/g, "-")}`
-          }).then((r) => toast(ss.dataset.ss === "copy" ? "已复制到剪贴板" : r.path ? "已保存：" + r.path : "")).catch(fail);
-          return;
-        }
-        if (ss.dataset.ss === "size") {
-          e.stopPropagation();
-          const shotEl = ss.closest(".sub-shot");
-          const imgEl = shotEl?.querySelector("img");
-          openSizeMenu(ss, {
-            w: x.w || null,
-            cur: imgEl ? imgEl.clientWidth : 480,
-            set: (v) => {
-              setShotProp(x, "w", v);
-              if (shotEl) {
-                shotEl.style.maxWidth = v ? `${v + 2}px` : "";
-                shotEl.classList.toggle("sized", !!v);
-              }
-            },
-            all: sizeAllShots
-          });
-          return;
-        }
-        moveSubShot(k, ss.dataset.ss);
-        return;
-      }
-      const simg = target.closest(".sub-shot img");
-      if (simg?.src) {
-        bridge4?.showLightbox(simg.src);
-        return;
-      }
-      const ts = target.closest(".ts, .tslink");
-      if (ts) {
-        const t = ts.dataset.t != null ? +ts.dataset.t : S.doc.segments[+(ts.closest(".cue")?.dataset.i ?? -1)]?.start;
-        if (t != null) bridge4?.seek(t, true);
-        return;
-      }
-      const db = target.closest("[data-doubt]");
-      if (db) {
-        const i = +(db.closest(".cue")?.dataset.i ?? -1);
-        if (db.dataset.doubt === "play") playLoop(i);
-        else resolveDoubt(i);
-        return;
-      }
-      const act = target.closest("[data-act]");
-      if (act) {
-        const i = +(act.closest(".cue")?.dataset.i ?? -1);
-        cueAction(act.dataset.act, i);
-        return;
-      }
-      const cue = target.closest(".cue");
-      if (cue && !target.closest(".cue-tools, [data-act], [data-doubt], [data-ss]") && !(getSelection()?.toString() || "")) {
-        const i = +(cue.dataset.i ?? -1);
-        const seg = S.doc?.segments?.[i];
-        if (seg) bridge4?.seek(seg.start, true);
-      }
-    });
-    cues.addEventListener("focusin", (e) => {
-      const el = e.target.closest(".src, .tr");
-      if (!el) return;
-      S.editing = el;
-      const i = +(el.closest(".cue")?.dataset.i ?? -1);
-      const seg = S.doc?.segments?.[i];
-      if (seg) {
-        const raw = el.classList.contains("src") ? seg.text : seg.tr || "";
-        if (el.querySelector("mark")) el.textContent = raw;
-        el.dataset.before = raw;
-      }
-      el.dataset.snap = "0";
-    });
-    cues.addEventListener("focusout", (e) => {
-      const el = e.target.closest(".src, .tr");
-      if (el) {
-        if (el.classList.contains("src") && el.dataset.before !== void 0) {
-          const i = +(el.closest(".cue")?.dataset.i ?? -1);
-          recordFix(S.doc, S.doc?.segments?.[i], el.dataset.before, el.textContent || "", "manual");
-          delete el.dataset.before;
-        }
-        if (S.searchQuery) {
-          const i = +(el.closest(".cue")?.dataset.i ?? -1);
-          const seg = S.doc?.segments?.[i];
-          if (seg) highlightPlainText(el, el.classList.contains("src") ? seg.text : seg.tr || "", S.searchQuery);
-        }
-      }
-      if (S.editing === el) S.editing = null;
-    });
-    cues.addEventListener("input", (e) => {
-      const el = e.target.closest(".src, .tr");
-      if (!el) return;
-      if (el.dataset.snap !== "1") {
-        snapshot();
-        el.dataset.snap = "1";
-      }
-      const i = +(el.closest(".cue")?.dataset.i ?? -1);
-      const seg = S.doc?.segments?.[i];
-      if (!seg) return;
-      if (el.classList.contains("src")) seg.text = el.textContent || "";
-      else seg.tr = el.textContent || "";
-      markDirty();
-    });
-    cues.addEventListener("keyup", (e) => {
-      const el = e.target.closest(".src, .tr");
-      if (el) lastCaret = { i: +(el.closest(".cue")?.dataset.i ?? -1), field: el.classList.contains("src") ? "src" : "tr", pos: caretOffset(el) };
-    });
-    cues.addEventListener("mouseup", (e) => {
-      const el = e.target.closest(".src, .tr");
-      if (el) lastCaret = { i: +(el.closest(".cue")?.dataset.i ?? -1), field: el.classList.contains("src") ? "src" : "tr", pos: caretOffset(el) };
-    });
-    $("#btnUndo").onclick = () => undo();
-    const btnRedo = $("#btnRedo");
-    if (btnRedo) btnRedo.onclick = () => redo();
-    $("#btnDoubts").onclick = nextDoubt;
-    $("#btnSubShot").onclick = () => {
-      if (!S.job) insertSubShot();
-    };
-    $("#optReviewed").onchange = (e) => {
-      if (S.doc) {
-        S.doc.reviewed = e.target.checked;
-        markDirty();
-      }
-    };
-  }
-
-  // src/modules/player.ts
-  var bridge5 = null;
-  var posAt = 0;
-  var cueFollowFrame = 0;
-  var lastOverlayKey = "";
-  function resetOverlayCache() {
-    lastOverlayKey = "";
-  }
-  function savePosition(force = false) {
-    const v = $("#video");
-    if (!v || !S.path || S.resumePending || !v.getAttribute("src") || !isFinite(v.duration) || !v.duration) {
-      return Promise.resolve();
-    }
-    const now = Date.now();
-    if (!force && now - posAt < 5e3) return Promise.resolve();
-    posAt = now;
-    const t = v.currentTime > v.duration - 3 ? 0 : v.currentTime;
-    bridge5?.patchLibDomOnly(S.path, { pos: t, duration: v.duration });
-    return api("position", { path: S.path, t, d: v.duration }).catch(() => {
-    });
-  }
-  function setupPlayer(d) {
-    const v = $("#video");
-    const audio = !d.info.has_video;
-    $("#playerWrap").classList.toggle("audio", audio);
-    $("#audioCover").hidden = !audio;
-    $("#audioName").textContent = d.doc.title;
-    S.srcSeq = (S.srcSeq || 0) + 1;
-    v.removeAttribute("src");
-    v.load();
-    resetOverlayCache();
-    applyLayout();
-    if (d.src) setSource(d.src);
-  }
-  function setSource(src) {
-    const v = $("#video");
-    const seq = S.srcSeq = (S.srcSeq || 0) + 1;
-    const path = S.path;
-    S.resumePending = S.resumeAt > 3;
-    v.src = src;
-    v.playbackRate = +($("#speed")?.value || 1);
-    v.addEventListener("loadedmetadata", () => {
-      if (seq !== S.srcSeq || S.path !== path) return;
-      const j = S.jumpTo;
-      if (j && S.path && j.path === S.path.toLowerCase()) {
-        S.jumpTo = null;
-        S.resumePending = false;
-        v.currentTime = Math.min(j.t, Math.max(0, (v.duration || j.t) - 1));
-        v.play().catch(() => {
-        });
-        return;
-      }
-      const t = S.resumeAt;
-      if (S.resumePending && t < (v.duration || 0) - 3) {
-        v.currentTime = t;
-        toast(`从上次的 ${fmt(t)} 继续`, {
-          action: { label: "从头播放", run: () => {
-            v.currentTime = 0;
-            savePosition(true);
-          } },
-          ms: 6e3
-        });
-      }
-      S.resumePending = false;
-    }, { once: true });
-  }
-  var FOLLOW_KEEP = 3;
-  function followCue(i) {
-    const box = $("#cues");
-    if (!box) return;
-    const el = ensureCueRendered(i);
-    if (!el) return;
-    const B = box.getBoundingClientRect();
-    const r = el.getBoundingClientRect();
-    const below = cueEl(Math.min(i + FOLLOW_KEEP, S.doc.segments.length - 1)) || el;
-    if (r.top >= B.top && r.bottom <= B.bottom && below.getBoundingClientRect().bottom <= B.bottom) return;
-    const top = cueEl(Math.max(0, i - FOLLOW_KEEP + 1)) || el;
-    const preferred = top.getBoundingClientRect().top - B.top - 4;
-    const ensureVisible = r.height <= B.height - 8 ? r.bottom - B.bottom + 4 : r.top - B.top - 4;
-    box.scrollTo({ top: box.scrollTop + Math.max(preferred, ensureVisible), behavior: "smooth" });
-  }
-  function refollowActiveCue() {
-    const v = $("#video");
-    const box = $("#cues");
-    if (!v || !box || v.paused || !S.settings?.follow || isEditing() || Date.now() - S.userScrollAt < 2500 || cueFollowFrame) return;
-    cueFollowFrame = requestAnimationFrame(() => {
-      cueFollowFrame = 0;
-      if (v.paused || !S.settings?.follow || isEditing()) return;
-      const behavior = box.style.scrollBehavior;
-      box.style.scrollBehavior = "auto";
-      updateActive(true);
-      box.style.scrollBehavior = behavior;
-    });
-  }
-  function updateLoopHint() {
-    const on = $("#optLoop")?.checked;
-    const seg = on && S.doc && S.loopIdx != null ? S.doc.segments[S.loopIdx] : null;
-    const text2 = !on ? "" : seg ? `正在循环 ${fmt(seg.start)} 这一句` : "单句循环已打开";
-    const h = $("#loopHint");
-    if (!h) return;
-    if (h.textContent !== text2) h.textContent = text2;
-    h.hidden = !on;
-  }
-  function updateActive(force = false, preservePlayback = false) {
-    if (!S.doc) return;
-    const v = $("#video");
-    const t = v.currentTime || 0;
-    const segs = S.doc.segments || [];
-    let i = findIndex(t);
-    if ($("#optLoop")?.checked && S.loopIdx != null && segs[S.loopIdx] && !v.paused) {
-      const seg = segs[S.loopIdx];
-      if (t >= seg.end - 0.03 || t < seg.start - 0.5) {
-        v.currentTime = seg.start;
-        return;
-      }
-      i = S.loopIdx;
-    }
-    if (i !== S.active || force) {
-      const old = cueEl(S.active);
-      if (old) old.classList.remove("active");
-      S.active = i;
-      const el = cueEl(i) || (!preservePlayback && S.settings?.follow && !v.paused ? ensureCueRendered(i) : null);
-      if (el) {
-        el.classList.add("active");
-        const recentlyScrolled = Date.now() - S.userScrollAt < 2500;
-        if (S.settings?.follow && !isEditing() && !recentlyScrolled && !v.paused && !preservePlayback) {
-          followCue(i);
-        }
-      }
-    }
-    updateLoopHint();
-    if (S.settings?.overlay) {
-      const seg = segs[i];
-      const show = !!(seg && t <= seg.end + 0.6);
-      const srcText = show ? seg.text || "" : "";
-      const trText = show && S.settings.show_tr && seg.tr ? seg.tr : "";
-      const key = `${i}|${show ? 1 : 0}|${srcText}|${trText}`;
-      if (key !== lastOverlayKey) {
-        lastOverlayKey = key;
-        const ov = $("#overlay");
-        ov.textContent = "";
-        if (show) {
-          ov.appendChild(document.createTextNode(srcText));
-          if (trText) {
-            const sp = document.createElement("span");
-            sp.className = "o-tr";
-            sp.textContent = trText;
-            ov.appendChild(sp);
-          }
-        }
-      }
-    } else if (lastOverlayKey) {
-      lastOverlayKey = "";
-      const ov = $("#overlay");
-      if (ov) ov.textContent = "";
-    }
-  }
-  function seek(t, play = false) {
-    const v = $("#video");
-    if (!v || !v.getAttribute("src")) return;
-    v.currentTime = Math.max(0, t + 0.01);
-    if (play) v.play().catch(() => {
-    });
-    setTimeout(() => updateActive(true), 30);
-  }
-  async function openPath(path) {
-    if (S.job && !(S.jobInfo && S.jobInfo.id === S.job && S.jobInfo.detachable)) {
-      toast("这个任务做完前不能切换（只要几十秒），请稍等或点上方的「取消」", { error: true });
-      return;
-    }
-    const seq = S.openSeq = (S.openSeq || 0) + 1;
-    if (S.chatAbort && S.chatAbort.isChat) {
-      try {
-        S.chatAbort.abort();
-      } catch (_) {
-      }
-      S.chatAbort = null;
-    }
-    const BOOK_RE = window.BOOK_FILE_RE;
-    const want = BOOK_RE.test(path) ? "book" : "course";
-    if (S.view !== want) bridge5?.switchView(want);
-    try {
-      await bridge5?.flushSave();
-      if (seq !== S.openSeq) return;
-      const d = await api("open", { path });
-      if (seq !== S.openSeq) return;
-      if (S.job && S.jobInfo && S.jobInfo.path !== d.path) {
-        S.detached.set(S.job, S.jobInfo);
-        if (S.jobInfo.label !== "正在准备播放…") {
-          toast(`《${S.jobInfo.title}》的「${S.jobInfo.label.replace(/[…\s]+$/, "").replace(/中$/, "")}」会在后台接着做，做完会提示你`, { ms: 7e3 });
-        }
-        S.job = null;
-        S.chatAbort = null;
-        bridge5?.updateButtons();
-      }
-      bridge5?.stopTts();
-      if (d.kind === "book") {
-        bridge5?.openBook(d);
-        return;
-      }
-      bridge5?.setMode("media");
-      S.resumeAt = d.position || 0;
-      S.path = d.path;
-      S.doc = d.doc;
-      S.info = d.info;
-      S.undo = [];
-      S.redo = [];
-      S.sumUndo = [];
-      S.sumRedo = [];
-      S.active = -1;
-      S.dirty = false;
-      bridge5?.revealInLibrary(d.path);
-      $("#optLoop").checked = false;
-      S.loopIdx = null;
-      updateLoopHint();
-      S.docStale = (bridge5?.libFiles() || []).some((it) => it.stale && it.path.toLowerCase() === d.path.toLowerCase());
-      S.lastSaved = d.doc.updated || null;
-      S.rev = d.doc.rev || 0;
-      S.summaryChanges = d.summary_changes || 0;
-      S.summaryOutdated = !!d.summary_outdated;
-      S.pending = d.pending || [];
-      S.noSummary = !!d.no_summary;
-      S.folderAsr = d.folder_asr || "";
-      $("#btnUndo").disabled = true;
-      $("#empty").hidden = true;
-      $("#stageMain").hidden = false;
-      $("#fileTitle").textContent = d.doc.title;
-      $("#fileTitle").title = d.path;
-      document.title = `${d.doc.title} - 猛人学习`;
-      if (bridge5?.isSummaryEditing()) bridge5.toggleSummaryEdit(false);
-      setupPlayer(d);
-      bridge5?.renderTeacherSelect();
-      renderCues();
-      bridge5?.renderSummary();
-      bridge5?.renderChat();
-      bridge5?.updateButtons();
-      updateSaveLabel();
-      $("#optReviewed").checked = !!S.doc.reviewed;
-      bridge5?.renderLibrary();
-      bridge5?.busyNotice(d);
-      if (d.convert_job) {
-        bridge5?.runJob(d.convert_job, "正在准备播放…", {
-          onDone: (job) => setSource(job.result.src),
-          detachable: true,
-          quiet: true
-        });
-      }
-    } catch (e) {
-      if (seq === S.openSeq) fail(e);
-    }
-  }
-  function bindPlayer(b) {
-    bridge5 = b;
-    const v = $("#video");
-    if (!v) return;
-    v.addEventListener("timeupdate", () => {
-      updateActive();
-      savePosition();
-    });
-    v.addEventListener("pause", () => savePosition(true));
-    v.addEventListener("ended", () => {
-      savePosition(true);
-    });
-    v.addEventListener("seeked", () => updateActive(true));
-    $("#speed").onchange = (e) => {
-      v.playbackRate = +e.target.value;
-    };
-    $("#optFollow").onchange = (e) => {
-      S.settings.follow = e.target.checked;
-      savePrefs();
-    };
-    $("#optTr").onchange = (e) => {
-      S.settings.show_tr = e.target.checked;
-      applyLayout();
-      savePrefs();
-    };
-    $("#optOverlay").onchange = (e) => {
-      S.settings.overlay = e.target.checked;
-      resetOverlayCache();
-      applyLayout();
-      savePrefs();
-      updateActive(true);
-    };
-    $("#optLoop").onchange = (e) => {
-      const on = e.target.checked;
-      S.loopIdx = on ? S.active >= 0 ? S.active : Math.max(0, findIndex(v.currentTime || 0)) : null;
-      updateLoopHint();
-    };
-    $("#loopHint").onclick = () => {
-      $("#optLoop").checked = false;
-      S.loopIdx = null;
-      updateLoopHint();
-    };
-  }
-
-  // src/modules/library.ts
-  var BOOK_EXTS = ["pdf", "docx", "doc", "epub", "mobi", "azw3", "azw", "pptx", "ppt", "txt", "md"];
-  var BOOK_FILE_RE = new RegExp(`\\.(${BOOK_EXTS.join("|")})$`, "i");
-  var bridge6 = null;
-  var patchLibTimer = null;
-  var libKind = () => S.view === "book" ? "book" : "media";
-  var kindOf = (it) => it.kind || (BOOK_FILE_RE.test(it.path) ? "book" : "media");
-  function libFiles(nodes = S.lib) {
-    const out = [];
-    for (const n of nodes || []) {
-      if (n.type === "folder") out.push(...libFiles(n.children));
-      else out.push(n);
-    }
-    return out;
-  }
-  function libNode(path, nodes = S.lib) {
-    const p = (path || "").toLowerCase();
-    for (const n of nodes || []) {
-      if (n.path.toLowerCase() === p) return n;
-      if (n.type === "folder") {
-        const f = libNode(path, n.children);
-        if (f) return f;
-      }
-    }
-    return null;
-  }
-  function insideDir(file, dir) {
-    const a = (file || "").toLowerCase().replace(/[\\/]+$/, "");
-    const b = (dir || "").toLowerCase().replace(/[\\/]+$/, "");
-    return !!a && !!b && a.startsWith(b + "\\");
-  }
-  function libAsr(path) {
-    let found = "";
-    const walk = (nodes) => {
-      for (const n of nodes || []) {
-        if (n.type !== "folder" || !insideDir(path, n.path)) continue;
-        if (n.asr) found = n.asr;
-        walk(n.children);
-      }
-    };
-    walk(S.lib);
-    return found;
-  }
-  function asrDefault(lang) {
-    return lang === "en" ? S.settings.asr_en : S.folderAsr || S.settings.asr_zh;
-  }
-  function libNoSummary(path) {
-    let no = false;
-    const walk = (nodes) => {
-      for (const n of nodes || []) {
-        if (n.type !== "folder" || !insideDir(path, n.path)) continue;
-        if (n.summary === "off") no = true;
-        else if (n.summary === "on") no = false;
-        walk(n.children);
-      }
-    };
-    walk(S.lib);
-    return no;
-  }
-  var STEP_LABEL = {
-    transcribe: "生成字幕",
-    correct: "AI 校对",
-    frames: "找关键帧（已去掉）",
-    recheck: "用画面复核存疑句（已去掉）",
-    translate: "翻译",
-    summary: "课程重点",
-    review: "查漏补缺",
-    terms: "新术语",
-    chapters: "分章",
-    organize: "逐章整理",
-    overview: "全书总览"
-  };
-  function pendingTag(it) {
-    const left = it.pending || [];
-    const done = it.book ? it.book.total && it.book.done === it.book.total : it.summary || it.no_summary && it.subs;
-    if (!done || !left.length) return "";
-    return `<span class="tag warn" title="一键整理还差：${left.map((n) => STEP_LABEL[n] || n).join("、")}">未整理完</span>`;
-  }
-  function itemMatchFilter(it) {
-    const f = S.libFilter || "all";
-    if (f === "all") return true;
-    if (f === "unorganized") return it.book ? !(it.book.done > 0) : !it.subs && !it.summary;
-    if (f === "unreviewed") return !it.reviewed && (!!it.subs || (it.doubts || 0) > 0);
-    if (f === "done") return it.book ? it.book.total > 0 && it.book.done === it.book.total : !!it.reviewed || !!it.clipped;
-    return true;
-  }
-  function itemHTML(it, depth = 0, parent = "") {
-    const tags = [];
-    if (it.book) tags.push(`<span class="tag ${it.book.done ? "ok" : ""}">整理 ${it.book.done}/${it.book.total}</span>`);
-    if (it.subs) tags.push(`<span class="tag ok" title="这节课的字幕有 ${it.subs} 句">字幕 ${it.subs} 句</span>`);
-    if (it.doubts && !it.reviewed) tags.push(`<span class="tag warn" title="AI 校对标出 ${it.doubts} 句存疑">存疑 ${it.doubts}</span>`);
-    const summaryOutdated = it.summary_outdated == null ? !it.summary_stale_dismissed && (it.summary_changes || 0) >= SUMMARY_STALE_AT : it.summary_outdated;
-    if (it.summary) {
-      tags.push(summaryOutdated ? `<span class="tag warn" title="生成课程重点之后，字幕又改了 ${it.summary_changes} 句">重点待更新</span>` : '<span class="tag acc">重点</span>');
-    }
-    if (pendingTag(it)) tags.push(pendingTag(it));
-    if (bgTag(it)) tags.push(bgTag(it));
-    if (it.reviewed) tags.push('<span class="tag ok">已校对</span>');
-    if (it.clipped) {
-      tags.push(it.stale ? '<span class="tag warn" title="剪藏后又改过，再剪藏一次才会更新 Obsidian">待更新剪藏</span>' : '<span class="tag" title="Obsidian 里的笔记和软件里的内容一致">已剪藏</span>');
-    }
-    if (it.pos && it.duration) tags.push(`<span class="lib-pos-txt">看到 ${fmt(it.pos)}</span>`);
-    const pct = it.pos && it.duration ? Math.min(100, it.pos / it.duration * 100) : 0;
-    const dot = it.clipped && !it.stale ? "done" : it.subs || it.book && it.book.done ? "has" : "";
-    const checked = S.libSelected.has(it.path) ? " checked" : "";
-    const active2 = S.path && it.path.toLowerCase() === S.path.toLowerCase() ? " active" : "";
-    return `<div class="lib-item${active2}${checked ? " selected" : ""}" data-open="${esc(it.path)}" title="${esc(it.path)}"
-    draggable="true" data-drag="${esc(it.path)}" data-parent="${esc(parent)}" data-fname="${esc(it.fname || "")}" data-num="${it.num ? 1 : 0}" style="--depth:${depth}">
-    ${S.libSelectMode ? `<input type="checkbox" class="lib-chk"${checked}>` : ""}
-    <i class="dot ${dot}"></i><div class="lib-name">${esc(it.name)}</div>
-    ${tags.length ? `<div class="lib-meta">${tags.join("")}</div>` : ""}
-    ${pct ? `<div class="lib-prog"><i style="width:${pct.toFixed(1)}%"></i></div>` : ""}</div>`;
-  }
-  function kindCount(n) {
-    if (n.type !== "folder") return kindOf(n) === libKind() && itemMatchFilter(n) ? 1 : 0;
-    return n.children.reduce((s, c) => s + kindCount(c), 0);
-  }
-  function libMatch(n, q, chain) {
-    if (n.type === "folder") {
-      if (!kindCount(n) && !(n.top && (!n.count || n.missing) && S.libFilter === "all")) return false;
-      if (!q) return true;
-      return (chain + " " + n.name).toLowerCase().includes(q) || n.children.some((c) => libMatch(c, q, chain + " " + n.name));
-    }
-    if (kindOf(n) !== libKind() || !itemMatchFilter(n)) return false;
-    return !q || (chain + " " + n.name).toLowerCase().includes(q);
-  }
-  function folderHTML(n, depth, parent, q, chain) {
-    const kids = n.children.filter((c) => libMatch(c, q, chain + " " + n.name));
-    const open = q || S.libFilter !== "all" || !n.collapsed;
-    const t = n.teacher && bridge6?.teacherById(n.teacher);
-    return `<div class="lib-group ${open ? "" : "collapsed"} ${n.top ? "top" : ""}">
-    <div class="lib-ghead" data-folder="${esc(n.path)}" draggable="true" data-drag="${esc(n.path)}" data-parent="${esc(parent)}"
-      data-fname="${esc(n.fname || "")}" data-num="${n.num ? 1 : 0}" style="--depth:${depth}" title="${esc(n.path)}">
-      <svg class="caret" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
-      <span class="lib-gname">${esc(n.name)}</span>
-      ${t ? `<span class="lib-gteacher" title="这个文件夹的课用这位老师的术语表">${esc(t.name)}</span>` : ""}
-      ${n.summary === "off" ? '<span class="lib-gteacher" title="这个文件夹的课不写课程重点">不写重点</span>' : n.summary === "on" ? '<span class="lib-gteacher" title="上层设了不写课程重点，这个文件夹单独设成要写">写重点</span>' : ""}
-      ${n.asr ? `<span class="lib-gteacher" title="这个文件夹的中文课用${n.asr === "doubao" ? "豆包语音" : "本机识别"}生成字幕">${n.asr === "doubao" ? "豆包" : "本机识别"}</span>` : ""}
-      <span class="lib-gcount">${kindCount(n)}</span>
-      <button class="lib-more" data-more="${esc(n.path)}" title="更多">⋯</button>
-    </div>
-    ${n.missing ? `<div class="lib-missing" style="--depth:${depth}">找不到这个文件夹，可能被移动或删除了</div>` : ""}
-    <div class="lib-items">${kids.map((c) => nodeHTML(c, depth + 1, n.path, q, chain + " " + n.name)).join("") || (n.missing ? "" : `<div class="lib-missing muted" style="--depth:${depth + 1}">${n.count ? libKind() === "book" ? "这里没有匹配的书和文档" : "这里没有匹配的课程" : "没有音视频和文档"}</div>`)}</div>
-  </div>`;
-  }
-  function nodeHTML(n, depth, parent, q, chain) {
-    return n.type === "folder" ? folderHTML(n, depth, parent, q, chain) : itemHTML(n, depth, parent);
-  }
-  function revealInLibrary(path) {
-    let changed = false;
-    const walk = (nodes) => {
-      for (const n of nodes || []) {
-        if (n.type !== "folder" || !insideDir(path, n.path)) continue;
-        if (n.collapsed) {
-          n.collapsed = false;
-          changed = true;
-          api("library_set", { path: n.path, collapsed: false }).catch(() => {
-          });
-        }
-        walk(n.children);
-      }
-    };
-    walk(S.lib);
-    if (changed) renderLibrary();
-  }
-  function renderLibrary() {
-    const searchEl = $("#libSearch");
-    const q = (searchEl?.value || "").trim().toLowerCase();
-    const body = $("#libBody");
-    if (!body) return;
-    if (S.libError && !S.lib.length) {
-      body.innerHTML = `<div class="lib-empty">媒体库暂时读不出来：<br>${esc(S.libError)}<br>点上面的「刷新」重试。</div>`;
-      return;
-    }
-    if (!S.lib.length) {
-      body.innerHTML = '<div class="lib-empty">还没有添加文件。<br>点上面的 <b>＋文件夹</b> 一次加入整个文件夹（含子文件夹）里的视频、音频和文档，以后点哪个看哪个。</div>';
-      return;
-    }
-    const scroll = body.scrollTop;
-    body.innerHTML = S.lib.filter((n) => libMatch(n, q, "")).map((n) => nodeHTML(n, 0, "", q, "")).join("") || `<div class="lib-empty">${q || S.libFilter !== "all" ? "没有找到匹配的文件。" : libKind() === "book" ? "媒体库里还没有书。<br>加进来的文件夹里的 PDF、Word、EPUB、MOBI、PPT 会列在这里；也可以点上面的 <b>＋文件</b> 单独加一本。" : "媒体库里还没有视频、音频。<br>加进来的文件夹里的视频、音频会列在这里。"}</div>`;
-    body.scrollTop = scroll;
-    syncBatchBar();
-  }
-  function syncBatchBar() {
-    const bar = $("#libBatchBar");
-    if (!bar) return;
-    bar.hidden = !S.libSelectMode;
-    const cnt = $("#libSelCount");
-    if (cnt) cnt.textContent = `已选 ${S.libSelected.size} 项`;
-    const btn = $("#btnLibBatchQueue");
-    if (btn) btn.disabled = S.libSelected.size === 0;
-  }
-  function patchLibDomOnly(path, patch) {
-    if (!path) return;
-    const p = path.toLowerCase();
-    for (const it of libFiles()) {
-      if (it.path.toLowerCase() === p) Object.assign(it, patch);
-    }
-    const el = $$("#libBody .lib-item").find((e) => (e.dataset.open || "").toLowerCase() === p);
-    if (!el) return;
-    const pct = patch.pos && patch.duration ? Math.min(100, patch.pos / patch.duration * 100) : 0;
-    let prog = $(".lib-prog", el);
-    if (pct > 0) {
-      if (!prog) {
-        prog = document.createElement("div");
-        prog.className = "lib-prog";
-        prog.innerHTML = "<i></i>";
-        el.appendChild(prog);
-      }
-      const bar = $("i", prog);
-      if (bar) bar.style.width = `${pct.toFixed(1)}%`;
-    } else if (prog) {
-      prog.remove();
-    }
-    let posSpan = $(".lib-pos-txt", el);
-    if (patch.pos && patch.duration) {
-      if (!posSpan) {
-        let meta = $(".lib-meta", el);
-        if (!meta) {
-          meta = document.createElement("div");
-          meta.className = "lib-meta";
-          el.appendChild(meta);
-        }
-        posSpan = document.createElement("span");
-        posSpan.className = "lib-pos-txt";
-        meta.appendChild(posSpan);
-      }
-      posSpan.textContent = `看到 ${fmt(patch.pos)}`;
-    } else if (posSpan) {
-      posSpan.remove();
-    }
-  }
-  function patchLib(path, patch, later = false) {
-    if (!path) return;
-    const p = path.toLowerCase();
-    for (const it of libFiles()) if (it.path.toLowerCase() === p) Object.assign(it, patch);
-    clearTimeout(patchLibTimer);
-    if (later) patchLibTimer = setTimeout(renderLibrary, 800);
-    else renderLibrary();
-  }
-  function syncLibFromDoc() {
-    if (!S.doc || !S.path) return;
-    if (S.doc.kind === "book") {
-      const chs = S.doc.chapters || [];
-      patchLib(S.path, { book: { done: chs.filter((c) => (c.md || "").trim()).length, total: chs.length }, clipped: !!S.doc.clip, pending: S.pending || [] });
-      return;
-    }
-    patchLib(S.path, {
-      subs: S.doc.segments.length,
-      summary: !!(S.doc.summary || "").trim(),
-      clipped: !!S.doc.clip,
-      stale: !!S.docStale,
-      reviewed: !!S.doc.reviewed,
-      duration: S.doc.duration,
-      doubts: (S.doc.doubts || []).length,
-      summary_changes: S.summaryChanges || 0,
-      summary_outdated: S.summaryOutdated,
-      pending: S.pending || []
-    });
-  }
-  async function loadLibrary(groups) {
-    if (groups) {
-      S.lib = groups;
-      S.libError = "";
-    } else {
-      try {
-        const r = await api("library");
-        S.lib = r.groups;
-        S.libError = "";
-      } catch (e) {
-        S.libError = e.message || String(e);
-        if (!S.lib.length) fail(e);
-      }
-    }
-    renderLibrary();
-    applyAreaText();
-    if (S.path && S.mode !== "book") {
-      const cur = libFiles().find((it) => it.path.toLowerCase() === S.path.toLowerCase());
-      if (cur) S.docStale = !!cur.stale;
-    }
-  }
-  function folderMenu(path, x, y) {
-    const n = libNode(path);
-    if (!n || !bridge6) return;
-    showCtx(x, y, `<div class="menu-label">这个文件夹的老师 / 术语表</div>
-    <select data-a="teacher">${bridge6.teacherOptions(n.teacher, n.top ? "不指定" : "不指定（沿用上一层）")}</select>
-    <div class="menu-label">生成字幕用（这里的中文课）</div>
-    <select data-a="asr">${[["", n.top ? "按设置里的默认" : "沿用上一层"], ["local", "本机识别（免费）"], ["doubao", "豆包语音（术语多的课）"]].map(([v, t]) => `<option value="${v}" ${v === (n.asr || "") ? "selected" : ""}>${t}</option>`).join("")}</select>
-    <button class="menu-item" data-a="bgall" title="定好整理规则，把这个文件夹里没整理完的课排进后台整理">整个文件夹排进后台整理…</button>
-    <button class="menu-item" data-a="nosum">${n.no_summary ? "✓ " : ""}这里的课不写课程重点</button>
-    <button class="menu-item" data-a="rename">重命名…</button>
-    <button class="menu-item" data-a="rescan">重新扫描</button>
-    <button class="menu-item" data-a="reveal">在资源管理器中打开</button>
-    <button class="menu-item" data-a="distill">用这个文件夹的课蒸馏一位老师…</button>
-    ${n.top ? '<button class="menu-item danger" data-a="remove">从媒体库移除（不删除文件）</button>' : ""}`, (m) => {
-      $("[data-a=distill]", m).onclick = () => {
-        m.hidden = true;
-        bridge6?.switchView("mentor");
-        bridge6?.openDistill({ folder: n.path, name: n.name });
-      };
-      $("[data-a=teacher]", m).onchange = async (e) => {
-        n.teacher = e.target.value;
-        m.hidden = true;
-        await api("library_set", { path: n.path, teacher: n.teacher });
-        renderLibrary();
-        toast(n.teacher ? "已设置：这个文件夹和它下面没单独绑定的文件夹，里面的课都用这位老师的术语表" : n.top ? "已取消绑定" : "已取消绑定，沿用上一层文件夹的设置");
-      };
-      $("[data-a=asr]", m).onchange = async (e) => {
-        const v = e.target.value;
-        m.hidden = true;
-        try {
-          await loadLibrary((await api("library_set", { path: n.path, asr: v, refresh: true })).groups);
-        } catch (err) {
-          fail(err);
-          return;
-        }
-        if (S.path && insideDir(S.path, n.path)) S.folderAsr = libAsr(S.path);
-        toast(v ? `「${n.name}」里的中文课以后用${v === "doubao" ? "豆包语音" : "本机识别"}生成字幕` : `「${n.name}」恢复成默认识别方式`, { ms: 6e3 });
-      };
-      $("[data-a=bgall]", m).onclick = () => {
-        m.hidden = true;
-        openFolderBg(n);
-      };
-      $("[data-a=nosum]", m).onclick = async () => {
-        m.hidden = true;
-        const off = !n.no_summary;
-        try {
-          await loadLibrary((await api("library_set", { path: n.path, no_summary: off, refresh: true })).groups);
-        } catch (e) {
-          fail(e);
-          return;
-        }
-        if (S.path && insideDir(S.path, n.path)) S.noSummary = libNoSummary(S.path);
-        toast(off ? `「${n.name}」里的课以后不写课程重点` : `「${n.name}」里的课以后照常写课程重点`, { ms: 6e3 });
-      };
-      $("[data-a=rename]", m).onclick = () => {
-        m.hidden = true;
-        renameNode(n);
-      };
-      $("[data-a=rescan]", m).onclick = () => {
-        m.hidden = true;
-        loadLibrary();
-      };
-      $("[data-a=reveal]", m).onclick = () => {
-        m.hidden = true;
-        api("reveal", { target: n.path });
-      };
-      const rm = $("[data-a=remove]", m);
-      if (rm) {
-        rm.onclick = async () => {
-          m.hidden = true;
-          if (await showConfirm(`从媒体库移除「${n.name}」？
-不会删除电脑上的文件。`, { okText: "移除", danger: true })) {
-            loadLibrary((await api("library_remove", { kind: "folder", path: n.path })).groups);
-          }
-        };
-      }
-    });
-  }
-  function itemMenu(path, x, y) {
-    const n = libNode(path);
-    if (!n) return;
-    showCtx(x, y, `<button class="menu-item" data-a="open">打开</button>
-    ${bgOf(path) ? "" : '<button class="menu-item" data-a="bg">排进后台整理</button>'}
-    <button class="menu-item" data-a="rename">重命名…</button>
-    <button class="menu-item" data-a="reveal">在资源管理器中显示</button>
-    ${n.top ? '<button class="menu-item danger" data-a="remove">从媒体库移除（不删除文件）</button>' : ""}`, (m) => {
-      $("[data-a=open]", m).onclick = () => {
-        m.hidden = true;
-        bridge6?.openPath(path);
-      };
-      const bg = $("[data-a=bg]", m);
-      if (bg) {
-        bg.onclick = async () => {
-          m.hidden = true;
-          if (S.path && S.path.toLowerCase() === path.toLowerCase()) await bridge6?.flushSave();
-          try {
-            await bgAdd({ path });
-            toast(`《${n.name}》排进后台整理了：只做还没做完的步骤，整理完会提示你`);
-          } catch (e) {
-            fail(e);
-          }
-        };
-      }
-      $("[data-a=rename]", m).onclick = () => {
-        m.hidden = true;
-        renameNode(n);
-      };
-      $("[data-a=reveal]", m).onclick = () => {
-        m.hidden = true;
-        api("reveal", { target: path });
-      };
-      const rm = $("[data-a=remove]", m);
-      if (rm) {
-        rm.onclick = async () => {
-          m.hidden = true;
-          loadLibrary((await api("library_remove", { kind: "file", path })).groups);
-        };
-      }
-    });
-  }
-  var FB_DEFAULT = ["transcribe", "correct", "translate", "summary", "review", "terms"];
-  async function openFolderBg(n) {
-    let info;
-    try {
-      info = await api("folder_rule", { path: n.path });
-    } catch (e) {
-      fail(e);
-      return;
-    }
-    const dlg = $("#dlgFolderBg");
-    const rule = info.rule || {};
-    const has = new Set(rule.steps || FB_DEFAULT.filter((s) => !(info.no_summary && (s === "summary" || s === "review"))));
-    $("#fbTitle").textContent = `整个文件夹排进后台整理：${n.name}`;
-    $("#fbInfo").textContent = `里面有 ${info.lessons} 节音视频${info.books ? `（另有 ${info.books} 本书 / 文档，步骤不一样，这次不排）` : ""}。` + (info.rule ? "下面是上次定的规则，可以改。" : "定好下面的规则，点「开始排队」。");
-    $("#fbAsr").checked = has.has("transcribe");
-    $("#fbCorrect").checked = has.has("correct");
-    $("#fbTranslate").checked = has.has("translate");
-    $("#fbSummary").checked = has.has("summary");
-    $("#fbTerms").checked = has.has("terms");
-    $("#fbTeacher").innerHTML = bridge6?.teacherOptions(info.teacher || "") || "";
-    const lang = rule.lang || (bridge6?.teacherById(info.teacher) || {}).lang || S.settings.last_lang || "zh";
-    $$("input[name=fbLang]").forEach((r) => {
-      r.checked = r.value === lang;
-    });
-    const fbDbModel = $("#fbDbModel");
-    const fbDbAcct = $("#fbDbAcct");
-    bridge6?.fillDbPickers(fbDbModel, fbDbAcct);
-    for (const [el, v] of [[fbDbModel, rule.doubao_model], [fbDbAcct, rule.doubao_account]]) {
-      if (v && [...el.options].some((o) => o.value === v)) el.value = v;
-    }
-    const fbProv = $("#fbProvider");
-    fbProv.value = info.asr || "";
-    fbProv.dataset.was = info.asr || "";
-    const syncDb = () => {
-      const l = $("input[name=fbLang]:checked").value;
-      const prov = l === "en" ? S.settings.asr_en : fbProv.value || S.settings.asr_zh;
-      $("#fbDbField").hidden = !$("#fbAsr").checked || prov !== "doubao";
-    };
-    fbProv.onchange = syncDb;
-    $("#fbAsr").onchange = syncDb;
-    $$("input[name=fbLang]").forEach((r) => {
-      r.onchange = syncDb;
-    });
-    syncDb();
-    dlg.returnValue = "";
-    dlg.showModal();
-    dlg.onclose = () => {
-      if (dlg.returnValue === "ok") startFolderBg(n);
-    };
-  }
-  async function startFolderBg(n) {
-    const steps = [];
-    if ($("#fbAsr").checked) steps.push("transcribe");
-    if ($("#fbCorrect").checked) steps.push("correct");
-    if ($("#fbTranslate").checked) steps.push("translate");
-    if ($("#fbSummary").checked) steps.push("summary", "review");
-    if ($("#fbTerms").checked) steps.push("terms");
-    if (!steps.length) {
-      toast("没有勾选要做的步骤，没有排队", { error: true });
-      return;
-    }
-    const inside = S.path && insideDir(S.path, n.path);
-    try {
-      if (inside) await bridge6?.flushSave();
-      const fbProv = $("#fbProvider");
-      const asrNow = fbProv.value;
-      const asrWas = fbProv.dataset.was || "";
-      const r = await api("bg_add_folder", Object.assign({
-        path: n.path,
-        steps,
-        lang: $("input[name=fbLang]:checked").value,
-        teacher: $("#fbTeacher").value,
-        doubao_model: $("#fbDbModel").value,
-        doubao_account: $("#fbDbAcct").value
-      }, asrNow !== asrWas ? { asr: asrNow } : {}));
-      applyBg(r.items, r.paused);
-      if (!S.bgPaused) pollBg();
-      await loadLibrary();
-      if (inside) S.noSummary = libNoSummary(S.path);
-      const more = [
-        r.done ? `${r.done} 节已经按这个规则整理完` : "",
-        r.busy ? `${r.busy} 节本来就在排队或正在整理` : "",
-        r.books ? `${r.books} 本书 / 文档不排` : "",
-        r.errors ? `${r.errors} 节读不出字幕文件，跳过了（详见日志）` : ""
-      ].filter(Boolean).join("，");
-      toast(r.added ? `「${n.name}」排进后台整理 ${r.added} 节，一节一节做，可以照常看课、校对。${more ? more + "。" : ""}` : `「${n.name}」里没有要整理的课${more ? "：" + more : ""}`, { ms: 1e4, error: !!r.errors && !r.added });
-    } catch (e) {
-      fail(e);
-    }
-  }
-  async function renameNode(n, suggested) {
-    const isDir = n.type === "folder";
-    const cur = isDir ? n.fname || n.path.split(/[\\/]/).pop() : n.name;
-    const raw = await showPrompt(
-      `给这个${isDir ? "文件夹" : "文件"}改名（电脑上的${isDir ? "文件夹" : "文件"}也会改名${isDir ? "" : "，扩展名不变"}）：`,
-      suggested || cur,
-      { title: "重命名" }
-    );
-    const name = (raw || "").trim();
-    if (!name || name === cur) return false;
-    const affected = !!S.path && (S.path.toLowerCase() === n.path.toLowerCase() || isDir && insideDir(S.path, n.path));
-    if (affected && S.job) {
-      toast("这节课还有任务在进行，等它完成后再改名", { error: true });
-      return false;
-    }
-    const oldOpen = S.path;
-    if (affected) {
-      await bridge6?.flushSave();
-      bridge6?.releaseMedia();
-    }
-    try {
-      const r = await api("rename", { path: n.path, name });
-      S.lib = r.groups;
-      renderLibrary();
-      if (affected) await bridge6?.openPath(isDir ? r.path + oldOpen.slice(n.path.length) : r.path);
-      toast("已改名" + (n.clipped || isDir ? "。Obsidian 里已经剪藏的笔记保留原来的文件名" : ""), { ms: 6e3 });
-      return true;
-    } catch (e) {
-      fail(e);
-      if (affected && oldOpen) await bridge6?.openPath(oldOpen);
-      return false;
-    }
-  }
-  async function addFolder() {
-    try {
-      toast("选择窗口里只显示文件夹，看不到里面的文件是正常的：选中要加的文件夹，点「选择文件夹」就行", { ms: 8e3 });
-      let r = await api("library_add_folder");
-      if (r.status === "cancel") return;
-      if (r.status === "need_merge") {
-        const what = [r.children.length ? `文件夹「${r.children.join("」「")}」` : "", r.files ? `${r.files} 个单独加的文件` : ""].filter(Boolean).join("和");
-        const merge = await showConfirm(
-          `媒体库里已经单独加了它下面的${what}。
-
-确定：合并。按实际层级显示，原来单独加的并进这个文件夹里。
-取消：重复加入。原来的不动，它们会在媒体库里出现两次。`,
-          { title: "发现已添加的子项", okText: "合并", cancelText: "重复加入" }
-        );
-        r = await api("library_add_folder", { path: r.path, merge });
-      }
-      if (r.status === "exists") {
-        toast("这个文件夹已经在媒体库里了");
-        return;
-      }
-      if (r.status === "inside") {
-        toast(`这个文件夹已经在「${r.parent_name}」里面了，展开它就能看到`, { ms: 6e3 });
-        return;
-      }
-      loadLibrary(r.groups);
-      if (!S.settings.sidebar) savePrefs();
-      const got = [r.video ? `视频 ${r.video} 个` : "", r.audio ? `音频 ${r.audio} 个` : "", r.doc ? `文档 ${r.doc} 个` : ""].filter(Boolean).join("、");
-      toast(got ? `已加入：${got}` : "这个文件夹里没有找到视频、音频或文档", { ms: 1e4 });
-    } catch (e) {
-      fail(e);
-    }
-  }
-  async function addFiles() {
-    try {
-      const r = await api("library_add_files");
-      if (!r.added?.length) return;
-      loadLibrary(r.groups);
-      toast(`已加入 ${r.added.length} 个文件`);
-    } catch (e) {
-      fail(e);
-    }
-  }
-  function libDrag() {
-    const body = $("#libBody");
-    if (!body) return;
-    let drag = null;
-    const siblings = (parent) => $$("[data-drag]", body).filter((el) => el.dataset.parent === parent);
-    const clear = () => $$(".drop-before,.drop-after", body).forEach((el) => el.classList.remove("drop-before", "drop-after"));
-    body.addEventListener("dragstart", (e) => {
-      const el = e.target.closest("[data-drag]");
-      if (!el || ($("#libSearch")?.value || "").trim()) {
-        e.preventDefault();
-        return;
-      }
-      drag = { el, path: el.dataset.drag, parent: el.dataset.parent };
-      if (e.dataTransfer) {
-        e.dataTransfer.effectAllowed = "move";
-        e.dataTransfer.setData("text/plain", drag.path);
-      }
-    });
-    body.addEventListener("dragover", (e) => {
-      if (!drag) return;
-      const el = e.target.closest("[data-drag]");
-      clear();
-      if (!el || el === drag.el || el.dataset.parent !== drag.parent) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const r = el.getBoundingClientRect();
-      el.classList.add(e.clientY < r.top + r.height / 2 ? "drop-before" : "drop-after");
-    });
-    body.addEventListener("dragleave", (e) => {
-      if (!body.contains(e.relatedTarget)) clear();
-    });
-    body.addEventListener("dragend", () => {
-      clear();
-      drag = null;
-    });
-    body.addEventListener("drop", async (e) => {
-      if (!drag) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const el = e.target.closest("[data-drag]");
-      const d = drag;
-      drag = null;
-      const before = el && el.classList.contains("drop-before");
-      clear();
-      if (!el || el === d.el || el.dataset.parent !== d.parent) return;
-      const list2 = siblings(d.parent).filter((x) => x !== d.el);
-      list2.splice(list2.indexOf(el) + (before ? 0 : 1), 0, d.el);
-      await libReorder(d, list2);
-    });
-  }
-  async function libReorder(d, list2) {
-    const top = !d.parent;
-    if (!top && d.el.dataset.num === "1") {
-      const nums = list2.filter((x) => x.dataset.num === "1").map((x) => x.dataset.drag);
-      const now = siblings0(d.parent).filter((x) => x.dataset.num === "1").map((x) => x.dataset.drag);
-      if (nums.join("\n") !== now.join("\n")) {
-        const n = libNode(d.path);
-        toast("带序号的文件按序号排列。要把它排到这里，请改一下序号", { ms: 9e3 });
-        if (n) await renameNode(n);
-        return;
-      }
-    }
-    const names = list2.map((x) => top ? x.dataset.drag : x.dataset.fname);
-    const all = top ? S.lib : (libNode(d.parent) || {}).children || [];
-    for (const n of all) {
-      const name = top ? n.path : n.fname;
-      if (name && !list2.some((x) => x.dataset.drag.toLowerCase() === n.path.toLowerCase())) names.push(name);
-    }
-    try {
-      loadLibrary((await api("library_reorder", { parent: d.parent, names })).groups);
-    } catch (e) {
-      fail(e);
-    }
-  }
-  var siblings0 = (parent) => $$("[data-drag]", $("#libBody")).filter((el) => el.dataset.parent === parent);
-  function bindLibrary(b) {
-    bridge6 = b;
-    libDrag();
-    $("#libAddFolder").onclick = addFolder;
-    $("#btnAddFolder2").onclick = addFolder;
-    $("#libAddFiles").onclick = addFiles;
-    $("#libRefresh").onclick = () => loadLibrary();
-    $("#libSearch").oninput = renderLibrary;
-    $("#libFilters")?.addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-filter]");
-      if (!btn) return;
-      S.libFilter = btn.dataset.filter || "all";
-      $$("#libFilters .filter-chip").forEach((c) => c.classList.toggle("active", c === btn));
-      renderLibrary();
-    });
-    const btnSelect = $("#btnLibSelect");
-    if (btnSelect) {
-      btnSelect.onclick = () => {
-        S.libSelectMode = !S.libSelectMode;
-        if (!S.libSelectMode) S.libSelected.clear();
-        btnSelect.classList.toggle("active", S.libSelectMode);
-        renderLibrary();
-      };
-    }
-    $("#btnLibBatchCancel")?.addEventListener("click", () => {
-      S.libSelectMode = false;
-      S.libSelected.clear();
-      $("#btnLibSelect")?.classList.remove("active");
-      renderLibrary();
-    });
-    $("#btnLibBatchQueue")?.addEventListener("click", async () => {
-      const paths = [...S.libSelected];
-      if (!paths.length) return;
-      let added = 0;
-      let skipped = 0;
-      for (const p of paths) {
-        if (bgOf(p)) {
-          skipped++;
-          continue;
-        }
-        try {
-          if (S.path && S.path.toLowerCase() === p.toLowerCase()) await bridge6?.flushSave();
-          await bgAdd({ path: p });
-          added++;
-        } catch (_) {
-          skipped++;
-        }
-      }
-      S.libSelectMode = false;
-      S.libSelected.clear();
-      $("#btnLibSelect")?.classList.remove("active");
-      renderLibrary();
-      toast(`已将 ${added} 项排入后台整理` + (skipped ? `（跳过 ${skipped} 项）` : ""));
-    });
-    $("#libBody").addEventListener("click", (e) => {
-      const target = e.target;
-      const more = target.closest("[data-more]");
-      if (more) {
-        e.stopPropagation();
-        const r = more.getBoundingClientRect();
-        folderMenu(more.dataset.more, r.left, r.bottom + 4);
-        return;
-      }
-      const gh = target.closest(".lib-ghead");
-      if (gh) {
-        const n = libNode(gh.dataset.folder);
-        if (n) {
-          n.collapsed = !n.collapsed;
-          gh.parentElement.classList.toggle("collapsed", n.collapsed);
-          api("library_set", { path: n.path, collapsed: n.collapsed }).catch(() => {
-          });
-        }
-        return;
-      }
-      const it = target.closest("[data-open]");
-      if (!it) return;
-      const path = it.dataset.open;
-      if (S.libSelectMode || e.ctrlKey) {
-        if (!S.libSelectMode) {
-          S.libSelectMode = true;
-          $("#btnLibSelect")?.classList.add("active");
-        }
-        if (S.libSelected.has(path)) S.libSelected.delete(path);
-        else S.libSelected.add(path);
-        renderLibrary();
-        return;
-      }
-      bridge6?.openPath(path);
-    });
-    $("#libBody").addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-      const target = e.target;
-      const gh = target.closest(".lib-ghead");
-      if (gh) {
-        folderMenu(gh.dataset.folder, e.clientX, e.clientY);
-        return;
-      }
-      const it = target.closest("[data-open]");
-      if (it) itemMenu(it.dataset.open, e.clientX, e.clientY);
-    });
   }
 
   // src/modules/chat.ts
@@ -11777,8 +12039,10 @@ ${text2}</tr>
     const renderer = new StreamMdRenderer(bubble, { scrollBox: box });
     $("#btnSend").textContent = "停止";
     const sameLesson = () => S.path === chatPath && S.doc === chatDoc;
+    let lastText = "";
     try {
       const text2 = await streamAI({ mode: "chat", doc: chatDoc, messages: chatDoc.chat }, (t) => {
+        lastText = t;
         if (!sameLesson()) return;
         bubble.classList.remove("typing");
         renderer.update(t);
@@ -11789,7 +12053,8 @@ ${text2}</tr>
     } catch (e) {
       if (!sameLesson()) return;
       if (e.name === "AbortError") {
-        const t = bubble.innerText.trim();
+        renderer.flush();
+        const t = lastText.trim() || bubble.innerText.trim();
         if (t) chatDoc.chat.push({ role: "assistant", content: t + "（已停止）" });
       } else {
         fail(e);
@@ -11830,16 +12095,18 @@ ${text2}</tr>
   }
   function liveView() {
     const box = $("#summaryBox");
-    const sumR = new StreamMdRenderer(box, { scrollBox: box });
+    let sumR = null;
     let sumText = "";
     return {
       onItems(items) {
         let cuesDirty = false;
         for (const x of items) {
           if (typeof x === "string") {
-            if (!sumText) box.textContent = "";
+            if (!sumR && box) {
+              sumR = new StreamMdRenderer(box, { scrollBox: box });
+            }
             sumText += x;
-            sumR.update(sumText);
+            sumR?.update(sumText);
           } else if (x && x.kind === "reset") {
             S.doc.segments = [];
             cuesDirty = true;
@@ -11849,6 +12116,13 @@ ${text2}</tr>
           }
         }
         if (cuesDirty) renderCues();
+      },
+      finish() {
+        sumR?.flush();
+      },
+      destroy() {
+        sumR?.destroy();
+        sumR = null;
       }
     };
   }
@@ -11874,9 +12148,12 @@ ${text2}</tr>
         opts: { lang, provider, allow_no_teacher: true, doubao_model: dbModel || "", doubao_account: dbAcct || "" },
         onItems: live.onItems
       });
+      live.finish();
     } catch (e) {
       fail(e);
       return false;
+    } finally {
+      live.destroy();
     }
     if (res.status === "detached") return false;
     bridge7?.renderDoc();
@@ -11969,10 +12246,12 @@ ${text2}</tr>
           S.chatAbort = abort;
         }
       });
+      live.finish();
     } catch (e) {
       fail(e);
       return false;
     } finally {
+      live.destroy();
       if (abort && S.chatAbort === abort) S.chatAbort = null;
     }
     if (res.status === "detached") return false;
@@ -12041,35 +12320,90 @@ ${text2}</tr>
     <input class="tm-val tm-in" data-f="right" value="${esc(x.right)}">
     <span class="tm-meta">${x.time ? `<span class="tslink">[${esc(x.time)}]</span> ` : ""}${esc(x.quote || "")}</span></div>`;
   }
-  function openTerms() {
+  function providerHint(p) {
+    if (p === "local") return "在这台电脑上识别，不联网、不花钱（第一次用会下载约 230 MB 的模型）。不认识专用术语，识别完建议让 AI 按术语表校对。";
+    const s = (S.settings?.providers || {})[p] || {};
+    const model = p === "doubao" ? (S.doubaoOrder || []).map((k) => S.doubaoModels?.[k]?.short || k).join(" → ") + "（自动，用完换下一个）" : s.asr_model;
+    const terms = {
+      doubao: "术语会作为热词传给豆包。",
+      openai: "术语会作为提示词传给 Whisper。",
+      siliconflow: "硅基流动读不了术语表，建议识别后用 AI 校对。"
+    };
+    return `模型：${model || ""}${s.has_key ? "" : "　⚠ 还没有填写 API Key"}　${terms[p] || ""}`;
+  }
+  function teacherHint(id) {
+    const t = bridge7?.teacherById(id);
+    if (!t) return "不用术语表。可以在「设置 → 老师与术语表」里添加。";
+    const n = (t.terms || "").split(/[\r\n,，、;；]+/).filter((x) => x.trim()).length;
+    return `${t.terms_file ? "关联了术语表文件（自动读最新内容）　" : ""}${n ? `手写术语约 ${n} 个词条` : ""}${t.about ? "　背景：" + t.about.slice(0, 40) : ""}`;
+  }
+  async function openTerms() {
     const pend = S.doc && S.doc.terms_pending;
     if (!pend || !pend.terms.length && !pend.errors.length) {
       toast("没有待确认的新术语");
-      return Promise.resolve();
+      return;
     }
     const dlg = $("#dlgTerms");
     const t = bridge7?.teacherById(S.doc.teacher);
-    $("#tmTitle").textContent = t ? "这节课的新术语" : "建立这位老师的术语表";
-    $("#tmAdd").textContent = t ? "加入术语表" : "建立术语表";
+    if (t) {
+      try {
+        const f = await api("terms_pending_filter", { teacher: t.id, terms: pend.terms, errors: pend.errors });
+        if (f.removed) {
+          pend.terms = f.terms;
+          pend.errors = f.errors;
+          markDirty();
+          save();
+        }
+        if (!pend.terms.length && !pend.errors.length) {
+          S.doc.terms_pending = null;
+          markDirty();
+          save();
+          bridge7?.updateButtons();
+          toast(`这节课找到的 ${f.removed} 条都已经在术语表里了（前面的课已经加过），不用再勾选`, { ms: 6e3 });
+          return;
+        }
+        if (f.removed) toast(`去掉了 ${f.removed} 条术语表里已经有的（前面的课已经加过）`, { ms: 6e3 });
+      } catch (_) {
+      }
+    }
     $("#tmNew").hidden = !!t;
-    $("#tmInfo").textContent = t ? `下面是从这节课找出的新术语和识别错误，勾选后加进「${t.name}」的术语表（写了关联文件的话会直接写进 Obsidian）：` : "这节课还没有选老师。下面找出了这节课的专用术语：填上老师或课程体系的名字，会新建术语表（有 Obsidian 库时自动写在里面）：";
+    if (t) {
+      const file = t.terms_file ? t.terms_file.split(/[\\/]/).pop() : "";
+      $("#tmTitle").textContent = "这节课的新术语";
+      $("#tmAdd").textContent = "加入术语表";
+      safeSetHtml(
+        $("#tmInfo"),
+        `加进 <b>${esc(t.name || "")}</b> 的术语表` + (file ? `：写在「${esc(file)}」末尾的「逐课补充（猛人学习）」一节，写之前自动备份。` : "（老师档案里的术语）。") + "只记录名称，不写定义。不对的去掉勾，写错的可以直接改；点时间可以回听。"
+      );
+    } else {
+      let plan = { folder: "", teachers: [], binds: [] };
+      try {
+        plan = await api("glossary_plan", { path: S.path });
+      } catch (_) {
+        const dirs = [];
+        const walk = (ns, dep) => {
+          for (const n of ns || []) {
+            if (n.type !== "folder") continue;
+            if (window.insideDir?.(S.path, n.path)) dirs.push({ path: n.path, name: "　".repeat(dep) + n.name, top: dep === 0 });
+            walk(n.children, dep + 1);
+          }
+        };
+        walk(S.lib, 0);
+        plan = { folder: "", teachers: S.teachers.map((x) => x.name), binds: dirs };
+      }
+      $("#tmTitle").textContent = "建立这位老师的术语表";
+      $("#tmAdd").textContent = "建立术语表";
+      safeSetHtml(
+        $("#tmInfo"),
+        "这节课还没有老师的术语表。勾选这节课的专用术语（不对的去掉勾，写错的直接改，点时间可以回听），填上老师名字：" + (plan.folder ? "软件会在 Obsidian「02、规则体系/02、课程专用规则」里建一份「老师名课程术语表」（结构和峰级那份一样），关联到这位老师；" : "还没有设置 Obsidian 库，术语先记在软件的老师档案里；") + "再把下面选的文件夹绑定这位老师。以后这个文件夹里的课，识别时把这些术语当热词、校对时参考，每节课整理完继续找新术语让你勾选。只记录名称，不写定义。"
+      );
+      $("#tmNames").innerHTML = (plan.teachers || []).map((n) => `<option value="${esc(n)}">`).join("");
+      $("#tmName").value = "";
+      $("#tmBind").innerHTML = (plan.binds || []).map((b) => `<option value="${esc(b.path)}" ${b.top ? "selected" : ""}>${esc(b.name)}${b.top ? "（加进媒体库的文件夹）" : ""}</option>`).join("") + '<option value="">不绑定（以后每节课自己在顶栏选老师）</option>';
+    }
     const known = new Set(String(t?.terms || "").split(/[\n,，、;；]+/).map((x) => x.trim()).filter(Boolean));
     const termEntries = (pend.terms || []).map((x, i) => ({ x, i })).filter(({ x }) => !known.has(String(x.term || "").trim()));
-    if (!t) {
-      $("#tmNames").innerHTML = S.teachers.map((x) => `<option value="${esc(x.name)}">`).join("");
-      $("#tmName").value = "";
-      const dirs = [];
-      const walk = (ns, dep) => {
-        for (const n of ns || []) {
-          if (n.type !== "folder") continue;
-          if (window.insideDir?.(S.path, n.path)) dirs.push([n.path, "　".repeat(dep) + n.name]);
-          walk(n.children, dep + 1);
-        }
-      };
-      walk(S.lib, 0);
-      $("#tmBind").innerHTML = '<option value="">只给这节课用</option>' + dirs.map(([p, n]) => `<option value="${esc(p)}" ${dirs.length === 1 || p === dirs[dirs.length - 1][0] ? "selected" : ""}>${esc(n)}</option>`).join("");
-    }
-    $("#tmList").innerHTML = (termEntries.length ? `<div class="tm-head">新术语</div>` + termEntries.map(({ x, i }) => termRow("term", x, i)).join("") : "") + (pend.errors.length ? `<div class="tm-head">识别错误（以后校对时参考）</div>` + pend.errors.map((x, i) => termRow("error", x, i)).join("") : "");
+    $("#tmList").innerHTML = (termEntries.length ? `<div class="tm-head">新术语（以后识别时当热词）</div>` + termEntries.map(({ x, i }) => termRow("term", x, i)).join("") : "") + (pend.errors.length ? `<div class="tm-head">识别错误（以后校对时参考）</div>` + pend.errors.map((x, i) => termRow("error", x, i)).join("") : "");
     $("#tmAdd").onclick = (e) => {
       if (!t && !$("#tmName").value.trim()) {
         e.preventDefault();
@@ -12148,45 +12482,52 @@ ${text2}</tr>
   function openTranscribe() {
     if (!S.doc) return;
     const dlg = $("#dlgTranscribe");
-    const lang = S.doc.lang || bridge7?.teacherById(S.doc.teacher)?.lang || S.settings.last_lang || "zh";
+    const tid = S.doc.teacher || "";
+    const lang = S.doc.lang || bridge7?.teacherById(tid)?.lang || S.settings.last_lang || "zh";
     $$("input[name=lang]", dlg).forEach((r) => {
       r.checked = r.value === lang;
     });
-    $("#trTeacher").innerHTML = bridge7?.teacherOptions(S.doc.teacher || "") || "";
+    $("#trTeacher").innerHTML = bridge7?.teacherOptions(tid) || "";
     const trDbModel = $("#trDbModel");
     const trDbAcct = $("#trDbAcct");
     bridge7?.fillDbPickers(trDbModel, trDbAcct);
     const trProv = $("#trProvider");
-    const syncProv = () => {
-      const l = $("input[name=lang]:checked", dlg).value;
-      trProv.value = asrDefault(l);
-    };
     const syncDb = () => {
       const p = trProv.value;
       $("#trDbField").hidden = p !== "doubao";
       const hint = $("#trProviderHint");
-      if (hint) {
-        hint.textContent = p === "local" ? "用这台电脑的显卡/CPU 识别，不花钱；识别完建议点「AI 按术语表校对」" : "";
-      }
+      if (hint) hint.textContent = providerHint(p);
     };
-    const syncAuto = () => {
-      const ac = $("#trAutoCorrect");
-      if (!ac) return;
-      const hasT = !!$("#trTeacher").value;
-      ac.disabled = !hasT;
-      ac.checked = hasT && S.settings.auto_correct;
+    const syncProv = () => {
+      const l = $("input[name=lang]:checked", dlg).value;
+      trProv.value = asrDefault(l);
+      syncDb();
+    };
+    const syncTeacher = () => {
+      const tId = $("#trTeacher").value;
+      const th = $("#trTeacherHint");
+      if (th) th.textContent = teacherHint(tId);
+      const ac = $("#trCorrect");
+      if (ac) ac.checked = !!tId && !!S.settings.auto_correct;
     };
     syncProv();
-    syncDb();
-    syncAuto();
+    syncTeacher();
+    const trWarn = $("#trWarn");
+    if (trWarn) trWarn.hidden = !S.doc.segments.length;
     $$("input[name=lang]", dlg).forEach((r) => {
-      r.onchange = () => {
-        syncProv();
-        syncDb();
-      };
+      r.onchange = syncProv;
     });
     trProv.onchange = syncDb;
-    $("#trTeacher").onchange = syncAuto;
+    $("#trTeacher").onchange = () => {
+      const t = bridge7?.teacherById($("#trTeacher").value);
+      if (t && !S.doc.lang && t.lang) {
+        $$("input[name=lang]", dlg).forEach((r) => {
+          r.checked = r.value === t.lang;
+        });
+        syncProv();
+      }
+      syncTeacher();
+    };
     dlg.returnValue = "";
     dlg.showModal();
     dlg.onclose = async () => {
@@ -12197,12 +12538,13 @@ ${text2}</tr>
       const l = $("input[name=lang]:checked", dlg).value;
       const p = trProv.value;
       const ok = await startTranscribe(l, p, p === "doubao" ? trDbModel.value : "", p === "doubao" ? trDbAcct.value : "");
-      if (ok && $("#trAutoCorrect").checked && S.doc.teacher) await startCorrect(true);
+      if (ok && $("#trCorrect")?.checked && S.doc.teacher) await startCorrect(true);
     };
   }
   function openPipeline() {
     if (!S.doc) return;
     const dlg = $("#dlgPipeline");
+    const has = S.doc.segments.length > 0;
     const lang = S.doc.lang || bridge7?.teacherById(S.doc.teacher)?.lang || S.settings.last_lang || "zh";
     $$("input[name=plLang]", dlg).forEach((r) => {
       r.checked = r.value === lang;
@@ -12212,33 +12554,58 @@ ${text2}</tr>
     const plDbAcct = $("#plDbAcct");
     bridge7?.fillDbPickers(plDbModel, plDbAcct);
     const plProv = $("#plProvider");
+    plProv.value = asrDefault(lang);
+    const plAsrLabel = $("#plAsrLabel");
+    if (plAsrLabel) plAsrLabel.textContent = has ? "重新生成字幕（会替换现有字幕）" : "生成字幕";
+    const termsLabel = () => {
+      const lb = $("#plTermsText");
+      if (lb) {
+        lb.textContent = $("#plTeacher").value ? "找出新术语，最后弹出来让你勾选，确认的加进术语表" : "找出这节课的专用术语，最后弹出来让你勾选、填老师名字，建立这位老师的术语表（以后的课接着积累）";
+      }
+    };
+    const syncDb = () => {
+      const asrOn = $("#plAsr").checked;
+      const plProvField = $("#plProvField");
+      if (plProvField) plProvField.hidden = !asrOn;
+      const plHint = $("#plProviderHint");
+      if (plHint) plHint.textContent = providerHint(plProv.value);
+      const plDbField = $("#plDbField");
+      if (plDbField) plDbField.hidden = !asrOn || plProv.value !== "doubao";
+    };
     const sync = () => {
       const l = $("input[name=plLang]:checked", dlg).value;
-      plProv.value = asrDefault(l);
       const tl = $("#plTranslate");
-      tl.disabled = l === "zh";
-      if (l === "zh") tl.checked = false;
-      const plProvField = $("#plProvField");
-      if (plProvField) plProvField.hidden = !$("#plAsr").checked;
-      const plDbField = $("#plDbField");
-      if (plDbField) plDbField.hidden = !$("#plAsr").checked || plProv.value !== "doubao";
+      tl.disabled = l !== "en";
+      tl.checked = l === "en";
+      $("#plCorrect").checked = !!$("#plTeacher").value && !S.doc.corrected;
+      syncDb();
     };
-    $("#plAsr").checked = !S.doc.segments.length;
-    $("#plCorrect").checked = true;
-    $("#plTranslate").checked = lang === "en";
+    $("#plAsr").checked = !has;
     $("#plSummary").checked = !S.noSummary;
     const sumTextEl = $("#plSummaryText");
     if (sumTextEl) sumTextEl.textContent = S.noSummary ? "生成课程重点（这个文件夹设了不写，需要再勾）" : "生成课程重点";
-    $("#plTerms").checked = false;
+    $("#plTerms").checked = true;
     $("#plClip").checked = !!(S.settings.obsidian && S.settings.obsidian.vault);
     sync();
+    termsLabel();
     $$("input[name=plLang]", dlg).forEach((r) => {
-      r.onchange = sync;
+      r.onchange = () => {
+        plProv.value = asrDefault($("input[name=plLang]:checked", dlg).value);
+        sync();
+      };
     });
-    $("#plAsr").onchange = sync;
-    plProv.onchange = () => {
-      const plDbField = $("#plDbField");
-      if (plDbField) plDbField.hidden = !$("#plAsr").checked || plProv.value !== "doubao";
+    $("#plAsr").onchange = syncDb;
+    plProv.onchange = syncDb;
+    $("#plTeacher").onchange = () => {
+      const t = bridge7?.teacherById($("#plTeacher").value);
+      if (t && !S.doc.lang && t.lang) {
+        $$("input[name=plLang]", dlg).forEach((r) => {
+          r.checked = r.value === t.lang;
+        });
+        plProv.value = asrDefault(t.lang);
+      }
+      termsLabel();
+      sync();
     };
     dlg.returnValue = "";
     dlg.showModal();
@@ -12309,20 +12676,34 @@ ${text2}</tr>
     };
     $("#btnTranslate").onclick = () => {
       if (S.job || !S.doc?.segments?.length) return;
-      const miss = S.doc.segments.filter((s) => !(s.tr || "").trim()).length;
+      const segs = S.doc.segments;
+      const miss = segs.filter((s) => String(s.text || "").trim() && !(s.tr || "").trim()).length;
       if (!miss) {
         showConfirm("所有字幕都已经有译文了，全部重新翻译？", { okText: "重新翻译" }).then((ok) => {
-          if (ok) startTranslate("all");
+          if (ok) {
+            snapshot();
+            startTranslate("all");
+          }
         });
         return;
       }
       const dlg = $("#dlgTranslate");
-      $("#tlInfo").textContent = `共 ${S.doc.segments.length} 句，有 ${miss} 句还没有中文译文。`;
-      $("#tlAll").hidden = miss === S.doc.segments.length;
+      const trAi = taskAi("translate");
+      safeSetHtml(
+        $("#tlInfo"),
+        (S.doc.lang === "zh" ? "这是中文字幕，一般不需要翻译。<br>" : "") + `共 ${segs.length} 句，其中 ${miss} 句还没有译文。将使用 <b>${esc(S.providerNames[trAi.provider] || trAi.provider)} · ${esc(trAi.model || "")}</b> 翻译。`
+      );
+      const tlMissBtn = $("#tlMissing");
+      tlMissBtn.textContent = miss ? `翻译缺少的 ${miss} 句` : "没有缺少的";
+      tlMissBtn.disabled = !miss;
+      $("#tlAll").hidden = miss === segs.length;
       dlg.returnValue = "";
       dlg.showModal();
       dlg.onclose = () => {
-        if (dlg.returnValue === "missing" || dlg.returnValue === "all") startTranslate(dlg.returnValue);
+        if (dlg.returnValue === "missing" || dlg.returnValue === "all") {
+          if (dlg.returnValue === "all") snapshot();
+          startTranslate(dlg.returnValue);
+        }
       };
     };
     $("#btnPipeline").onclick = () => {
@@ -12453,6 +12834,15 @@ ${text2}</tr>
     S.undo = [];
     S.redo = [];
     S.sumUndo = [];
+    S.sumRedo = [];
+    S.searchQuery = "";
+    S.hits = [];
+    S.hitPos = -1;
+    const searchEl = $("#search");
+    if (searchEl) searchEl.value = "";
+    const searchCnt = $("#searchCount");
+    if (searchCnt) searchCnt.textContent = "";
+    syncUndoButtons();
     S.dirty = false;
     S.lastSaved = d.doc.updated || null;
     S.rev = d.doc.rev || 0;
@@ -12675,8 +13065,10 @@ ${text2}</tr>
     const renderer = new StreamMdRenderer(bubble, { renderFn: bookMd, scrollBox: box });
     $("#bkChatSend").textContent = "停止";
     const sameBook = () => S.path === path && S.doc === doc;
+    let lastText = "";
     try {
       const text2 = await streamAI({ api: "book_chat", path, scope: w.scope, i: w.i, key: w.key, messages: list2 }, (t) => {
+        lastText = t;
         if (sameBook() && bubble.isConnected) {
           bubble.classList.remove("typing");
           renderer.update(t);
@@ -12688,7 +13080,8 @@ ${text2}</tr>
     } catch (e) {
       if (!sameBook()) return;
       if (e.name === "AbortError") {
-        const t = bubble.innerText.trim();
+        renderer.flush();
+        const t = lastText.trim() || bubble.innerText.trim();
         if (t) list2.push({ role: "assistant", content: t + "（已停止）" });
       } else {
         fail(e);
@@ -13391,11 +13784,6 @@ ${r.changed.join("\n")}
       renderMentorHead();
       box.insertAdjacentHTML("beforeend", '<div class="msg assistant"><div class="bubble md typing">老师正在翻课程资料…</div></div>');
       const bubble = box.lastElementChild.firstElementChild;
-      renderer = new StreamMdRenderer(bubble, {
-        renderFn: (t) => answerHTML(t),
-        onAfterRender: markLabels,
-        scrollBox: box
-      });
       const r = await api("mentor_ask", { id: mid, cid, question: q });
       M.job = r.job;
       $("#mentorSend").textContent = "停止";
@@ -13421,7 +13809,14 @@ ${r.changed.join("\n")}
         since = job.total;
         if (job.items.length && M.chat && M.chat.id === cid) {
           text2 += job.items.join("");
-          bubble.classList.remove("typing");
+          if (!renderer) {
+            bubble.classList.remove("typing");
+            renderer = new StreamMdRenderer(bubble, {
+              renderFn: (t) => answerHTML(t),
+              onAfterRender: markLabels,
+              scrollBox: box
+            });
+          }
           renderer.update(text2);
         }
         if (job.status === "error") throw new Error(job.error);
@@ -13437,7 +13832,7 @@ ${r.changed.join("\n")}
           }, waitMs);
         });
       }
-      renderer.flush();
+      renderer?.flush();
     } catch (e) {
       fail(e);
     } finally {
@@ -13559,11 +13954,25 @@ ${r.changed.join("\n")}
     $("#dsName").disabled = !!add;
     const dsNote = $("#dsNote");
     if (dsNote) dsNote.hidden = !!add;
+    let targetTimer = null;
     const syncTarget = () => {
-      const v = (S.settings?.obsidian?.vault || "").replace(/[\\/]+$/, "");
-      const nm = ($("#dsName")?.value || "").trim() || "<老师名>";
+      clearTimeout(targetTimer);
       const el = $("#dsTarget");
-      if (el) el.textContent = v ? `${v}\\04、外部知识转化库\\01、老师分身蒸馏资料\\${nm}` : "";
+      if (!el) return;
+      const nm = ($("#dsName")?.value || "").trim();
+      if (!nm) {
+        el.textContent = "";
+        return;
+      }
+      targetTimer = setTimeout(async () => {
+        try {
+          const r = await api("distill_target", { name: nm });
+          if (($("#dsName")?.value || "").trim() !== nm) return;
+          el.textContent = `结果写到：${r.folder}` + (r.files?.length ? `（那里已经有 ${r.files.length} 份文件。蒸馏完会先备份，再覆盖观点库、课程蒸馏、老师画像这三份，别的文件不动）` : "");
+        } catch (e) {
+          el.textContent = e?.message || String(e);
+        }
+      }, 250);
     };
     $("#dsName").oninput = syncTarget;
     syncTarget();
@@ -14291,6 +14700,11 @@ ${q.text || "（这一处没有字幕）"}
       if (!l.el || !l.el.isConnected) {
         box.insertAdjacentHTML("beforeend", roundMsgHTML({ role: l.meta.role, name: l.meta.name, mid: l.meta.mid, round: l.meta.round, content: "" }, -1));
         l.el = box.lastElementChild;
+      }
+      return l;
+    };
+    const ensureLiveRenderer = (box, who, l) => {
+      if (!l.renderer && l.el) {
         const b = $(".bubble", l.el);
         l.renderer = new StreamMdRenderer(b, {
           renderFn: (t) => answerHTML(t, who === "summary" ? { names: roundNames() } : { mid: who }),
@@ -14298,7 +14712,7 @@ ${q.text || "（这一处没有字幕）"}
           scrollBox: box
         });
       }
-      return l;
+      return l.renderer;
     };
     try {
       for (; ; ) {
@@ -14309,11 +14723,13 @@ ${q.text || "（这一处没有字幕）"}
         if (here) {
           for (const [who, l] of Object.entries(live)) {
             if (!l.el || !l.el.isConnected) {
+              l.renderer?.destroy();
+              l.renderer = null;
               ensureLiveEl(box, who);
               const b = $(".bubble", l.el);
               if (l.text) {
                 b.classList.remove("typing");
-                l.renderer?.update(l.text);
+                ensureLiveRenderer(box, who, l)?.update(l.text);
               } else {
                 b.classList.add("typing");
                 b.textContent = l.meta.role === "summary" ? "AI 正在总结…" : `${l.meta.name}正在翻课程资料…`;
@@ -14324,6 +14740,7 @@ ${q.text || "（这一处没有字幕）"}
         for (const it of job.items) {
           if (!it || typeof it !== "object") continue;
           if (it.kind === "start") {
+            live[it.who]?.renderer?.destroy();
             const meta = { role: it.role, name: it.name, mid: it.who, round: it.round };
             live[it.who] = { el: null, text: "", meta, renderer: null };
             if (here) {
@@ -14338,8 +14755,12 @@ ${q.text || "（这一处没有字幕）"}
             if (here) {
               ensureLiveEl(box, it.who);
               const b = $(".bubble", l.el);
-              b.classList.remove("typing");
-              l.renderer?.update(l.text);
+              if (l.text) {
+                b.classList.remove("typing");
+                ensureLiveRenderer(box, it.who, l)?.update(l.text);
+              } else if (l.renderer) {
+                l.renderer.update("");
+              }
             }
           }
         }
@@ -14631,7 +15052,8 @@ ${q.text || "（这一处没有字幕）"}
   function readAll() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      return raw ? JSON.parse(raw) : {};
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
     } catch (_) {
       return {};
     }
@@ -14668,17 +15090,27 @@ ${q.text || "（这一处没有字幕）"}
     const m = (model || "").trim().toLowerCase();
     return m.includes("gemini-4-neon") || m.includes("gemini-4-hydrogen");
   }
+  var GEMINI_NON_CHAT_RE = /(?:^|[-_])(tts|image|audio|embedding|robotics|computer-use|live|veo|imagen|learnlm|aqa|deep-research)(?:$|[-_])/i;
   function geminiSupportsThinking(model) {
     const m = (model || "").trim().toLowerCase().replace(/^models\//, "");
     if (!m) return true;
-    return m.startsWith("gemini-4-") || m.startsWith("gemini-3.") || m.startsWith("gemini-3-") || m === "gemini-pro-latest" || m === "gemini-flash-latest" || m === "gemini-flash-lite-latest";
+    if (GEMINI_NON_CHAT_RE.test(m)) return false;
+    return m.startsWith("gemini-4-") || m.startsWith("gemini-4.") || m.startsWith("gemini-3.") || m.startsWith("gemini-3-") || m === "gemini-pro-latest" || m === "gemini-flash-latest" || m === "gemini-flash-lite-latest";
   }
 
   // src/components/combobox.ts
   var registry = /* @__PURE__ */ new WeakMap();
   var activePop = null;
   var activeOwner = null;
+  var activeDialog = null;
+  function onDialogClose() {
+    closeActivePop();
+  }
   function closeActivePop() {
+    if (activeDialog) {
+      activeDialog.removeEventListener("close", onDialogClose);
+      activeDialog = null;
+    }
     if (activePop) {
       activePop.remove();
       activePop = null;
@@ -14688,12 +15120,26 @@ ${q.text || "（这一处没有字幕）"}
       activeOwner = null;
     }
   }
+  function closeActiveCombobox() {
+    closeActivePop();
+  }
+  function refreshComboboxProvider(provider) {
+    if (activeOwner && activeOwner.providerId() === provider) {
+      activeOwner.refreshOpenList();
+    }
+  }
   document.addEventListener("pointerdown", (e) => {
     if (!activePop || !activeOwner) return;
     const target = e.target;
     if (activePop.contains(target) || activeOwner.wrap.contains(target)) return;
     closeActivePop();
   });
+  document.addEventListener("scroll", (e) => {
+    if (!activePop) return;
+    const target = e.target;
+    if (target && activePop.contains(target)) return;
+    closeActivePop();
+  }, true);
   window.addEventListener("resize", closeActivePop);
   var ModelCombobox = class {
     input;
@@ -14703,6 +15149,7 @@ ${q.text || "（这一处没有字幕）"}
     onSelect;
     onChange;
     userTyping = false;
+    picking = false;
     highlightIdx = -1;
     visibleItems = [];
     constructor(input, opts) {
@@ -14737,6 +15184,12 @@ ${q.text || "（这一处没有字幕）"}
       registry.set(input, this);
       this.bind();
     }
+    providerId() {
+      return this.getProvider();
+    }
+    refreshOpenList() {
+      if (activeOwner === this) this.renderList(this.userTyping);
+    }
     setOpenState(open) {
       this.wrap.classList.toggle("open", open);
       this.input.setAttribute("aria-expanded", open ? "true" : "false");
@@ -14765,8 +15218,14 @@ ${q.text || "（这一处没有字幕）"}
         activePop = document.createElement("div");
         activePop.className = "cb-dropdown";
         activePop.setAttribute("role", "listbox");
-        const parentDlg = this.input.closest("dialog[open]") || document.body;
-        parentDlg.appendChild(activePop);
+        const parentDlg = this.input.closest("dialog[open]");
+        if (parentDlg) {
+          activeDialog = parentDlg;
+          activeDialog.addEventListener("close", onDialogClose);
+          parentDlg.appendChild(activePop);
+        } else {
+          document.body.appendChild(activePop);
+        }
       }
       const cur = this.input.value.trim();
       const selectedIdx2 = items.findIndex((m) => m.id === cur);
@@ -14811,12 +15270,17 @@ ${q.text || "（这一处没有字幕）"}
       if (activeOpt) activeOpt.scrollIntoView({ block: "nearest" });
     }
     pick(id) {
-      this.input.value = id;
-      this.input.dispatchEvent(new Event("input", { bubbles: true }));
-      this.input.dispatchEvent(new Event("change", { bubbles: true }));
-      if (this.onSelect) this.onSelect(id);
-      if (this.onChange) this.onChange(id);
-      closeActivePop();
+      this.picking = true;
+      try {
+        this.input.value = id;
+        closeActivePop();
+        this.input.dispatchEvent(new Event("input", { bubbles: true }));
+        this.input.dispatchEvent(new Event("change", { bubbles: true }));
+        if (this.onSelect) this.onSelect(id);
+        if (this.onChange) this.onChange(id);
+      } finally {
+        this.picking = false;
+      }
     }
     moveHighlight(delta) {
       if (!activePop || !this.visibleItems.length) return;
@@ -14846,13 +15310,29 @@ ${q.text || "（这一处没有字幕）"}
         }
       });
       this.input.addEventListener("input", () => {
+        if (this.picking) return;
         if (this.onChange) this.onChange(this.input.value.trim());
         if (activeOwner === this) {
           this.userTyping = true;
           this.renderList(true);
         }
       });
+      this.input.addEventListener("blur", (e) => {
+        if (activeOwner !== this) return;
+        const rel = e.relatedTarget;
+        if (rel && (activePop && activePop.contains(rel) || this.wrap.contains(rel))) return;
+        setTimeout(() => {
+          if (activeOwner !== this) return;
+          const ae = document.activeElement;
+          if (ae && (activePop && activePop.contains(ae) || this.wrap.contains(ae))) return;
+          closeActivePop();
+        }, 0);
+      });
       this.input.addEventListener("keydown", (e) => {
+        if (e.key === "Tab") {
+          if (activeOwner === this) closeActivePop();
+          return;
+        }
         if (e.key === "ArrowDown") {
           e.preventDefault();
           if (activeOwner !== this) this.open(false);
@@ -15006,8 +15486,7 @@ ${q.text || "（这一处没有字幕）"}
     const dlg = $("#dlgSettings");
     const s = S.settings;
     dlg._draft = { theme: s.theme, accent: s.accent };
-    $("#themePick").innerHTML = THEMES.map((t) => `<button data-theme="${t.id}" style="background:${t.bg};color:${t.fg}" class="${s.theme === t.id ? "active" : ""}">${t.name}</button>`).join("");
-    $("#accentPick").innerHTML = ACCENTS.map((c) => `<button data-accent="${c}" style="background:${c}" class="${s.accent === c ? "active" : ""}"></button>`).join("");
+    renderThemePickers(s.theme || "dark", s.accent || "#e8b04a");
     fillProviderSelects();
     $$("[data-k]", dlg).forEach((el) => {
       if (el.classList.contains("provider-select")) return;
@@ -15179,6 +15658,10 @@ ${q.text || "（这一处没有字幕）"}
       return false;
     }
   }
+  function currentProviderDefaultModel(prov) {
+    const formVal = $(`#dlgSettings [data-k="providers.${prov}.chat_model"]`)?.value.trim();
+    return formVal || (S.settings.providers?.[prov]?.chat_model || "");
+  }
   function updateEffortOptionsForRow(row) {
     const prov = $(".at-prov", row).value;
     const model = $(".at-model", row).value.trim();
@@ -15191,8 +15674,9 @@ ${q.text || "（这一处没有字幕）"}
       return;
     }
     const isGemini = prov === "gemini";
-    const supThink = !isGemini || geminiSupportsThinking(model || (S.settings.providers.gemini?.chat_model || ""));
-    const supXHigh = !isGemini || geminiSupportsXHigh(model || (S.settings.providers.gemini?.chat_model || ""));
+    const effectiveModel = model || currentProviderDefaultModel(prov);
+    const supThink = !isGemini || geminiSupportsThinking(effectiveModel);
+    const supXHigh = !isGemini || geminiSupportsXHigh(effectiveModel);
     $$("option", eff).forEach((opt) => {
       const base = EFFORT_NAMES[opt.value] || opt.value;
       if (isGemini && !supThink && opt.value) {
@@ -15210,6 +15694,7 @@ ${q.text || "（这一处没有字幕）"}
     }
   }
   function renderAiTasks() {
+    closeActiveCombobox();
     const s = S.settings;
     const table = $("#aiTaskTable");
     table.innerHTML = `<div class="ai-task head"><span>工作</span><span>服务</span><span>模型（留空 = 用服务的默认模型）</span><span>思考强度</span></div>` + S.aiTasks.map((t) => {
@@ -15230,7 +15715,8 @@ ${q.text || "（这一处没有字幕）"}
       });
       const sync = () => {
         const p = provSel.value;
-        modelInput.placeholder = (s.providers[p] || {}).chat_model ? `默认：${s.providers[p].chat_model}` : "这个服务还没选默认模型";
+        const defModel = currentProviderDefaultModel(p);
+        modelInput.placeholder = defModel ? `默认：${defModel}` : "这个服务还没选默认模型";
         updateEffortOptionsForRow(r);
         if (effSel.disabled) effSel.value = "";
       };
@@ -15239,12 +15725,12 @@ ${q.text || "（这一处没有字幕）"}
         modelInput.value = "";
         sync();
       };
-      modelInput.addEventListener("input", () => updateEffortOptionsForRow(r));
       $(".at-list", r).onclick = async () => {
         const p = provSel.value;
         try {
           const { models } = await api("models", { provider: p });
           cb.setModels(models);
+          refreshComboboxProvider(p);
           toast(`取到 ${models.length} 个模型，已缓存到本地`);
           modelInput.focus();
           cb.open(false);
@@ -15255,10 +15741,14 @@ ${q.text || "（这一处没有字幕）"}
     });
   }
   async function applyGeminiPlanA() {
-    const hasGeminiKey = !!(S.settings?.providers?.gemini?.has_key || $('[data-k="providers.gemini.key"]')?.value.trim());
+    const gemKeyEl = $('[data-k="providers.gemini.key"]');
+    const savedGemKey = !!S.settings?.providers?.gemini?.has_key && gemKeyEl?.dataset.cleared !== "1";
+    const typedGemKey = !!gemKeyEl?.value.trim();
+    const hasGeminiKey = savedGemKey || typedGemKey;
     const msg = (hasGeminiKey ? "" : "提示：当前尚未填写 Gemini API Key（可先套用配置，稍后去左侧「AI 服务 → Gemini」填写 Key）。\n\n") + "确认将「每项 AI 工作」全部 10 项切换为 2026-12 Gemini 推荐方案 A？\n• AI 校对 / 找新术语：gemini-4-hydrogen（低 / 中思考）\n• 翻译：gemini-3.8-flash（低思考）\n• 课程重点 / 查漏 / 书籍整理 / 蒸馏：gemini-4-carbon（高思考）\n• 课程对话 / 书对话 / 老师圆桌：gemini-4-neon（高思考）\n\n套用后仅填入表单，点击下方「保存设置」才正式生效。";
     const ok = await showConfirm(msg, { title: "一键套用 Gemini 推荐方案", okText: "确认套用" });
     if (!ok) return;
+    const defGeminiModel = currentProviderDefaultModel("gemini");
     const plan = S.geminiPlanA && Object.keys(S.geminiPlanA).length ? S.geminiPlanA : GEMINI_PLAN_A;
     $$("#aiTaskTable .ai-task[data-task]").forEach((r) => {
       const id = r.dataset.task;
@@ -15269,6 +15759,7 @@ ${q.text || "（这一处没有字幕）"}
       const effSel = $(".at-effort", r);
       provSel.value = spec.provider;
       modelInput.value = spec.model;
+      modelInput.placeholder = defGeminiModel ? `默认：${defGeminiModel}` : "这个服务还没选默认模型";
       updateEffortOptionsForRow(r);
       effSel.value = spec.effort;
     });
@@ -15679,17 +16170,33 @@ ${q.text || "（这一处没有字幕）"}
     $("#themePick").onclick = (e) => {
       const btn = e.target.closest("button");
       if (!btn) return;
-      $("#dlgSettings")._draft.theme = btn.dataset.theme;
+      const th = btn.dataset.theme || btn.dataset.th;
+      if (!th) return;
+      const dlg = $("#dlgSettings");
+      dlg._draft.theme = th;
       $$("#themePick button").forEach((x) => x.classList.toggle("active", x === btn));
-      document.documentElement.dataset.theme = btn.dataset.theme;
+      applyLook(dlg._draft);
     };
     $("#accentPick").onclick = (e) => {
       const btn = e.target.closest("button");
       if (!btn) return;
-      $("#dlgSettings")._draft.accent = btn.dataset.accent;
+      const ac = btn.dataset.accent || btn.dataset.ac;
+      if (!ac) return;
+      const dlg = $("#dlgSettings");
+      dlg._draft.accent = ac;
       $$("#accentPick button").forEach((x) => x.classList.toggle("active", x === btn));
-      document.documentElement.style.setProperty("--accent", btn.dataset.accent);
+      const custom = $("#accentCustom");
+      if (custom) custom.value = ac;
+      applyLook(dlg._draft);
     };
+    $("#accentPick").addEventListener("input", (e) => {
+      const inp = e.target.closest("#accentCustom");
+      if (!inp) return;
+      const dlg = $("#dlgSettings");
+      dlg._draft.accent = inp.value;
+      $$("#accentPick button").forEach((x) => x.classList.remove("active"));
+      applyLook(dlg._draft);
+    });
     $("#dbAdd").onclick = () => {
       $("#dbMore").insertAdjacentHTML("beforeend", dbRowHTML({}, $$("#dbMore .db-acct").length + 2));
       $("#dbMore .db-acct:last-child .db-name").focus();
@@ -15762,6 +16269,7 @@ ${q.text || "（这一处没有字幕）"}
         const cb = getCombobox(input);
         if (cb) cb.setModels(models);
         else setCachedModels(name, models);
+        refreshComboboxProvider(name);
         toast(`找到 ${models.length} 个模型，已缓存并可点击选择`);
         if (!input.value && models[0]) input.value = models[0].id;
         input.focus();
@@ -15815,19 +16323,18 @@ ${q.text || "（这一处没有字幕）"}
       }
     };
     $("#tFileClear").onclick = () => setTermsFile("");
-    $("#tFileView").onclick = async () => {
+    $("#tFileView").onclick = () => {
       const path = $("#tFile").dataset.path;
-      if (!path) return;
+      if (path) viewTermsFile(path);
+    };
+    $("#tImport").onclick = async () => {
       try {
-        const r = await api("terms_view", { path });
-        const name = path.split(/[\\/]/).pop();
-        const nd = r.dup_terms.length + r.dup_errors.length;
-        $("#tvTitle").textContent = name.replace(/\.md$/i, "");
-        $("#tvInfo").textContent = `软件从这份文件里读到 ${r.words.length} 个术语、${r.hints.length} 条识别错误参考、${r.forced.length} 条直接替换。`;
-        const pair = ([a, b2]) => `<li>${esc(a)} → ${esc(b2)}</li>`;
-        $("#tvBody").innerHTML = `<details ${nd ? "open" : ""}><summary>重复检查：${nd ? `${nd} 处重复` : "没有重复"}</summary></details><details><summary>术语（${r.words.length} 个）</summary><p class="tv-words">${r.words.map((w) => `<span class="tv-word">${esc(w)}</span>`).join("")}</p></details><details><summary>识别错误参考（${r.hints.length} 条）</summary><ul>${r.hints.map(pair).join("")}</ul></details><details><summary>直接替换（${r.forced.length} 条）</summary><ul>${r.forced.map(pair).join("")}</ul></details>`;
-        $("#tvOpen").onclick = () => api("reveal", { target: r.uri || path });
-        $("#dlgTermsView").showModal();
+        const r = await api("pick_text");
+        if (r.text == null) return;
+        if ($("#tNotes").value.trim() && !await showConfirm("用这个文件替换现在的术语说明？", { title: "导入术语说明" })) return;
+        $("#tNotes").value = String(r.text).trim();
+        countTerms();
+        toast(`已导入「${r.name}」，记得点「保存这位老师」`);
       } catch (e) {
         fail(e);
       }
@@ -16008,8 +16515,7 @@ ${q.text || "（这一处没有字幕）"}
   // src/main.ts
   function closeMenus() {
     $$(".menu.open").forEach((m) => m.classList.remove("open"));
-    const ctx = $("#ctxMenu");
-    if (ctx) ctx.hidden = true;
+    hideCtx();
   }
   function releaseMedia() {
     const v = $("#video");
@@ -16255,7 +16761,7 @@ ${q.text || "（这一处没有字幕）"}
         if (segs[i]) {
           seek(segs[i].start, !v.paused);
           S.loopIdx = i;
-          cueEl(i)?.scrollIntoView({ block: "center" });
+          ensureCueRendered(i)?.scrollIntoView({ block: "center" });
         }
         return;
       }
@@ -16269,7 +16775,10 @@ ${q.text || "（这一处没有字幕）"}
       }
       if (ctrl && (key === "y" || key === "z" && e.shiftKey) && !inField) {
         e.preventDefault();
-        redo();
+        if (S.undoTarget === "sum") {
+          if (!sumRedo()) redo();
+        } else if (S.redo.length) redo();
+        else sumRedo();
         return;
       }
       if (ctrl && key === "f") {
@@ -16316,7 +16825,9 @@ ${e.error && e.error.stack || ""}`));
     refollowActiveCue,
     followCue,
     showLightbox,
-    sumUndo
+    sumUndo,
+    openSizeMenu,
+    sizeAllShots
   });
   bindSubSearch({
     ensureCueRendered,
@@ -16417,7 +16928,8 @@ ${e.error && e.error.stack || ""}`));
   });
   initTaskCenter({
     applyBg,
-    openPath
+    openPath,
+    pollBg
   });
   initCommandPalette({
     libFiles,
@@ -16471,7 +16983,8 @@ ${e.error && e.error.stack || ""}`));
     TTS,
     TEXT_AREAS,
     BOOK_FILE_RE,
-    api,
+    api: rawApi,
+    safeSetHtml,
     md,
     bookMd,
     fmt,
@@ -16492,6 +17005,8 @@ ${e.error && e.error.stack || ""}`));
     toggleSummaryEdit,
     sumDelete,
     sumUndo,
+    sumRedo,
+    refollowActiveCue,
     renderAiTasks,
     renderDoubaoAccounts,
     renderTeacherSelect,
@@ -16614,7 +17129,7 @@ ${e.error && e.error.stack || ""}`));
     loadLibrary();
     api("bg_list").then((r) => {
       applyBg(r.items, r.paused);
-      if (S.bg.some((x) => x.status === "waiting" || x.status === "running") && !S.bgPaused) pollBg();
+      if (S.bg.some((x) => x.status === "running") || S.bg.some((x) => x.status === "waiting") && !S.bgPaused) pollBg();
     }).catch(() => {
     });
     api("about").then((a) => {

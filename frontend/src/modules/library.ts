@@ -23,6 +23,28 @@ export interface LibraryBridge {
 
 let bridge: LibraryBridge | null = null;
 let patchLibTimer: any = null;
+const libSelectedOriginals = new Map<string, string>();
+
+const normLibPath = (p: string) => String(p || '').toLowerCase();
+
+function pruneLibSelection(): void {
+  if (!S.libSelected.size) {
+    libSelectedOriginals.clear();
+    return;
+  }
+  const q = ($<HTMLInputElement>('#libSearch')?.value || '').trim().toLowerCase();
+  const visible = new Set(
+    libFiles()
+      .filter(it => kindOf(it) === libKind() && itemMatchFilter(it) && (!q || String(it.path || it.name || '').toLowerCase().includes(q)))
+      .map(it => normLibPath(it.path))
+  );
+  for (const k of [...S.libSelected]) {
+    if (!visible.has(k)) {
+      S.libSelected.delete(k);
+      libSelectedOriginals.delete(k);
+    }
+  }
+}
 
 export const libKind = () => (S.view === 'book' ? 'book' : 'media');
 export const kindOf = (it: any) => it.kind || (BOOK_FILE_RE.test(it.path) ? 'book' : 'media');
@@ -131,7 +153,7 @@ export function itemHTML(it: any, depth = 0, parent = ''): string {
   if (it.pos && it.duration) tags.push(`<span class="lib-pos-txt">看到 ${fmt(it.pos)}</span>`);
   const pct = it.pos && it.duration ? Math.min(100, it.pos / it.duration * 100) : 0;
   const dot = it.clipped && !it.stale ? 'done' : (it.subs || (it.book && it.book.done) ? 'has' : '');
-  const checked = S.libSelected.has(it.path) ? ' checked' : '';
+  const checked = S.libSelected.has(normLibPath(it.path)) ? ' checked' : '';
   const active = S.path && it.path.toLowerCase() === S.path.toLowerCase() ? ' active' : '';
   return `<div class="lib-item${active}${checked ? ' selected' : ''}" data-open="${esc(it.path)}" title="${esc(it.path)}"
     draggable="true" data-drag="${esc(it.path)}" data-parent="${esc(parent)}" data-fname="${esc(it.fname || '')}" data-num="${it.num ? 1 : 0}" style="--depth:${depth}">
@@ -204,6 +226,7 @@ export function renderLibrary(): void {
   const q = (searchEl?.value || '').trim().toLowerCase();
   const body = $('#libBody');
   if (!body) return;
+  pruneLibSelection();
   if (S.libError && !S.lib.length) {
     body.innerHTML = `<div class="lib-empty">媒体库暂时读不出来：<br>${esc(S.libError)}<br>点上面的「刷新」重试。</div>`;
     return;
@@ -642,7 +665,10 @@ export function bindLibrary(b: LibraryBridge): void {
   if (btnSelect) {
     btnSelect.onclick = () => {
       S.libSelectMode = !S.libSelectMode;
-      if (!S.libSelectMode) S.libSelected.clear();
+      if (!S.libSelectMode) {
+        S.libSelected.clear();
+        libSelectedOriginals.clear();
+      }
       btnSelect.classList.toggle('active', S.libSelectMode);
       renderLibrary();
     };
@@ -650,29 +676,52 @@ export function bindLibrary(b: LibraryBridge): void {
   $('#btnLibBatchCancel')?.addEventListener('click', () => {
     S.libSelectMode = false;
     S.libSelected.clear();
+    libSelectedOriginals.clear();
     $('#btnLibSelect')?.classList.remove('active');
     renderLibrary();
   });
   $('#btnLibBatchQueue')?.addEventListener('click', async () => {
-    const paths = [...S.libSelected];
-    if (!paths.length) return;
+    pruneLibSelection();
+    const keys = [...S.libSelected];
+    if (!keys.length) {
+      syncBatchBar();
+      return;
+    }
+    const paths = keys.map(k => libSelectedOriginals.get(k) || k);
     let added = 0;
     let skipped = 0;
+    const errors: string[] = [];
+    let lastRes: any = null;
+    if (S.path && paths.some(p => normLibPath(p) === normLibPath(S.path!))) {
+      try { await bridge?.flushSave(); } catch (_) {}
+    }
     for (const p of paths) {
       if (bgOf(p)) { skipped++; continue; }
       try {
-        if (S.path && S.path.toLowerCase() === p.toLowerCase()) await bridge?.flushSave();
-        await bgAdd({ path: p });
+        lastRes = await api('bg_add', { path: p });
         added++;
-      } catch (_) {
-        skipped++;
+      } catch (e: any) {
+        errors.push(`${p.split(/[\\/]/).pop() || p}：${e?.message || e}`);
       }
+    }
+    if (lastRes) {
+      applyBg(lastRes.items, lastRes.paused);
+      if (!lastRes.paused) pollBg();
     }
     S.libSelectMode = false;
     S.libSelected.clear();
+    libSelectedOriginals.clear();
     $('#btnLibSelect')?.classList.remove('active');
     renderLibrary();
-    toast(`已将 ${added} 项排入后台整理` + (skipped ? `（跳过 ${skipped} 项）` : ''));
+    if (errors.length && !added) {
+      toast(`批量排入失败：${errors[0]}`, { error: true, ms: 7000 });
+    } else {
+      const tail = [skipped ? `跳过 ${skipped} 项` : '', errors.length ? `失败 ${errors.length} 项` : ''].filter(Boolean).join('，');
+      toast(
+        `已将 ${added} 项排入后台整理` + (tail ? `（${tail}）` : '') + (lastRes?.paused ? '（队列已暂停）' : ''),
+        { error: errors.length > 0, ms: errors.length ? 7000 : 4000 }
+      );
+    }
   });
 
   $('#libBody')!.addEventListener('click', e => {
@@ -702,8 +751,14 @@ export function bindLibrary(b: LibraryBridge): void {
         S.libSelectMode = true;
         $('#btnLibSelect')?.classList.add('active');
       }
-      if (S.libSelected.has(path)) S.libSelected.delete(path);
-      else S.libSelected.add(path);
+      const key = normLibPath(path);
+      if (S.libSelected.has(key)) {
+        S.libSelected.delete(key);
+        libSelectedOriginals.delete(key);
+      } else {
+        S.libSelected.add(key);
+        libSelectedOriginals.set(key, path);
+      }
       renderLibrary();
       return;
     }

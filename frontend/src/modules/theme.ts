@@ -200,22 +200,47 @@ export function bindAreaText(): void {
   };
 }
 
-export function applyLook(): void {
-  const s = S.settings || {};
+export function applyAccentVars(accent: string): void {
   const r = document.documentElement;
-  r.dataset.theme = s.theme || 'dark';
-  const accent = s.accent || '#e8b04a';
-  r.style.setProperty('--accent', accent);
-  const m = accent.match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);
+  const val = accent || '#e8b04a';
+  r.style.setProperty('--accent', val);
+  const m = val.match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);
   if (m) {
     const [R, G, B] = [1, 2, 3].map(i => parseInt(m[i], 16));
     r.style.setProperty('--accent-weak', `rgba(${R},${G},${B},.14)`);
     r.style.setProperty('--accent-line', `rgba(${R},${G},${B},.42)`);
-    r.style.setProperty('--accent-fg', (0.299 * R + 0.587 * G + 0.114 * B) / 255 > 0.6 ? '#141416' : '#ffffff');
+    const fg = (0.299 * R + 0.587 * G + 0.114 * B) / 255 > 0.6 ? '#141416' : '#ffffff';
+    r.style.setProperty('--accent-fg', fg);
+    r.style.setProperty('--accent-ink', fg);
   }
+}
+
+export function applyLook(override?: { theme?: string; accent?: string }): void {
+  const s = S.settings || {};
+  const theme = override?.theme || s.theme || 'dark';
+  const accent = override?.accent || s.accent || '#e8b04a';
+  document.documentElement.dataset.theme = theme;
+  applyAccentVars(accent);
   const txTheme = $<HTMLSelectElement>('#txTheme');
-  if (txTheme) txTheme.value = s.theme || 'dark';
+  if (txTheme) txTheme.value = theme;
   applyLayout();
+}
+
+export function renderThemePickers(curTheme?: string, curAccent?: string): void {
+  const th = curTheme || S.settings?.theme || 'dark';
+  const ac = curAccent || S.settings?.accent || '#e8b04a';
+  const themePick = $('#themePick');
+  if (themePick) {
+    themePick.innerHTML = THEMES.map(t =>
+      `<button type="button" class="theme-chip${th === t.id ? ' active' : ''}" data-theme="${t.id}" data-th="${t.id}" style="background:${t.bg};color:${t.fg}">${t.name}</button>`
+    ).join('');
+  }
+  const accentPick = $('#accentPick');
+  if (accentPick) {
+    accentPick.innerHTML = ACCENTS.map(c =>
+      `<button type="button" class="accent-dot${ac.toLowerCase() === c.toLowerCase() ? ' active' : ''}" data-accent="${c}" data-ac="${c}" style="background:${c}"></button>`
+    ).join('') + `<input type="color" id="accentCustom" value="${esc(ac)}" title="自己选颜色">`;
+  }
 }
 
 export function taskAi(task: string): { provider: string; model: string; effort: string } {
@@ -379,15 +404,7 @@ export function keepLayout(prev: any): void {
 export function populateThemeSelects(): void {
   const txTheme = $('#txTheme');
   if (txTheme) txTheme.innerHTML = THEMES.map(t => `<option value="${t.id}">${t.name}</option>`).join('');
-  const themePick = $('#themePick');
-  if (themePick) {
-    themePick.innerHTML = THEMES.map(t => `<button type="button" class="theme-chip" data-th="${t.id}" style="background:${t.bg};color:${t.fg}">${t.name}</button>`).join('');
-  }
-  const accentPick = $('#accentPick');
-  if (accentPick) {
-    accentPick.innerHTML = ACCENTS.map(c => `<button type="button" class="accent-dot" data-ac="${c}" style="background:${c}"></button>`).join('')
-      + '<input type="color" id="accentCustom" title="自己选颜色">';
-  }
+  renderThemePickers();
 }
 
 export function initThemeAndLayoutUi(): void {

@@ -10,8 +10,17 @@ export interface ComboboxOptions {
 const registry = new WeakMap<HTMLInputElement, ModelCombobox>();
 let activePop: HTMLDivElement | null = null;
 let activeOwner: ModelCombobox | null = null;
+let activeDialog: HTMLDialogElement | null = null;
+
+function onDialogClose(): void {
+  closeActivePop();
+}
 
 function closeActivePop(): void {
+  if (activeDialog) {
+    activeDialog.removeEventListener('close', onDialogClose);
+    activeDialog = null;
+  }
   if (activePop) {
     activePop.remove();
     activePop = null;
@@ -22,12 +31,29 @@ function closeActivePop(): void {
   }
 }
 
+export function closeActiveCombobox(): void {
+  closeActivePop();
+}
+
+export function refreshComboboxProvider(provider: string): void {
+  if (activeOwner && activeOwner.providerId() === provider) {
+    activeOwner.refreshOpenList();
+  }
+}
+
 document.addEventListener('pointerdown', e => {
   if (!activePop || !activeOwner) return;
   const target = e.target as Node;
   if (activePop.contains(target) || activeOwner.wrap.contains(target)) return;
   closeActivePop();
 });
+
+document.addEventListener('scroll', e => {
+  if (!activePop) return;
+  const target = e.target as Node | null;
+  if (target && activePop.contains(target)) return;
+  closeActivePop();
+}, true);
 
 window.addEventListener('resize', closeActivePop);
 
@@ -39,6 +65,7 @@ export class ModelCombobox {
   private readonly onSelect?: (modelId: string) => void;
   private readonly onChange?: (modelId: string) => void;
   private userTyping = false;
+  private picking = false;
   private highlightIdx = -1;
   private visibleItems: CachedModel[] = [];
 
@@ -80,6 +107,14 @@ export class ModelCombobox {
     this.bind();
   }
 
+  public providerId(): string {
+    return this.getProvider();
+  }
+
+  public refreshOpenList(): void {
+    if (activeOwner === this) this.renderList(this.userTyping);
+  }
+
   public setOpenState(open: boolean): void {
     this.wrap.classList.toggle('open', open);
     this.input.setAttribute('aria-expanded', open ? 'true' : 'false');
@@ -117,8 +152,14 @@ export class ModelCombobox {
       activePop.className = 'cb-dropdown';
       activePop.setAttribute('role', 'listbox');
       // 挂到当前 open dialog（避免被 top-layer dialog 遮挡）或 body
-      const parentDlg = this.input.closest('dialog[open]') || document.body;
-      parentDlg.appendChild(activePop);
+      const parentDlg = this.input.closest<HTMLDialogElement>('dialog[open]');
+      if (parentDlg) {
+        activeDialog = parentDlg;
+        activeDialog.addEventListener('close', onDialogClose);
+        parentDlg.appendChild(activePop);
+      } else {
+        document.body.appendChild(activePop);
+      }
     }
 
     const cur = this.input.value.trim();
@@ -169,12 +210,17 @@ export class ModelCombobox {
   }
 
   private pick(id: string): void {
-    this.input.value = id;
-    this.input.dispatchEvent(new Event('input', { bubbles: true }));
-    this.input.dispatchEvent(new Event('change', { bubbles: true }));
-    if (this.onSelect) this.onSelect(id);
-    if (this.onChange) this.onChange(id);
-    closeActivePop();
+    this.picking = true;
+    try {
+      this.input.value = id;
+      closeActivePop();
+      this.input.dispatchEvent(new Event('input', { bubbles: true }));
+      this.input.dispatchEvent(new Event('change', { bubbles: true }));
+      if (this.onSelect) this.onSelect(id);
+      if (this.onChange) this.onChange(id);
+    } finally {
+      this.picking = false;
+    }
   }
 
   private moveHighlight(delta: number): void {
@@ -208,13 +254,29 @@ export class ModelCombobox {
     });
     // 只有用户主动键入时才按输入关键词过滤
     this.input.addEventListener('input', () => {
+      if (this.picking) return;
       if (this.onChange) this.onChange(this.input.value.trim());
       if (activeOwner === this) {
         this.userTyping = true;
         this.renderList(true);
       }
     });
+    this.input.addEventListener('blur', e => {
+      if (activeOwner !== this) return;
+      const rel = (e as FocusEvent).relatedTarget as Node | null;
+      if (rel && ((activePop && activePop.contains(rel)) || this.wrap.contains(rel))) return;
+      setTimeout(() => {
+        if (activeOwner !== this) return;
+        const ae = document.activeElement;
+        if (ae && ((activePop && activePop.contains(ae)) || this.wrap.contains(ae))) return;
+        closeActivePop();
+      }, 0);
+    });
     this.input.addEventListener('keydown', e => {
+      if (e.key === 'Tab') {
+        if (activeOwner === this) closeActivePop();
+        return;
+      }
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         if (activeOwner !== this) this.open(false);

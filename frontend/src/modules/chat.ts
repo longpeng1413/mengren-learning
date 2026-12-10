@@ -5,10 +5,10 @@ import { hasRecentPush, onEvent } from '../core/events';
 import { md, StreamMdRenderer } from '../core/markdown';
 import { showConfirm } from '../components/modal';
 import { fail, toast } from '../components/toast';
-import { applyLayout, savePrefs } from './theme';
+import { applyLayout, savePrefs, taskAi } from './theme';
 import { asrDefault } from './library';
 import { bgAdd, runSteps, stageOf } from './jobs';
-import { renderCues, recordFix, flushSave, markDirty, save } from './subtitles';
+import { renderCues, recordFix, flushSave, markDirty, save, snapshot } from './subtitles';
 import { renderSummary, summaryEditing, toggleSummaryEdit, doClip } from './summary';
 
 export interface ChatBridge {
@@ -94,8 +94,10 @@ export async function sendChat(q?: string): Promise<void> {
   const renderer = new StreamMdRenderer(bubble, { scrollBox: box });
   $('#btnSend')!.textContent = '停止';
   const sameLesson = () => S.path === chatPath && S.doc === chatDoc;
+  let lastText = '';
   try {
     const text = await streamAI({ mode: 'chat', doc: chatDoc, messages: chatDoc.chat }, t => {
+      lastText = t;
       if (!sameLesson()) return;
       bubble.classList.remove('typing');
       renderer.update(t);
@@ -106,7 +108,8 @@ export async function sendChat(q?: string): Promise<void> {
   } catch (e: any) {
     if (!sameLesson()) return;
     if (e.name === 'AbortError') {
-      const t = bubble.innerText.trim();
+      renderer.flush();
+      const t = lastText.trim() || bubble.innerText.trim();
       if (t) chatDoc.chat.push({ role: 'assistant', content: t + '（已停止）' });
     } else {
       fail(e);
@@ -148,18 +151,20 @@ export function reviewToast(out: any): void {
   toast(n ? `查漏补缺：新添了 ${n} 条课程重点（已标上出处时间，可以直接修改）` : '查漏补缺：没有发现明显漏掉的要点');
 }
 
-export function liveView(): { onItems: (items: any[]) => void } {
-  const box = $('#summaryBox')!;
-  const sumR = new StreamMdRenderer(box, { scrollBox: box });
+export function liveView(): { onItems: (items: any[]) => void; finish: () => void; destroy: () => void } {
+  const box = $('#summaryBox');
+  let sumR: StreamMdRenderer | null = null;
   let sumText = '';
   return {
     onItems(items: any[]) {
       let cuesDirty = false;
       for (const x of items) {
         if (typeof x === 'string') {
-          if (!sumText) box.textContent = '';
+          if (!sumR && box) {
+            sumR = new StreamMdRenderer(box, { scrollBox: box });
+          }
           sumText += x;
-          sumR.update(sumText);
+          sumR?.update(sumText);
         } else if (x && x.kind === 'reset') {
           S.doc.segments = [];
           cuesDirty = true;
@@ -169,6 +174,13 @@ export function liveView(): { onItems: (items: any[]) => void } {
         }
       }
       if (cuesDirty) renderCues();
+    },
+    finish() {
+      sumR?.flush();
+    },
+    destroy() {
+      sumR?.destroy();
+      sumR = null;
     },
   };
 }
@@ -195,7 +207,10 @@ export async function startTranscribe(lang: string, provider: string, dbModel?: 
       opts: { lang, provider, allow_no_teacher: true, doubao_model: dbModel || '', doubao_account: dbAcct || '' },
       onItems: live.onItems,
     });
-  } catch (e) { fail(e); return false; }
+    live.finish();
+  } catch (e) { fail(e); return false; } finally {
+    live.destroy();
+  }
   if (res.status === 'detached') return false;
   bridge?.renderDoc();
   const out = stepResult(res, 'transcribe');
@@ -271,7 +286,9 @@ export async function doSummary(): Promise<boolean> {
       onItems: live.onItems,
       onStart: (id: string) => { abort = { abort() { api('cancel', { id }).catch(() => {}); } }; S.chatAbort = abort; },
     });
+    live.finish();
   } catch (e) { fail(e); return false; } finally {
+    live.destroy();
     if (abort && S.chatAbort === abort) S.chatAbort = null;
   }
   if (res.status === 'detached') return false;
@@ -335,37 +352,101 @@ function termRow(kind: string, x: any, i: number): string {
     <span class="tm-meta">${x.time ? `<span class="tslink">[${esc(x.time)}]</span> ` : ''}${esc(x.quote || '')}</span></div>`;
 }
 
-export function openTerms(): Promise<void> {
+function providerHint(p: string): string {
+  if (p === 'local') return '在这台电脑上识别，不联网、不花钱（第一次用会下载约 230 MB 的模型）。不认识专用术语，识别完建议让 AI 按术语表校对。';
+  const s = (S.settings?.providers || {})[p] || {};
+  const model = p === 'doubao'
+    ? ((S.doubaoOrder || []).map((k: string) => S.doubaoModels?.[k]?.short || k).join(' → ') + '（自动，用完换下一个）')
+    : s.asr_model;
+  const terms: Record<string, string> = {
+    doubao: '术语会作为热词传给豆包。',
+    openai: '术语会作为提示词传给 Whisper。',
+    siliconflow: '硅基流动读不了术语表，建议识别后用 AI 校对。',
+  };
+  return `模型：${model || ''}${s.has_key ? '' : '　⚠ 还没有填写 API Key'}　${terms[p] || ''}`;
+}
+
+function teacherHint(id: string): string {
+  const t = bridge?.teacherById(id);
+  if (!t) return '不用术语表。可以在「设置 → 老师与术语表」里添加。';
+  const n = (t.terms || '').split(/[\r\n,，、;；]+/).filter((x: string) => x.trim()).length;
+  return `${t.terms_file ? '关联了术语表文件（自动读最新内容）　' : ''}${n ? `手写术语约 ${n} 个词条` : ''}${t.about ? '　背景：' + t.about.slice(0, 40) : ''}`;
+}
+
+export async function openTerms(): Promise<void> {
   const pend = S.doc && S.doc.terms_pending;
   if (!pend || (!pend.terms.length && !pend.errors.length)) {
     toast('没有待确认的新术语');
-    return Promise.resolve();
+    return;
   }
   const dlg = $<HTMLDialogElement>('#dlgTerms')!;
   const t = bridge?.teacherById(S.doc.teacher);
-  $('#tmTitle')!.textContent = t ? '这节课的新术语' : '建立这位老师的术语表';
-  $('#tmAdd')!.textContent = t ? '加入术语表' : '建立术语表';
+  if (t) {
+    try {
+      const f = await api('terms_pending_filter', { teacher: t.id, terms: pend.terms, errors: pend.errors });
+      if (f.removed) {
+        pend.terms = f.terms;
+        pend.errors = f.errors;
+        markDirty();
+        save();
+      }
+      if (!pend.terms.length && !pend.errors.length) {
+        S.doc.terms_pending = null;
+        markDirty();
+        save();
+        bridge?.updateButtons();
+        toast(`这节课找到的 ${f.removed} 条都已经在术语表里了（前面的课已经加过），不用再勾选`, { ms: 6000 });
+        return;
+      }
+      if (f.removed) toast(`去掉了 ${f.removed} 条术语表里已经有的（前面的课已经加过）`, { ms: 6000 });
+    } catch (_) {
+      /* 筛不了就照原样显示 */
+    }
+  }
   $('#tmNew')!.hidden = !!t;
-  $('#tmInfo')!.textContent = t
-    ? `下面是从这节课找出的新术语和识别错误，勾选后加进「${t.name}」的术语表（写了关联文件的话会直接写进 Obsidian）：`
-    : '这节课还没有选老师。下面找出了这节课的专用术语：填上老师或课程体系的名字，会新建术语表（有 Obsidian 库时自动写在里面）：';
+  if (t) {
+    const file = t.terms_file ? t.terms_file.split(/[\\/]/).pop() : '';
+    $('#tmTitle')!.textContent = '这节课的新术语';
+    $('#tmAdd')!.textContent = '加入术语表';
+    safeSetHtml(
+      $('#tmInfo'),
+      `加进 <b>${esc(t.name || '')}</b> 的术语表`
+      + (file ? `：写在「${esc(file)}」末尾的「逐课补充（猛人学习）」一节，写之前自动备份。` : '（老师档案里的术语）。')
+      + '只记录名称，不写定义。不对的去掉勾，写错的可以直接改；点时间可以回听。'
+    );
+  } else {
+    let plan: any = { folder: '', teachers: [], binds: [] };
+    try {
+      plan = await api('glossary_plan', { path: S.path });
+    } catch (_) {
+      const dirs: Array<{ path: string; name: string; top?: boolean }> = [];
+      const walk = (ns: any[], dep: number) => {
+        for (const n of ns || []) {
+          if (n.type !== 'folder') continue;
+          if ((window as any).insideDir?.(S.path, n.path)) dirs.push({ path: n.path, name: '　'.repeat(dep) + n.name, top: dep === 0 });
+          walk(n.children, dep + 1);
+        }
+      };
+      walk(S.lib, 0);
+      plan = { folder: '', teachers: S.teachers.map((x: any) => x.name), binds: dirs };
+    }
+    $('#tmTitle')!.textContent = '建立这位老师的术语表';
+    $('#tmAdd')!.textContent = '建立术语表';
+    safeSetHtml(
+      $('#tmInfo'),
+      '这节课还没有老师的术语表。勾选这节课的专用术语（不对的去掉勾，写错的直接改，点时间可以回听），填上老师名字：'
+      + (plan.folder ? '软件会在 Obsidian「02、规则体系/02、课程专用规则」里建一份「老师名课程术语表」（结构和峰级那份一样），关联到这位老师；'
+        : '还没有设置 Obsidian 库，术语先记在软件的老师档案里；')
+      + '再把下面选的文件夹绑定这位老师。以后这个文件夹里的课，识别时把这些术语当热词、校对时参考，每节课整理完继续找新术语让你勾选。只记录名称，不写定义。'
+    );
+    $('#tmNames')!.innerHTML = (plan.teachers || []).map((n: string) => `<option value="${esc(n)}">`).join('');
+    $<HTMLInputElement>('#tmName')!.value = '';
+    $('#tmBind')!.innerHTML = (plan.binds || []).map((b: any) => `<option value="${esc(b.path)}" ${b.top ? 'selected' : ''}>${esc(b.name)}${b.top ? '（加进媒体库的文件夹）' : ''}</option>`).join('')
+      + '<option value="">不绑定（以后每节课自己在顶栏选老师）</option>';
+  }
   const known = new Set(String(t?.terms || '').split(/[\n,，、;；]+/).map(x => x.trim()).filter(Boolean));
   const termEntries = (pend.terms || []).map((x: any, i: number) => ({ x, i })).filter(({ x }: any) => !known.has(String(x.term || '').trim()));
-  if (!t) {
-    $('#tmNames')!.innerHTML = S.teachers.map((x: any) => `<option value="${esc(x.name)}">`).join('');
-    $<HTMLInputElement>('#tmName')!.value = '';
-    const dirs: Array<[string, string]> = [];
-    const walk = (ns: any[], dep: number) => {
-      for (const n of ns || []) {
-        if (n.type !== 'folder') continue;
-        if ((window as any).insideDir?.(S.path, n.path)) dirs.push([n.path, '　'.repeat(dep) + n.name]);
-        walk(n.children, dep + 1);
-      }
-    };
-    walk(S.lib, 0);
-    $('#tmBind')!.innerHTML = '<option value="">只给这节课用</option>' + dirs.map(([p, n]) => `<option value="${esc(p)}" ${dirs.length === 1 || p === dirs[dirs.length - 1][0] ? 'selected' : ''}>${esc(n)}</option>`).join('');
-  }
-  $('#tmList')!.innerHTML = (termEntries.length ? `<div class="tm-head">新术语</div>` + termEntries.map(({ x, i }: any) => termRow('term', x, i)).join('') : '')
+  $('#tmList')!.innerHTML = (termEntries.length ? `<div class="tm-head">新术语（以后识别时当热词）</div>` + termEntries.map(({ x, i }: any) => termRow('term', x, i)).join('') : '')
     + (pend.errors.length ? `<div class="tm-head">识别错误（以后校对时参考）</div>` + pend.errors.map((x: any, i: number) => termRow('error', x, i)).join('') : '');
   $('#tmAdd')!.onclick = e => {
     if (!t && !$<HTMLInputElement>('#tmName')!.value.trim()) {
@@ -432,40 +513,46 @@ async function addTerms(fresh: { name: string; bind: string } | null): Promise<v
 export function openTranscribe(): void {
   if (!S.doc) return;
   const dlg = $<HTMLDialogElement>('#dlgTranscribe')!;
-  const lang = S.doc.lang || (bridge?.teacherById(S.doc.teacher)?.lang) || S.settings.last_lang || 'zh';
+  const tid = S.doc.teacher || '';
+  const lang = S.doc.lang || (bridge?.teacherById(tid)?.lang) || S.settings.last_lang || 'zh';
   $$<HTMLInputElement>('input[name=lang]', dlg).forEach(r => { r.checked = r.value === lang; });
-  $('#trTeacher')!.innerHTML = bridge?.teacherOptions(S.doc.teacher || '') || '';
+  $('#trTeacher')!.innerHTML = bridge?.teacherOptions(tid) || '';
   const trDbModel = $<HTMLSelectElement>('#trDbModel')!;
   const trDbAcct = $<HTMLSelectElement>('#trDbAcct')!;
   bridge?.fillDbPickers(trDbModel, trDbAcct);
   const trProv = $<HTMLSelectElement>('#trProvider')!;
-  const syncProv = () => {
-    const l = $<HTMLInputElement>('input[name=lang]:checked', dlg)!.value;
-    trProv.value = asrDefault(l);
-  };
   const syncDb = () => {
     const p = trProv.value;
     $('#trDbField')!.hidden = p !== 'doubao';
     const hint = $('#trProviderHint');
-    if (hint) {
-      hint.textContent = p === 'local'
-        ? '用这台电脑的显卡/CPU 识别，不花钱；识别完建议点「AI 按术语表校对」'
-        : '';
-    }
+    if (hint) hint.textContent = providerHint(p);
   };
-  const syncAuto = () => {
-    const ac = $<HTMLInputElement>('#trAutoCorrect');
-    if (!ac) return;
-    const hasT = !!$<HTMLSelectElement>('#trTeacher')!.value;
-    ac.disabled = !hasT;
-    ac.checked = hasT && S.settings.auto_correct;
+  const syncProv = () => {
+    const l = $<HTMLInputElement>('input[name=lang]:checked', dlg)!.value;
+    trProv.value = asrDefault(l);
+    syncDb();
+  };
+  const syncTeacher = () => {
+    const tId = $<HTMLSelectElement>('#trTeacher')!.value;
+    const th = $('#trTeacherHint');
+    if (th) th.textContent = teacherHint(tId);
+    const ac = $<HTMLInputElement>('#trCorrect');
+    if (ac) ac.checked = !!tId && !!S.settings.auto_correct;
   };
   syncProv();
-  syncDb();
-  syncAuto();
-  $$<HTMLInputElement>('input[name=lang]', dlg).forEach(r => { r.onchange = () => { syncProv(); syncDb(); }; });
+  syncTeacher();
+  const trWarn = $('#trWarn');
+  if (trWarn) trWarn.hidden = !S.doc.segments.length;
+  $$<HTMLInputElement>('input[name=lang]', dlg).forEach(r => { r.onchange = syncProv; });
   trProv.onchange = syncDb;
-  $<HTMLSelectElement>('#trTeacher')!.onchange = syncAuto;
+  $<HTMLSelectElement>('#trTeacher')!.onchange = () => {
+    const t = bridge?.teacherById($<HTMLSelectElement>('#trTeacher')!.value);
+    if (t && !S.doc.lang && t.lang) {
+      $$<HTMLInputElement>('input[name=lang]', dlg).forEach(r => { r.checked = r.value === t.lang; });
+      syncProv();
+    }
+    syncTeacher();
+  };
   dlg.returnValue = '';
   dlg.showModal();
   dlg.onclose = async () => {
@@ -476,13 +563,14 @@ export function openTranscribe(): void {
     const l = $<HTMLInputElement>('input[name=lang]:checked', dlg)!.value;
     const p = trProv.value;
     const ok = await startTranscribe(l, p, p === 'doubao' ? trDbModel.value : '', p === 'doubao' ? trDbAcct.value : '');
-    if (ok && $<HTMLInputElement>('#trAutoCorrect')!.checked && S.doc.teacher) await startCorrect(true);
+    if (ok && $<HTMLInputElement>('#trCorrect')?.checked && S.doc.teacher) await startCorrect(true);
   };
 }
 
 export function openPipeline(): void {
   if (!S.doc) return;
   const dlg = $<HTMLDialogElement>('#dlgPipeline')!;
+  const has = S.doc.segments.length > 0;
   const lang = S.doc.lang || (bridge?.teacherById(S.doc.teacher)?.lang) || S.settings.last_lang || 'zh';
   $$<HTMLInputElement>('input[name=plLang]', dlg).forEach(r => { r.checked = r.value === lang; });
   $('#plTeacher')!.innerHTML = bridge?.teacherOptions(S.doc.teacher || '') || '';
@@ -490,31 +578,58 @@ export function openPipeline(): void {
   const plDbAcct = $<HTMLSelectElement>('#plDbAcct')!;
   bridge?.fillDbPickers(plDbModel, plDbAcct);
   const plProv = $<HTMLSelectElement>('#plProvider')!;
+  plProv.value = asrDefault(lang);
+  const plAsrLabel = $('#plAsrLabel');
+  if (plAsrLabel) plAsrLabel.textContent = has ? '重新生成字幕（会替换现有字幕）' : '生成字幕';
+  const termsLabel = () => {
+    const lb = $('#plTermsText');
+    if (lb) {
+      lb.textContent = $<HTMLSelectElement>('#plTeacher')!.value
+        ? '找出新术语，最后弹出来让你勾选，确认的加进术语表'
+        : '找出这节课的专用术语，最后弹出来让你勾选、填老师名字，建立这位老师的术语表（以后的课接着积累）';
+    }
+  };
+  const syncDb = () => {
+    const asrOn = $<HTMLInputElement>('#plAsr')!.checked;
+    const plProvField = $('#plProvField');
+    if (plProvField) plProvField.hidden = !asrOn;
+    const plHint = $('#plProviderHint');
+    if (plHint) plHint.textContent = providerHint(plProv.value);
+    const plDbField = $('#plDbField');
+    if (plDbField) plDbField.hidden = !asrOn || plProv.value !== 'doubao';
+  };
   const sync = () => {
     const l = $<HTMLInputElement>('input[name=plLang]:checked', dlg)!.value;
-    plProv.value = asrDefault(l);
     const tl = $<HTMLInputElement>('#plTranslate')!;
-    tl.disabled = l === 'zh';
-    if (l === 'zh') tl.checked = false;
-    const plProvField = $('#plProvField');
-    if (plProvField) plProvField.hidden = !$<HTMLInputElement>('#plAsr')!.checked;
-    const plDbField = $('#plDbField');
-    if (plDbField) plDbField.hidden = !$<HTMLInputElement>('#plAsr')!.checked || plProv.value !== 'doubao';
+    tl.disabled = l !== 'en';
+    tl.checked = l === 'en';
+    $<HTMLInputElement>('#plCorrect')!.checked = !!$<HTMLSelectElement>('#plTeacher')!.value && !S.doc.corrected;
+    syncDb();
   };
-  $<HTMLInputElement>('#plAsr')!.checked = !S.doc.segments.length;
-  $<HTMLInputElement>('#plCorrect')!.checked = true;
-  $<HTMLInputElement>('#plTranslate')!.checked = lang === 'en';
+  $<HTMLInputElement>('#plAsr')!.checked = !has;
   $<HTMLInputElement>('#plSummary')!.checked = !S.noSummary;
   const sumTextEl = $('#plSummaryText');
   if (sumTextEl) sumTextEl.textContent = S.noSummary ? '生成课程重点（这个文件夹设了不写，需要再勾）' : '生成课程重点';
-  $<HTMLInputElement>('#plTerms')!.checked = false;
+  $<HTMLInputElement>('#plTerms')!.checked = true;
   $<HTMLInputElement>('#plClip')!.checked = !!(S.settings.obsidian && S.settings.obsidian.vault);
   sync();
-  $$<HTMLInputElement>('input[name=plLang]', dlg).forEach(r => { r.onchange = sync; });
-  $<HTMLInputElement>('#plAsr')!.onchange = sync;
-  plProv.onchange = () => {
-    const plDbField = $('#plDbField');
-    if (plDbField) plDbField.hidden = !$<HTMLInputElement>('#plAsr')!.checked || plProv.value !== 'doubao';
+  termsLabel();
+  $$<HTMLInputElement>('input[name=plLang]', dlg).forEach(r => {
+    r.onchange = () => {
+      plProv.value = asrDefault($<HTMLInputElement>('input[name=plLang]:checked', dlg)!.value);
+      sync();
+    };
+  });
+  $<HTMLInputElement>('#plAsr')!.onchange = syncDb;
+  plProv.onchange = syncDb;
+  $<HTMLSelectElement>('#plTeacher')!.onchange = () => {
+    const t = bridge?.teacherById($<HTMLSelectElement>('#plTeacher')!.value);
+    if (t && !S.doc.lang && t.lang) {
+      $$<HTMLInputElement>('input[name=plLang]', dlg).forEach(r => { r.checked = r.value === t.lang; });
+      plProv.value = asrDefault(t.lang);
+    }
+    termsLabel();
+    sync();
   };
   dlg.returnValue = '';
   dlg.showModal();
@@ -571,17 +686,31 @@ export function bindChatAndActions(b: ChatBridge): void {
   $('#btnCorrect')!.onclick = () => { if (!S.job) startCorrect(false); };
   $('#btnTranslate')!.onclick = () => {
     if (S.job || !S.doc?.segments?.length) return;
-    const miss = S.doc.segments.filter((s: any) => !(s.tr || '').trim()).length;
+    const segs = S.doc.segments;
+    const miss = segs.filter((s: any) => String(s.text || '').trim() && !(s.tr || '').trim()).length;
     if (!miss) {
-      showConfirm('所有字幕都已经有译文了，全部重新翻译？', { okText: '重新翻译' }).then(ok => { if (ok) startTranslate('all'); });
+      showConfirm('所有字幕都已经有译文了，全部重新翻译？', { okText: '重新翻译' }).then(ok => { if (ok) { snapshot(); startTranslate('all'); } });
       return;
     }
     const dlg = $<HTMLDialogElement>('#dlgTranslate')!;
-    $('#tlInfo')!.textContent = `共 ${S.doc.segments.length} 句，有 ${miss} 句还没有中文译文。`;
-    $('#tlAll')!.hidden = miss === S.doc.segments.length;
+    const trAi = taskAi('translate');
+    safeSetHtml(
+      $('#tlInfo'),
+      (S.doc.lang === 'zh' ? '这是中文字幕，一般不需要翻译。<br>' : '')
+      + `共 ${segs.length} 句，其中 ${miss} 句还没有译文。将使用 <b>${esc(S.providerNames[trAi.provider] || trAi.provider)} · ${esc(trAi.model || '')}</b> 翻译。`
+    );
+    const tlMissBtn = $<HTMLButtonElement>('#tlMissing')!;
+    tlMissBtn.textContent = miss ? `翻译缺少的 ${miss} 句` : '没有缺少的';
+    tlMissBtn.disabled = !miss;
+    $('#tlAll')!.hidden = miss === segs.length;
     dlg.returnValue = '';
     dlg.showModal();
-    dlg.onclose = () => { if (dlg.returnValue === 'missing' || dlg.returnValue === 'all') startTranslate(dlg.returnValue); };
+    dlg.onclose = () => {
+      if (dlg.returnValue === 'missing' || dlg.returnValue === 'all') {
+        if (dlg.returnValue === 'all') snapshot();
+        startTranslate(dlg.returnValue);
+      }
+    };
   };
   $('#btnPipeline')!.onclick = () => { if (!S.job) openPipeline(); };
   $('#btnSummary')!.onclick = () => { if (!S.job || S.chatAbort) doSummary(); };

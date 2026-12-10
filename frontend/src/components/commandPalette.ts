@@ -95,8 +95,13 @@ function buildItems(): CommandItem[] {
   ];
 
   if (S.doc) {
+    const canClip = S.mode === 'book'
+      ? (S.doc.chapters || []).some((c: any) => (c.md || '').trim())
+      : (S.doc.segments || []).length > 0;
     list.push({ id: 'cmd-save', group: '命令', title: '保存当前文档', sub: 'Ctrl+S', keywords: 'save 保存', run: () => deps!.saveDoc() });
-    list.push({ id: 'cmd-clip', group: '命令', title: '剪藏到 Obsidian', sub: S.doc.title || '', keywords: 'clip obsidian 剪藏', run: () => deps!.doClip() });
+    if (canClip) {
+      list.push({ id: 'cmd-clip', group: '命令', title: '剪藏到 Obsidian', sub: S.doc.title || '', keywords: 'clip obsidian 剪藏', run: () => deps!.doClip() });
+    }
     if (S.mode !== 'book') {
       list.push({ id: 'cmd-pipeline', group: '命令', title: '一键整理当前课程', sub: S.doc.title || '', keywords: 'pipeline 整理', run: () => deps!.openPipeline() });
     }

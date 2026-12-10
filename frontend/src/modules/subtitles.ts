@@ -2,12 +2,11 @@ import { S } from '../core/state';
 import { $, $$, esc, fmt } from '../core/dom';
 import { api } from '../core/api';
 import { CueVirtualList } from '../components/virtualList';
-import { pushCueUndo, applyCueSnapshot, syncUndoButtons } from '../core/undo';
-import { showConfirm, showPrompt } from '../components/modal';
+import { pushCueUndo, applyCueSnapshot, syncUndoButtons, makeSnapshot, MAX_UNDO } from '../core/undo';
+import { showConfirm } from '../components/modal';
 import { fail, toast } from '../components/toast';
 import { marksKey, openShotEdit } from './shotedit';
 import { highlightPlainText } from './subSearch';
-import { openSizeMenu, sizeAllShots } from './summary';
 
 export interface SubtitlesBridge {
   syncLibFromDoc: () => void;
@@ -22,6 +21,8 @@ export interface SubtitlesBridge {
   followCue: (i: number) => void;
   showLightbox: (src: string) => void;
   sumUndo: () => boolean;
+  openSizeMenu: (btn: HTMLElement, opts: { w: number | null; cur: number; set: (v: number | null) => void; all: (v: number | null) => void }) => void;
+  sizeAllShots: (w: number | null) => void;
 }
 
 let bridge: SubtitlesBridge | null = null;
@@ -205,6 +206,7 @@ export function insertSubShot(): void {
   S.doc.sub_shots.push({ t, at: S.doc.segments[i].start });
   placeSubShots();
   markDirty();
+  ensureCueRendered(i);
   const el = $(`.sub-shot[data-sk="${S.doc.sub_shots.length - 1}"]`);
   if (el) el.scrollIntoView({ block: 'nearest' });
   toast('截图插在这一句后面了；位置不对可以点图下面的「上移 / 下移」', { ms: 5000 });
@@ -226,6 +228,7 @@ export async function moveSubShot(k: number, act: string): Promise<void> {
     }
     return;
   }
+  let focusCue = -1;
   if (act === 'del') {
     if (!(await showConfirm('删掉这张截图？', { okText: '删除', danger: true }))) return;
     snapshot();
@@ -236,9 +239,11 @@ export async function moveSubShot(k: number, act: string): Promise<void> {
     if (j < -1 || j >= segs.length) { toast(act === 'up' ? '已经在最前面了' : '已经在最后面了'); return; }
     snapshot();
     x.at = j < 0 ? -1 : segs[j].start;
+    focusCue = Math.max(0, j);
   }
   placeSubShots();
   markDirty();
+  if (act !== 'del') ensureCueRendered(focusCue);
   const el = $(`.sub-shot[data-sk="${k}"]`);
   if (el && $<HTMLVideoElement>('#video')?.paused) el.scrollIntoView({ block: 'nearest' });
   else bridge?.refollowActiveCue();
@@ -311,13 +316,8 @@ export function undo(): boolean {
   const box = $('#cues')!;
   const top = box.getBoundingClientRect().top;
   const first = [...$$('.cue', box)].find(el => el.getBoundingClientRect().bottom > top);
-  const curSnap = JSON.stringify({
-    segments: JSON.parse(JSON.stringify(S.doc.segments || [])),
-    sub_shots: JSON.parse(JSON.stringify(S.doc.sub_shots || [])),
-    doubts: JSON.parse(JSON.stringify(S.doc.doubts || [])),
-    fixes: JSON.parse(JSON.stringify(S.doc.fixes || [])),
-  });
-  S.redo.push(JSON.parse(curSnap));
+  S.redo.push(makeSnapshot());
+  if (S.redo.length > MAX_UNDO) S.redo.shift();
   applyCueSnapshot(S.undo.pop());
   syncUndoButtons();
   keepCueInPlace(first ? +(first.dataset.i || -1) : -1, renderCues);
@@ -331,12 +331,8 @@ export function redo(): boolean {
   const box = $('#cues')!;
   const top = box.getBoundingClientRect().top;
   const first = [...$$('.cue', box)].find(el => el.getBoundingClientRect().bottom > top);
-  S.undo.push(JSON.parse(JSON.stringify({
-    segments: S.doc.segments || [],
-    sub_shots: S.doc.sub_shots || [],
-    doubts: S.doc.doubts || [],
-    fixes: S.doc.fixes || [],
-  })));
+  S.undo.push(makeSnapshot());
+  if (S.undo.length > MAX_UNDO) S.undo.shift();
   applyCueSnapshot(S.redo.pop());
   syncUndoButtons();
   keepCueInPlace(first ? +(first.dataset.i || -1) : -1, renderCues);
@@ -558,7 +554,7 @@ export function bindSubtitles(b: SubtitlesBridge): void {
         e.stopPropagation();
         const shotEl = ss.closest<HTMLElement>('.sub-shot');
         const imgEl = shotEl?.querySelector('img') as HTMLImageElement | null;
-        openSizeMenu(ss, {
+        bridge?.openSizeMenu(ss, {
           w: x.w || null,
           cur: imgEl ? imgEl.clientWidth : 480,
           set: v => {
@@ -568,7 +564,7 @@ export function bindSubtitles(b: SubtitlesBridge): void {
               shotEl.classList.toggle('sized', !!v);
             }
           },
-          all: sizeAllShots,
+          all: w => bridge?.sizeAllShots(w),
         });
         return;
       }

@@ -322,12 +322,18 @@ def _responses_stream(r, settings, name, cancel, need_completed):
         raise LlmError('ChatGPT 的回答没有完整结束（连接中断），请重试')
 
 
+_GEMINI_NON_CHAT_RE = re.compile(
+    r'(?:^|[-_])(tts|image|audio|embedding|robotics|computer-use|live|veo|imagen|learnlm|aqa|deep-research)(?:$|[-_])',
+    re.I,
+)
+
+
 def _gemini_thinking_level(model: str, effort: str) -> str:
     """将通用思考强度映射为 Gemini generationConfig.thinkingConfig.thinkingLevel。
 
     - effort 为空或 'none' 时返回 ''（不发送 thinkingConfig，避免 Gemini 4 报 400）。
-    - 仅对支持 thinkingLevel 的模型（gemini-4-*、gemini-3.* / gemini-3-*、*-latest）发送，
-      旧版 gemini-2.5 / gemini-2.0 / gemini-1.5 / gemma 等不发。
+    - 仅对支持 thinkingLevel 的模型（gemini-4-*、gemini-4.*、gemini-3.* / gemini-3-*、*-latest）发送，
+      旧版 gemini-2.5 / gemini-2.0 / gemini-1.5 / gemma 及非对话专用模型不发。
     - gemini-4-neon / gemini-4-hydrogen 支持 low/medium/high/xhigh（max -> xhigh）；
       gemini-4-carbon / gemini-3.8-flash 及其他支持模型上限为 high（xhigh/max -> high）。
     """
@@ -341,8 +347,11 @@ def _gemini_thinking_level(model: str, effort: str) -> str:
     m = (model or '').strip().lower()
     if m.startswith('models/'):
         m = m[len('models/'):]
+    if _GEMINI_NON_CHAT_RE.search(m):
+        return ''
     supported = (
         m.startswith('gemini-4-')
+        or m.startswith('gemini-4.')
         or m.startswith('gemini-3.')
         or m.startswith('gemini-3-')
         or m in ('gemini-pro-latest', 'gemini-flash-latest', 'gemini-flash-lite-latest')
@@ -481,7 +490,10 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
         t_level = _gemini_thinking_level(model, effort)
         if t_level:
             body.setdefault('generationConfig', {})['thinkingConfig'] = {'thinkingLevel': t_level}
-        url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse'
+        clean_model = model.strip()
+        if clean_model.lower().startswith('models/'):
+            clean_model = clean_model[7:]
+        url = f'https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:streamGenerateContent?alt=sse'
         last_usage = None
         with _post_stream(url, name, settings, cancel=cancel, json=body, headers={'x-goog-api-key': p['key']}) as r:
             for d in _sse_lines(r):
@@ -507,10 +519,7 @@ def _gemini_model_sort_key(item: dict):
     """Gemini 模型排序：最新主版本（含第 4 代 carbon/neon/hydrogen 与 -latest 别名）主力模型靠前，实验/专用/旧版靠后。"""
     mid = (item.get('id') or '').lower()
     is_gemma = 1 if mid.startswith('gemma') else 0
-    special = 1 if re.search(
-        r'(?:^|[-_])(tts|image|audio|embedding|robotics|computer-use|live|veo|imagen|learnlm|aqa|deep-research)(?:$|[-_])',
-        mid,
-    ) else 0
+    special = 1 if _GEMINI_NON_CHAT_RE.search(mid) else 0
     is_exp = bool(re.search(r'(?:^|[-_])exp(?:$|[-_])|experimental', mid))
     is_preview = bool(re.search(r'(?:^|[-_])preview(?:$|[-_])', mid))
     stability = 2 if is_exp else (1 if is_preview else 0)

@@ -8,7 +8,7 @@ export interface CueSnapshot {
   fixes?: any[];
 }
 
-const MAX_UNDO = 60;
+export const MAX_UNDO = 60;
 
 export function makeSnapshot(): CueSnapshot {
   return {

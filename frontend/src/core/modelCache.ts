@@ -65,7 +65,8 @@ interface CacheEntry {
 function readAll(): Record<string, CacheEntry> {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? JSON.parse(raw) : {};
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch (_) {
     return {};
   }
@@ -108,9 +109,12 @@ export function geminiSupportsXHigh(model: string): boolean {
   return m.includes('gemini-4-neon') || m.includes('gemini-4-hydrogen');
 }
 
+const GEMINI_NON_CHAT_RE = /(?:^|[-_])(tts|image|audio|embedding|robotics|computer-use|live|veo|imagen|learnlm|aqa|deep-research)(?:$|[-_])/i;
+
 export function geminiSupportsThinking(model: string): boolean {
   const m = (model || '').trim().toLowerCase().replace(/^models\//, '');
   if (!m) return true;
-  return m.startsWith('gemini-4-') || m.startsWith('gemini-3.') || m.startsWith('gemini-3-')
+  if (GEMINI_NON_CHAT_RE.test(m)) return false;
+  return m.startsWith('gemini-4-') || m.startsWith('gemini-4.') || m.startsWith('gemini-3.') || m.startsWith('gemini-3-')
     || m === 'gemini-pro-latest' || m === 'gemini-flash-latest' || m === 'gemini-flash-lite-latest';
 }

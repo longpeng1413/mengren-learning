@@ -11,10 +11,21 @@ DIST = next((a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--dist=')
 # 打包前构建离线前端单文件产物（app/web/dist/app.js 与 app.css），仅将运行产物打入安装包，不带入 node_modules
 FRONTEND_DIR = ROOT / 'frontend'
 WEB_DIST = ROOT / 'app' / 'web' / 'dist'
-if '--skip-frontend' not in sys.argv and (FRONTEND_DIR / 'package.json').is_file() and (FRONTEND_DIR / 'node_modules').is_dir():
-    npm = shutil.which('npm')
-    if npm:
+if '--skip-frontend' not in sys.argv and (FRONTEND_DIR / 'package.json').is_file():
+    npm = shutil.which('npm.cmd') or shutil.which('npm')
+    if npm and (FRONTEND_DIR / 'node_modules').is_dir():
         subprocess.run([npm, 'run', 'build'], cwd=FRONTEND_DIR, check=True)
+    else:
+        src_dir = FRONTEND_DIR / 'src'
+        latest_src = max((p.stat().st_mtime for p in src_dir.rglob('*') if p.is_file()), default=0.0) if src_dir.is_dir() else 0.0
+        dist_js = WEB_DIST / 'app.js'
+        dist_css = WEB_DIST / 'app.css'
+        if not dist_js.is_file() or not dist_css.is_file() or latest_src > dist_js.stat().st_mtime:
+            raise RuntimeError(
+                '检测到 frontend/src 有更新或缺少产物，但缺少 npm 或 frontend/node_modules，无法自动构建最新前端产物。'
+                '请先安装依赖并运行 npm --prefix frontend run build（或显式传 --skip-frontend）。'
+            )
+        print('[警告] 未检测到 npm 或 frontend/node_modules，跳过前端重建并复用已有 app/web/dist 产物')
 if not (WEB_DIST / 'app.js').is_file() or not (WEB_DIST / 'app.css').is_file():
     raise RuntimeError('缺少前端构建产物 app/web/dist/app.js 或 app.css，请先运行 npm --prefix frontend run build')
 # 截图认字（2026-11-11，PP-OCRv6，core/ppocr.py）：模型先下好（在 RapidOCR 自己的 models 文件夹），跟着软件一起打包，用户不用下载

@@ -737,6 +737,7 @@ export function bindShotEditor(): void {
     SE.zoom = nextZoom;
     if (Math.abs(SE.zoom - 1) < 0.04) { SE.zoom = 1; SE.panX = 0; SE.panY = 0; }
     applyStageTransform();
+    seRender();
     seInfo(SE.zoom === 1 ? '' : `缩放 ${Math.round(SE.zoom * 100)}%（双指/滚轮缩放，中键或空格拖拽平移）`);
   }, { passive: false });
 
@@ -765,7 +766,7 @@ export function bindShotEditor(): void {
 
   stage.addEventListener('pointerdown', (e: PointerEvent) => {
     if (!SE.img || e.target === ta) return;
-    if (e.button === 1 || (e.button === 0 && spaceDown && SE.zoom > 1)) {
+    if (e.button === 1 || (e.button === 0 && spaceDown && SE.zoom !== 1)) {
       e.preventDefault();
       try { stage.setPointerCapture(e.pointerId); } catch (_) {}
       SE.draw = { kind: 'pan', x0: e.clientX, y0: e.clientY, panX0: SE.panX, panY0: SE.panY };
@@ -869,19 +870,19 @@ export function bindShotEditor(): void {
     if (d.kind === 'textdrag') {
       const dx = p[0] - d.p0[0];
       const dy = p[1] - d.p0[1];
-      if (!d.moved && Math.hypot(dx, dy) * SE.scale < 3) return;
+      if (!d.moved && Math.hypot(dx, dy) * SE.scale * SE.zoom < 3) return;
       d.moved = true;
       Object.assign(SE.items[d.i], { x: +(d.start[0] + dx).toFixed(1), y: +(d.start[1] + dy).toFixed(1) });
     } else if (d.kind === 'shapedrag') {
       const dx = p[0] - d.p0[0];
       const dy = p[1] - d.p0[1];
-      if (!d.moved && Math.hypot(dx, dy) * SE.scale < 3) return;
+      if (!d.moved && Math.hypot(dx, dy) * SE.scale * SE.zoom < 3) return;
       d.moved = true;
       SE.items[d.i].p = d.origP.map(([ox, oy]: [number, number]) => [+(ox + dx).toFixed(1), +(oy + dy).toFixed(1)]);
     } else if (d.kind === 'stroke') {
       const pts = d.item.p;
       const last = pts[pts.length - 1];
-      if (Math.hypot(p[0] - last[0], p[1] - last[1]) * SE.scale < 1.5) return;
+      if (Math.hypot(p[0] - last[0], p[1] - last[1]) * SE.scale * SE.zoom < 1.5) return;
       if (d.item.k === 'erase') seEraseTexts(last, p, d.item.w);
       pts.push(p);
     } else if (d.kind === 'shape') {
@@ -911,7 +912,7 @@ export function bindShotEditor(): void {
       SE.items.push(d.item);
     } else if (d.kind === 'shape') {
       const [a, b] = d.item.p;
-      if (Math.hypot(b[0] - a[0], b[1] - a[1]) * SE.scale >= 3) {
+      if (Math.hypot(b[0] - a[0], b[1] - a[1]) * SE.scale * SE.zoom >= 3) {
         seCommit(d.snap);
         SE.items.push(d.item);
       }

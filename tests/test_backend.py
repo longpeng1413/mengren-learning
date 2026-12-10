@@ -3147,9 +3147,32 @@ _stub_res = _stub_api.call('settings', {'k': 42})
 check('Api.call：优先分派实例 __dict__ 中的 do_* 兼容打桩', _stub_res.get('ok') and _stub_res.get('stubbed') is True and _stub_res.get('got') == 42, _stub_res)
 
 # (10) Gemini 思考强度解锁与 thinkingLevel 兼容映射 + thought 过滤
-check('config.EFFORT_PROVIDERS 包含 gemini 且包含 GEMINI_PLAN_A 10 项',
-      'gemini' in config.EFFORT_PROVIDERS and len(config.GEMINI_PLAN_A) == 10,
-      (config.EFFORT_PROVIDERS, len(config.GEMINI_PLAN_A)))
+_expected_plan_a = {
+    'correct': ('gemini', 'gemini-4-hydrogen', 'low'),
+    'translate': ('gemini', 'gemini-3.8-flash', 'low'),
+    'summary': ('gemini', 'gemini-4-carbon', 'high'),
+    'review': ('gemini', 'gemini-4-carbon', 'high'),
+    'terms': ('gemini', 'gemini-4-hydrogen', 'medium'),
+    'chat': ('gemini', 'gemini-4-neon', 'high'),
+    'book': ('gemini', 'gemini-4-carbon', 'high'),
+    'book_chat': ('gemini', 'gemini-4-neon', 'high'),
+    'mentor': ('gemini', 'gemini-4-neon', 'high'),
+    'distill': ('gemini', 'gemini-4-carbon', 'high'),
+}
+_plan_a_ok = (
+    'gemini' in config.EFFORT_PROVIDERS
+    and len(config.GEMINI_PLAN_A) == 10
+    and all(
+        (config.GEMINI_PLAN_A[k]['provider'], config.GEMINI_PLAN_A[k]['model'], config.GEMINI_PLAN_A[k]['effort']) == v
+        for k, v in _expected_plan_a.items()
+    )
+)
+_settings_res = Api().call('settings', {})
+check('config.EFFORT_PROVIDERS 包含 gemini 且 GEMINI_PLAN_A 全部 10 项与 Api.settings 一致',
+      _plan_a_ok
+      and 'gemini' in (_settings_res.get('effort_providers') or [])
+      and _settings_res.get('gemini_plan_a') == config.GEMINI_PLAN_A,
+      (config.EFFORT_PROVIDERS, config.GEMINI_PLAN_A, _settings_res.get('effort_providers')))
 
 _gem_task_s = config.merge_dict(config.DEFAULTS, {
     'providers': {'gemini': {'key': 'AIza-test-key', 'chat_model': 'gemini-flash-latest'}},
@@ -3201,31 +3224,53 @@ try:
     _b_empty, _o1, _u1 = _run_gem_case('gemini-4-neon', '')
     _b_none, _, _ = _run_gem_case('gemini-4-neon', 'none')
     _b_neon_x, _, _ = _run_gem_case('gemini-4-neon', 'xhigh')
+    _b_neon_upper, _, _ = _run_gem_case('GEMINI-4-NEON', 'xhigh')
     _b_neon_m, _, _ = _run_gem_case('gemini-4-neon', 'max')
+    _b_neon_prev, _, _ = _run_gem_case('gemini-4-neon-preview', 'xhigh')
     _b_hyd_m, _, _ = _run_gem_case('gemini-4-hydrogen', 'max')
     _b_carb_x, _, _ = _run_gem_case('gemini-4-carbon', 'xhigh')
+    _b_carb_pref, _, _ = _run_gem_case('models/gemini-4-carbon', 'xhigh')
+    _pref_url = _gem_stream_Bodies[-1][0]
+    _b_45_m, _, _ = _run_gem_case('gemini-4.5-pro', 'max')
     _b_38_m, _, _ = _run_gem_case('gemini-3.8-flash', 'max')
     _b_38_l, _, _ = _run_gem_case('gemini-3.8-flash', 'low')
     _b_lat_m, _, _ = _run_gem_case('gemini-flash-latest', 'medium', json_mode=True)
+    _b_lite_m, _, _ = _run_gem_case('gemini-flash-lite-latest', 'low')
+    _b_old15, _, _ = _run_gem_case('gemini-1.5-pro', 'high')
     _b_old25, _, _ = _run_gem_case('gemini-2.5-pro', 'high')
     _b_gemma, _, _ = _run_gem_case('gemma-3-27b', 'high')
+    _b_img3, _, _ = _run_gem_case('gemini-3-pro-image-preview', 'high')
+    _b_tts38, _, _ = _run_gem_case('gemini-3.8-flash-tts', 'high')
+    _b_live38, _, _ = _run_gem_case('gemini-3.8-live', 'high')
+    _b_img4, _, _ = _run_gem_case('gemini-4-image', 'high')
 
-    check('llm.stream(gemini)：思考强度映射、降级、旧模型省略 thinkingConfig 与 thought 过滤',
+    check('llm.stream(gemini)：思考强度映射、降级、非对话/旧模型省略 thinkingConfig、models/剥离与 thought 过滤',
           'thinkingConfig' not in (_b_empty.get('generationConfig') or {})
           and 'thinkingConfig' not in (_b_none.get('generationConfig') or {})
           and _b_neon_x['generationConfig']['thinkingConfig']['thinkingLevel'] == 'xhigh'
+          and _b_neon_upper['generationConfig']['thinkingConfig']['thinkingLevel'] == 'xhigh'
           and _b_neon_m['generationConfig']['thinkingConfig']['thinkingLevel'] == 'xhigh'
+          and _b_neon_prev['generationConfig']['thinkingConfig']['thinkingLevel'] == 'xhigh'
           and _b_hyd_m['generationConfig']['thinkingConfig']['thinkingLevel'] == 'xhigh'
           and _b_carb_x['generationConfig']['thinkingConfig']['thinkingLevel'] == 'high'
+          and _b_carb_pref['generationConfig']['thinkingConfig']['thinkingLevel'] == 'high'
+          and 'models/models/' not in _pref_url
+          and _b_45_m['generationConfig']['thinkingConfig']['thinkingLevel'] == 'high'
           and _b_38_m['generationConfig']['thinkingConfig']['thinkingLevel'] == 'high'
           and _b_38_l['generationConfig']['thinkingConfig']['thinkingLevel'] == 'low'
           and _b_lat_m['generationConfig']['thinkingConfig']['thinkingLevel'] == 'medium'
+          and _b_lite_m['generationConfig']['thinkingConfig']['thinkingLevel'] == 'low'
           and _b_lat_m['generationConfig']['responseMimeType'] == 'application/json'
+          and 'thinkingConfig' not in (_b_old15.get('generationConfig') or {})
           and 'thinkingConfig' not in (_b_old25.get('generationConfig') or {})
           and 'thinkingConfig' not in (_b_gemma.get('generationConfig') or {})
+          and 'thinkingConfig' not in (_b_img3.get('generationConfig') or {})
+          and 'thinkingConfig' not in (_b_tts38.get('generationConfig') or {})
+          and 'thinkingConfig' not in (_b_live38.get('generationConfig') or {})
+          and 'thinkingConfig' not in (_b_img4.get('generationConfig') or {})
           and _o1 == '正式答案继续'
           and _u1 and _u1[0].get('input') == 10,
-          (_b_neon_x, _b_carb_x, _b_38_m, _b_old25, _o1, _u1))
+          (_b_neon_x, _b_carb_pref, _pref_url, _b_45_m, _b_img3, _b_tts38, _b_old15, _o1, _u1))
 finally:
     llm._post_stream = _orig_post_stream_gem
     llm._sse_lines = _orig_sse_lines_gem

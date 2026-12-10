@@ -243,6 +243,12 @@ async function followRound(jobId: string): Promise<void> {
     if (!l.el || !l.el.isConnected) {
       box.insertAdjacentHTML('beforeend', roundMsgHTML({ role: l.meta.role, name: l.meta.name, mid: l.meta.mid, round: l.meta.round, content: '' }, -1));
       l.el = box.lastElementChild as HTMLElement;
+    }
+    return l;
+  };
+
+  const ensureLiveRenderer = (box: HTMLElement, who: string, l: { el: HTMLElement | null; renderer: StreamMdRenderer | null }) => {
+    if (!l.renderer && l.el) {
       const b = $('.bubble', l.el)!;
       l.renderer = new StreamMdRenderer(b, {
         renderFn: t => answerHTML(t, who === 'summary' ? { names: roundNames() } : { mid: who }),
@@ -250,7 +256,7 @@ async function followRound(jobId: string): Promise<void> {
         scrollBox: box,
       });
     }
-    return l;
+    return l.renderer;
   };
 
   try {
@@ -262,11 +268,13 @@ async function followRound(jobId: string): Promise<void> {
       if (here) {
         for (const [who, l] of Object.entries(live)) {
           if (!l.el || !l.el.isConnected) {
+            l.renderer?.destroy();
+            l.renderer = null;
             ensureLiveEl(box, who);
             const b = $('.bubble', l.el!)!;
             if (l.text) {
               b.classList.remove('typing');
-              l.renderer?.update(l.text);
+              ensureLiveRenderer(box, who, l)?.update(l.text);
             } else {
               b.classList.add('typing');
               b.textContent = l.meta.role === 'summary' ? 'AI 正在总结…' : `${l.meta.name}正在翻课程资料…`;
@@ -277,6 +285,7 @@ async function followRound(jobId: string): Promise<void> {
       for (const it of job.items) {
         if (!it || typeof it !== 'object') continue;
         if (it.kind === 'start') {
+          live[it.who]?.renderer?.destroy();
           const meta = { role: it.role, name: it.name, mid: it.who, round: it.round };
           live[it.who] = { el: null, text: '', meta, renderer: null };
           if (here) {
@@ -291,8 +300,12 @@ async function followRound(jobId: string): Promise<void> {
           if (here) {
             ensureLiveEl(box, it.who);
             const b = $('.bubble', l.el!)!;
-            b.classList.remove('typing');
-            l.renderer?.update(l.text);
+            if (l.text) {
+              b.classList.remove('typing');
+              ensureLiveRenderer(box, it.who, l)?.update(l.text);
+            } else if (l.renderer) {
+              l.renderer.update('');
+            }
           }
         }
       }

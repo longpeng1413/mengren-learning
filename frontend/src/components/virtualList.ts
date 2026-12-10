@@ -34,9 +34,13 @@ export class CueVirtualList {
   private cueSlotIndex = new Map<number, number>();
   private cueDomMap = new Map<number, HTMLElement>();
   private shotPool = new Map<string, HTMLElement>();
+  private cueHeightCache = new Map<number, number>();
+  private shotHeightCache = new Map<string, number>();
+  private lastDocPath = '';
   private mountedRange: [number, number] = [0, -1];
   private isVirtual = false;
   private rafPending = false;
+  private programScrollUntil = 0;
   private ro: ResizeObserver | null = null;
   private onScrollBound: () => void;
 
@@ -45,6 +49,7 @@ export class CueVirtualList {
     this.cb = cb;
     this.onScrollBound = () => {
       if (!this.isVirtual || this.rafPending) return;
+      if (performance.now() < this.programScrollUntil) return;
       this.rafPending = true;
       requestAnimationFrame(() => {
         this.rafPending = false;
@@ -55,19 +60,37 @@ export class CueVirtualList {
     if (typeof ResizeObserver !== 'undefined') {
       this.ro = new ResizeObserver(entries => {
         let changed = false;
+        let deltaAbove = 0;
+        const viewTop = this.box.scrollTop;
         for (const entry of entries) {
           const el = entry.target as HTMLElement;
+          if (el.classList.contains('cue-editing-offscreen')) continue;
           const slotIdx = +(el.dataset.vslot ?? -1);
           if (slotIdx < 0 || slotIdx >= this.heights.length) continue;
           const h = Math.max(24, Math.ceil(el.getBoundingClientRect().height));
-          if (Math.abs(h - this.heights[slotIdx]) > 1) {
+          const oldH = this.heights[slotIdx];
+          if (Math.abs(h - oldH) > 1) {
+            if (this.offsets[slotIdx] + oldH <= viewTop + 1) {
+              deltaAbove += h - oldH;
+            }
             this.heights[slotIdx] = h;
+            const slot = this.slots[slotIdx];
+            if (slot) {
+              if (slot.kind === 'cue') this.cueHeightCache.set(slot.cueIdx, h);
+              else if (slot.shot) this.shotHeightCache.set(this.shotKey(slot.shot), h);
+            }
             changed = true;
           }
         }
         if (changed && this.isVirtual) {
           this.rebuildOffsets();
           this.updateSpacers();
+          if (deltaAbove !== 0) {
+            const behavior = this.box.style.scrollBehavior;
+            this.box.style.scrollBehavior = 'auto';
+            this.box.scrollTop = Math.max(0, this.box.scrollTop + deltaAbove);
+            this.box.style.scrollBehavior = behavior;
+          }
         }
       });
     }
@@ -98,17 +121,27 @@ export class CueVirtualList {
 
   public renderAll(preserveShots: HTMLElement[] = []): void {
     const segs: any[] = (S.doc && S.doc.segments) || [];
+    const curPath = S.path || '';
+    const sameDoc = curPath === this.lastDocPath && segs.length > 0;
+    this.lastDocPath = curPath;
+
     this.ro?.disconnect();
     this.cueDomMap.clear();
     this.cueSlotIndex.clear();
     this.mountedRange = [0, -1];
 
-    // 回收旧截图节点以便复用（避免重新加载闪烁）
-    const oldShots = preserveShots.length ? preserveShots : [...this.box.querySelectorAll<HTMLElement>('.sub-shot')];
-    for (const el of oldShots) {
-      el.remove();
-      const key = el.dataset.key;
-      if (key && !this.shotPool.has(key)) this.shotPool.set(key, el);
+    if (!sameDoc) {
+      this.shotPool.clear();
+      this.cueHeightCache.clear();
+      this.shotHeightCache.clear();
+    } else {
+      // 仅同课重绘时回收旧截图节点以便复用（避免重新加载闪烁）
+      const oldShots = preserveShots.length ? preserveShots : [...this.box.querySelectorAll<HTMLElement>('.sub-shot')];
+      for (const el of oldShots) {
+        el.remove();
+        const key = el.dataset.key;
+        if (key && !this.shotPool.has(key)) this.shotPool.set(key, el);
+      }
     }
 
     if (!segs.length) {
@@ -188,14 +221,18 @@ export class CueVirtualList {
 
   public ensureRendered(cueIndex: number): HTMLElement | null {
     const existing = this.cueEl(cueIndex);
-    if (existing) return existing;
-    if (!this.isVirtual) return null;
+    if (existing && !existing.classList.contains('cue-editing-offscreen')) return existing;
+    if (!this.isVirtual) return existing || null;
     const slotIdx = this.cueSlotIndex.get(cueIndex);
     if (slotIdx == null) return null;
     const targetTop = this.offsets[slotIdx] || 0;
     const viewH = this.box.clientHeight || 600;
-    this.box.scrollTop = Math.max(0, targetTop - viewH * 0.35);
+    const behavior = this.box.style.scrollBehavior;
+    this.box.style.scrollBehavior = 'auto';
+    this.programScrollUntil = performance.now() + 120;
     this.renderWindow(true, slotIdx);
+    this.box.scrollTop = Math.max(0, targetTop - viewH * 0.35);
+    this.box.style.scrollBehavior = behavior;
     return this.cueEl(cueIndex);
   }
 
@@ -221,7 +258,12 @@ export class CueVirtualList {
     }
   }
 
+  private shotKey(x: any): string {
+    return `${S.path}|${x.t}|${x.crop ? x.crop.join(',') : ''}|${(window as any).marksKey ? (window as any).marksKey(x.marks) : ''}`;
+  }
+
   private buildSlots(segs: any[]): void {
+    this.cueSlotIndex.clear();
     const slots: Slot[] = [];
     const shots: any[] = (S.doc && S.doc.sub_shots) || [];
     const grouped = new Map<number, Array<{ x: any; k: number }>>();
@@ -249,7 +291,9 @@ export class CueVirtualList {
     }
 
     this.slots = slots;
-    this.heights = slots.map(s => (s.kind === 'shot' ? EST_SHOT_H : EST_CUE_H));
+    this.heights = slots.map(s => (s.kind === 'shot'
+      ? (this.shotHeightCache.get(this.shotKey(s.shot)) ?? EST_SHOT_H)
+      : (this.cueHeightCache.get(s.cueIdx) ?? EST_CUE_H)));
     this.rebuildOffsets();
   }
 
@@ -287,27 +331,25 @@ export class CueVirtualList {
 
     const top = this.box.scrollTop;
     const viewH = this.box.clientHeight || 600;
-    let start = Math.max(0, this.slotAtY(top) - OVERSCAN);
-    let end = Math.min(total - 1, this.slotAtY(top + viewH) + OVERSCAN);
-    if (anchorSlot != null) {
-      start = Math.min(start, Math.max(0, anchorSlot - OVERSCAN));
-      end = Math.max(end, Math.min(total - 1, anchorSlot + OVERSCAN));
-    }
+    let start = anchorSlot != null
+      ? Math.max(0, anchorSlot - OVERSCAN)
+      : Math.max(0, this.slotAtY(top) - OVERSCAN);
+    let end = anchorSlot != null
+      ? Math.min(total - 1, anchorSlot + OVERSCAN)
+      : Math.min(total - 1, this.slotAtY(top + viewH) + OVERSCAN);
 
     if (!force && start === this.mountedRange[0] && end === this.mountedRange[1]) {
       return;
     }
 
-    // 保留正在编辑的句子不失焦
-    const editingCueEl = S.editing && S.editing.isConnected ? S.editing.closest<HTMLElement>('.cue') : null;
+    // 原地差量复用正在编辑的句子，绝不摘离 DOM 树（防止 blur / 中断 IME）且不扩张窗口
+    const activeCue = document.activeElement instanceof Element
+      ? document.activeElement.closest<HTMLElement>('.cue')
+      : null;
+    const editingCueEl = (S.editing && S.editing.isConnected ? S.editing.closest<HTMLElement>('.cue') : null)
+      || (activeCue && this.contentHost.contains(activeCue) ? activeCue : null);
     const editingIdx = editingCueEl ? +(editingCueEl.dataset.i ?? -1) : -1;
-    if (editingIdx >= 0) {
-      const es = this.cueSlotIndex.get(editingIdx);
-      if (es != null) {
-        if (es < start) start = es;
-        if (es > end) end = es;
-      }
-    }
+    const editingSlot = editingIdx >= 0 ? this.cueSlotIndex.get(editingIdx) : undefined;
 
     this.mountedRange = [start, end];
     this.ro?.disconnect();
@@ -318,26 +360,54 @@ export class CueVirtualList {
       if (key && !this.shotPool.has(key)) this.shotPool.set(key, sh);
     }
 
-    const frag = document.createDocumentFragment();
-    const keepCue = editingCueEl && editingIdx >= 0 ? editingCueEl : null;
+    const keepInHost = !!(editingCueEl && editingCueEl.parentElement === this.contentHost && editingIdx >= 0);
     this.cueDomMap.clear();
 
-    for (let s = start; s <= end; s++) {
-      const slot = this.slots[s];
-      let el: HTMLElement;
-      if (keepCue && slot.kind === 'cue' && slot.cueIdx === editingIdx) {
-        el = keepCue;
-        el.dataset.vslot = String(s);
-        this.cueDomMap.set(slot.cueIdx, el);
-      } else {
-        el = this.buildSlotNode(s);
+    if (keepInHost && editingCueEl) {
+      for (const child of [...this.contentHost.children]) {
+        if (child !== editingCueEl) child.remove();
       }
-      frag.appendChild(el);
-      this.ro?.observe(el);
+      if (editingSlot != null && editingSlot >= start && editingSlot <= end) {
+        editingCueEl.classList.remove('cue-editing-offscreen');
+        editingCueEl.dataset.vslot = String(editingSlot);
+        this.cueDomMap.set(editingIdx, editingCueEl);
+        this.ro?.observe(editingCueEl);
+
+        const beforeFrag = document.createDocumentFragment();
+        for (let s = start; s < editingSlot; s++) {
+          const el = this.buildSlotNode(s);
+          beforeFrag.appendChild(el);
+          this.ro?.observe(el);
+        }
+        const afterFrag = document.createDocumentFragment();
+        for (let s = editingSlot + 1; s <= end; s++) {
+          const el = this.buildSlotNode(s);
+          afterFrag.appendChild(el);
+          this.ro?.observe(el);
+        }
+        this.contentHost.insertBefore(beforeFrag, editingCueEl);
+        this.contentHost.appendChild(afterFrag);
+      } else {
+        editingCueEl.classList.add('cue-editing-offscreen');
+        this.cueDomMap.set(editingIdx, editingCueEl);
+        const frag = document.createDocumentFragment();
+        for (let s = start; s <= end; s++) {
+          const el = this.buildSlotNode(s);
+          frag.appendChild(el);
+          this.ro?.observe(el);
+        }
+        this.contentHost.appendChild(frag);
+      }
+    } else {
+      const frag = document.createDocumentFragment();
+      for (let s = start; s <= end; s++) {
+        const el = this.buildSlotNode(s);
+        frag.appendChild(el);
+        this.ro?.observe(el);
+      }
+      this.contentHost.replaceChildren(frag);
     }
 
-    this.contentHost.textContent = '';
-    this.contentHost.appendChild(frag);
     this.updateSpacers();
   }
 
@@ -352,7 +422,7 @@ export class CueVirtualList {
   }
 
   private getOrCreateShot(x: any, k: number): HTMLElement {
-    const key = `${S.path}|${x.t}|${x.crop ? x.crop.join(',') : ''}|${(window as any).marksKey ? (window as any).marksKey(x.marks) : ''}`;
+    const key = this.shotKey(x);
     let el = this.shotPool.get(key);
     if (el) {
       this.shotPool.delete(key);

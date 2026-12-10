@@ -2,7 +2,7 @@ import { S } from '../core/state';
 import { $, $$, clamp, esc, fmt, safeSetHtml } from '../core/dom';
 import { api } from '../core/api';
 import { md } from '../core/markdown';
-import { showConfirm, showPrompt } from '../components/modal';
+import { showConfirm } from '../components/modal';
 import { showCtx } from '../components/contextMenu';
 import { fail, toast } from '../components/toast';
 import { frameUrl, setShotProp, doubtOf, findIndex, markDirty, save, flushSave } from './subtitles';
@@ -355,6 +355,7 @@ export function pushSumUndo(): void {
   S.sumUndo = S.sumUndo || [];
   S.sumUndo.push({ summary: S.doc.summary || '', sum_shots: (S.doc.sum_shots || []).slice() });
   if (S.sumUndo.length > 40) S.sumUndo.shift();
+  S.sumRedo = [];
   S.undoTarget = 'sum';
 }
 
@@ -543,6 +544,9 @@ function sumIndent(l0: number, dir: number): void {
 export function sumUndo(): boolean {
   if (!S.doc || !(S.sumUndo || []).length) return false;
   const prev = S.sumUndo.pop();
+  S.sumRedo = S.sumRedo || [];
+  S.sumRedo.push({ summary: S.doc.summary || '', sum_shots: (S.doc.sum_shots || []).slice() });
+  if (S.sumRedo.length > 40) S.sumRedo.shift();
   const box = $('#summaryBox')!;
   const apply = () => {
     if (typeof prev === 'string') {
@@ -557,7 +561,33 @@ export function sumUndo(): boolean {
   };
   if (summaryEditing) apply();
   else keepSumViewport(box, apply);
+  S.undoTarget = 'sum';
   toast('已撤销课程重点的修改');
+  return true;
+}
+
+export function sumRedo(): boolean {
+  if (!S.doc || !(S.sumRedo || []).length) return false;
+  const next = S.sumRedo.pop();
+  S.sumUndo = S.sumUndo || [];
+  S.sumUndo.push({ summary: S.doc.summary || '', sum_shots: (S.doc.sum_shots || []).slice() });
+  if (S.sumUndo.length > 40) S.sumUndo.shift();
+  const box = $('#summaryBox')!;
+  const apply = () => {
+    if (typeof next === 'string') {
+      S.doc.summary = next;
+    } else if (next) {
+      S.doc.summary = next.summary;
+      if (Array.isArray(next.sum_shots)) S.doc.sum_shots = next.sum_shots;
+    }
+    if (summaryEditing) $<HTMLTextAreaElement>('#summaryEdit')!.value = S.doc.summary;
+    else renderSummary(true);
+    markDirty();
+  };
+  if (summaryEditing) apply();
+  else keepSumViewport(box, apply);
+  S.undoTarget = 'sum';
+  toast('已重做课程重点的修改');
   return true;
 }
 
@@ -777,8 +807,9 @@ export function openSumEditor(block: HTMLElement, isNew = false, split = false, 
       ${canSplit ? '<button type="button" class="btn small" data-se="split">在光标处拆成两条</button>' : ''}
     </div>`;
   const im = kind === 'item' && a === b ? raw.match(ITEM_RE) : null;
+  const hm = kind === 'head' && a === b ? raw.match(HEAD_RE) : null;
   const itemPre = im ? im[1] + im[2] + im[3] : '';
-  const initVal = init !== undefined ? init : isNew ? '' : (im ? im[4] : raw);
+  const initVal = init !== undefined ? init : isNew ? '' : (im ? im[4] : hm ? hm[2] : raw);
   const ta = $<HTMLTextAreaElement>('textarea', ed)!;
   ta.value = initVal;
   const fit = () => { ta.style.height = 'auto'; ta.style.height = Math.max(32, ta.scrollHeight + 2) + 'px'; };
@@ -818,20 +849,16 @@ export function openSumEditor(block: HTMLElement, isNew = false, split = false, 
     if (S.path !== editPath || S.doc !== editDoc) return;
     const cur = (S.doc.summary || '').split('\n');
     const txt = ta.value;
-    if (!doSave) {
+    if (!doSave || (isNew && !txt.trim())) {
       if (isNew) {
         cur.splice(a, b - a + 1);
         S.doc.summary = sumTidy(cur);
+        if ((S.sumUndo || []).length) S.sumUndo.pop();
         renderSummary(true);
-        return;
+      } else {
+        keepSumViewport(box, () => renderSummary(true), [a, b]);
       }
-      keepSumViewport(box, () => renderSummary(true), [a, b]);
-      return;
-    }
-    if (isNew && !txt.trim()) {
-      cur.splice(a, b - a + 1);
-      S.doc.summary = sumTidy(cur);
-      renderSummary(true);
+      bridge?.ttsResumeSummaryEdit?.();
       return;
     }
     let rep: string[] = [];
@@ -848,31 +875,52 @@ export function openSumEditor(block: HTMLElement, isNew = false, split = false, 
         const parts = txt.split('\n').map(t => t.trim().replace(/^([-*+]|\d+[.)])\s+/, '')).filter(Boolean);
         rep = parts.map((t, k) => indent + (isNaN(num) ? marker : (num + k) + marker.slice(-1)) + space + t);
       }
+    } else if (kind === 'head') {
+      const rawLine = txt.replace(/\s*\n\s*/g, ' ').trim();
+      const heading = rawLine.match(/^(#{1,6})\s+(.*)$/);
+      const titleText = (heading ? heading[2] : rawLine).trim();
+      const prefix = heading ? heading[1] : (hm ? hm[1] : '##');
+      rep = titleText ? [prefix + ' ' + titleText] : [];
     } else {
-      rep = txt.split('\n');
+      rep = txt.trim() ? txt.replace(/\s+$/, '').split('\n') : [];
     }
+    const outputKind = rep.length && HEAD_RE.test(rep[0]) ? 'head' : kind;
     const changed = rep.join('\n') !== raw;
     if (isNew || changed) {
       if (!isNew) pushSumUndo();
       cur.splice(a, b - a + 1, ...rep);
     }
-    if (nextLine && kind === 'item' && rep.length) {
-      const lastSavedIdx = a + rep.length - 1;
-      const unitEnd = sumUnitEnd(cur, lastSavedIdx, 'item', lastSavedIdx);
-      const m = (cur[lastSavedIdx] || '').match(ITEM_RE);
-      const indent = m ? m[1] : '';
-      const marker = m ? m[2] : '-';
-      const space = m ? m[3] : ' ';
-      const num = parseInt(marker, 10);
-      const nextMarker = isNaN(num) ? marker : (num + 1) + marker.slice(-1);
-      const at = unitEnd + 1;
-      cur.splice(at, 0, indent + nextMarker + space + '…');
+    if (nextLine && rep.length) {
+      let at = a + rep.length;
+      let ins: string[];
+      let nl: number;
+      if (outputKind === 'head') {
+        at = a + 1;
+        ins = ['', '- …', ''];
+        nl = at + 1;
+      } else if (kind === 'item') {
+        const lastSavedIdx = a + rep.length - 1;
+        const unitEnd = sumUnitEnd(cur, lastSavedIdx, 'item', lastSavedIdx);
+        const m = (cur[lastSavedIdx] || '').match(ITEM_RE);
+        const indent = m ? m[1] : '';
+        const marker = m ? m[2] : '-';
+        const space = m ? m[3] : ' ';
+        const num = parseInt(marker, 10);
+        const nextMarker = isNaN(num) ? marker : (num + 1) + marker.slice(-1);
+        at = unitEnd + 1;
+        ins = [indent + nextMarker + space + '…'];
+        nl = at;
+      } else {
+        ins = ['', '…', ''];
+        nl = at + 1;
+      }
+      cur.splice(at, 0, ...ins);
       S.doc.summary = cur.join('\n');
       markDirty();
       const prevTop = box.scrollTop;
       renderSummary(true);
       box.scrollTop = prevTop;
-      const nextEl = $<HTMLElement>(`[data-l^="${at}-"]`, box);
+      const nextEl = $<HTMLElement>(`[data-l^="${nl}-"]`, box);
       if (nextEl) openSumEditor(nextEl, true, false);
       return;
     }

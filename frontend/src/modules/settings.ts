@@ -3,10 +3,10 @@ import { $, $$, esc, mb } from '../core/dom';
 import { api } from '../core/api';
 import { renderPlainMarkdown } from '../core/markdown';
 import { GEMINI_PLAN_A, geminiSupportsThinking, geminiSupportsXHigh, setCachedModels } from '../core/modelCache';
-import { attachCombobox, getCombobox } from '../components/combobox';
+import { attachCombobox, closeActiveCombobox, getCombobox, refreshComboboxProvider } from '../components/combobox';
 import { showConfirm } from '../components/modal';
 import { fail, toast } from '../components/toast';
-import { ACCENTS, THEMES, applyLayout, applyLook, keepLayout } from './theme';
+import { applyLayout, applyLook, keepLayout, renderThemePickers } from './theme';
 
 export interface SettingsBridge {
   renderLibrary: () => void;
@@ -139,8 +139,7 @@ export function openSettings(section?: string): void {
   const dlg = $<HTMLDialogElement>('#dlgSettings') as any;
   const s = S.settings;
   dlg._draft = { theme: s.theme, accent: s.accent };
-  $('#themePick')!.innerHTML = THEMES.map(t => `<button data-theme="${t.id}" style="background:${t.bg};color:${t.fg}" class="${s.theme === t.id ? 'active' : ''}">${t.name}</button>`).join('');
-  $('#accentPick')!.innerHTML = ACCENTS.map(c => `<button data-accent="${c}" style="background:${c}" class="${s.accent === c ? 'active' : ''}"></button>`).join('');
+  renderThemePickers(s.theme || 'dark', s.accent || '#e8b04a');
   fillProviderSelects();
   $$<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('[data-k]', dlg).forEach(el => {
     if (el.classList.contains('provider-select')) return;
@@ -313,6 +312,11 @@ export async function saveSettings(close = true): Promise<boolean> {
   } catch (e) { fail(e); return false; }
 }
 
+function currentProviderDefaultModel(prov: string): string {
+  const formVal = $<HTMLInputElement>(`#dlgSettings [data-k="providers.${prov}.chat_model"]`)?.value.trim();
+  return formVal || (S.settings.providers?.[prov]?.chat_model || '');
+}
+
 function updateEffortOptionsForRow(row: HTMLElement): void {
   const prov = $<HTMLSelectElement>('.at-prov', row)!.value;
   const model = $<HTMLInputElement>('.at-model', row)!.value.trim();
@@ -327,8 +331,9 @@ function updateEffortOptionsForRow(row: HTMLElement): void {
   }
 
   const isGemini = prov === 'gemini';
-  const supThink = !isGemini || geminiSupportsThinking(model || (S.settings.providers.gemini?.chat_model || ''));
-  const supXHigh = !isGemini || geminiSupportsXHigh(model || (S.settings.providers.gemini?.chat_model || ''));
+  const effectiveModel = model || currentProviderDefaultModel(prov);
+  const supThink = !isGemini || geminiSupportsThinking(effectiveModel);
+  const supXHigh = !isGemini || geminiSupportsXHigh(effectiveModel);
 
   $$<HTMLOptionElement>('option', eff).forEach(opt => {
     const base = EFFORT_NAMES[opt.value] || opt.value;
@@ -353,6 +358,7 @@ function updateEffortOptionsForRow(row: HTMLElement): void {
 }
 
 export function renderAiTasks(): void {
+  closeActiveCombobox();
   const s = S.settings;
   const table = $('#aiTaskTable')!;
   table.innerHTML = `<div class="ai-task head"><span>工作</span><span>服务</span><span>模型（留空 = 用服务的默认模型）</span><span>思考强度</span></div>`
@@ -377,7 +383,8 @@ export function renderAiTasks(): void {
 
     const sync = () => {
       const p = provSel.value;
-      modelInput.placeholder = (s.providers[p] || {}).chat_model ? `默认：${s.providers[p].chat_model}` : '这个服务还没选默认模型';
+      const defModel = currentProviderDefaultModel(p);
+      modelInput.placeholder = defModel ? `默认：${defModel}` : '这个服务还没选默认模型';
       updateEffortOptionsForRow(r);
       if (effSel.disabled) effSel.value = '';
     };
@@ -387,12 +394,12 @@ export function renderAiTasks(): void {
       modelInput.value = '';
       sync();
     };
-    modelInput.addEventListener('input', () => updateEffortOptionsForRow(r));
     $<HTMLButtonElement>('.at-list', r)!.onclick = async () => {
       const p = provSel.value;
       try {
         const { models } = await api('models', { provider: p });
         cb.setModels(models);
+        refreshComboboxProvider(p);
         toast(`取到 ${models.length} 个模型，已缓存到本地`);
         modelInput.focus();
         cb.open(false);
@@ -402,7 +409,10 @@ export function renderAiTasks(): void {
 }
 
 async function applyGeminiPlanA(): Promise<void> {
-  const hasGeminiKey = !!(S.settings?.providers?.gemini?.has_key || $<HTMLInputElement>('[data-k="providers.gemini.key"]')?.value.trim());
+  const gemKeyEl = $<HTMLInputElement>('[data-k="providers.gemini.key"]');
+  const savedGemKey = !!S.settings?.providers?.gemini?.has_key && gemKeyEl?.dataset.cleared !== '1';
+  const typedGemKey = !!gemKeyEl?.value.trim();
+  const hasGeminiKey = savedGemKey || typedGemKey;
   const msg = (hasGeminiKey ? '' : '提示：当前尚未填写 Gemini API Key（可先套用配置，稍后去左侧「AI 服务 → Gemini」填写 Key）。\n\n')
     + '确认将「每项 AI 工作」全部 10 项切换为 2026-12 Gemini 推荐方案 A？\n'
     + '• AI 校对 / 找新术语：gemini-4-hydrogen（低 / 中思考）\n'
@@ -414,6 +424,7 @@ async function applyGeminiPlanA(): Promise<void> {
   const ok = await showConfirm(msg, { title: '一键套用 Gemini 推荐方案', okText: '确认套用' });
   if (!ok) return;
 
+  const defGeminiModel = currentProviderDefaultModel('gemini');
   const plan = S.geminiPlanA && Object.keys(S.geminiPlanA).length ? S.geminiPlanA : GEMINI_PLAN_A;
   $$('#aiTaskTable .ai-task[data-task]').forEach(r => {
     const id = r.dataset.task!;
@@ -424,6 +435,7 @@ async function applyGeminiPlanA(): Promise<void> {
     const effSel = $<HTMLSelectElement>('.at-effort', r)!;
     provSel.value = spec.provider;
     modelInput.value = spec.model;
+    modelInput.placeholder = defGeminiModel ? `默认：${defGeminiModel}` : '这个服务还没选默认模型';
     updateEffortOptionsForRow(r);
     effSel.value = spec.effort;
   });
@@ -792,17 +804,33 @@ export function bindSettings(b: SettingsBridge): void {
   $('#themePick')!.onclick = e => {
     const btn = (e.target as HTMLElement).closest<HTMLElement>('button');
     if (!btn) return;
-    ($('#dlgSettings') as any)._draft.theme = btn.dataset.theme;
+    const th = btn.dataset.theme || btn.dataset.th;
+    if (!th) return;
+    const dlg = $('#dlgSettings') as any;
+    dlg._draft.theme = th;
     $$('#themePick button').forEach(x => x.classList.toggle('active', x === btn));
-    document.documentElement.dataset.theme = btn.dataset.theme!;
+    applyLook(dlg._draft);
   };
   $('#accentPick')!.onclick = e => {
     const btn = (e.target as HTMLElement).closest<HTMLElement>('button');
     if (!btn) return;
-    ($('#dlgSettings') as any)._draft.accent = btn.dataset.accent;
+    const ac = btn.dataset.accent || btn.dataset.ac;
+    if (!ac) return;
+    const dlg = $('#dlgSettings') as any;
+    dlg._draft.accent = ac;
     $$('#accentPick button').forEach(x => x.classList.toggle('active', x === btn));
-    document.documentElement.style.setProperty('--accent', btn.dataset.accent!);
+    const custom = $<HTMLInputElement>('#accentCustom');
+    if (custom) custom.value = ac;
+    applyLook(dlg._draft);
   };
+  $('#accentPick')!.addEventListener('input', e => {
+    const inp = (e.target as HTMLElement).closest<HTMLInputElement>('#accentCustom');
+    if (!inp) return;
+    const dlg = $('#dlgSettings') as any;
+    dlg._draft.accent = inp.value;
+    $$('#accentPick button').forEach(x => x.classList.remove('active'));
+    applyLook(dlg._draft);
+  });
   $('#dbAdd')!.onclick = () => {
     $('#dbMore')!.insertAdjacentHTML('beforeend', dbRowHTML({}, $$('#dbMore .db-acct').length + 2));
     $<HTMLInputElement>('#dbMore .db-acct:last-child .db-name')!.focus();
@@ -859,6 +887,7 @@ export function bindSettings(b: SettingsBridge): void {
       const cb = getCombobox(input);
       if (cb) cb.setModels(models);
       else setCachedModels(name, models);
+      refreshComboboxProvider(name);
       toast(`找到 ${models.length} 个模型，已缓存并可点击选择`);
       if (!input.value && models[0]) input.value = models[0].id;
       input.focus();
@@ -898,22 +927,18 @@ export function bindSettings(b: SettingsBridge): void {
     } catch (e) { fail(e); }
   };
   $('#tFileClear')!.onclick = () => setTermsFile('');
-  $('#tFileView')!.onclick = async () => {
+  $('#tFileView')!.onclick = () => {
     const path = $('#tFile')!.dataset.path;
-    if (!path) return;
+    if (path) viewTermsFile(path);
+  };
+  $('#tImport')!.onclick = async () => {
     try {
-      const r = await api('terms_view', { path });
-      const name = path.split(/[\\/]/).pop()!;
-      const nd = r.dup_terms.length + r.dup_errors.length;
-      $('#tvTitle')!.textContent = name.replace(/\.md$/i, '');
-      $('#tvInfo')!.textContent = `软件从这份文件里读到 ${r.words.length} 个术语、${r.hints.length} 条识别错误参考、${r.forced.length} 条直接替换。`;
-      const pair = ([a, b2]: [string, string]) => `<li>${esc(a)} → ${esc(b2)}</li>`;
-      $('#tvBody')!.innerHTML = `<details ${nd ? 'open' : ''}><summary>重复检查：${nd ? `${nd} 处重复` : '没有重复'}</summary></details>`
-        + `<details><summary>术语（${r.words.length} 个）</summary><p class="tv-words">${r.words.map((w: string) => `<span class="tv-word">${esc(w)}</span>`).join('')}</p></details>`
-        + `<details><summary>识别错误参考（${r.hints.length} 条）</summary><ul>${r.hints.map(pair).join('')}</ul></details>`
-        + `<details><summary>直接替换（${r.forced.length} 条）</summary><ul>${r.forced.map(pair).join('')}</ul></details>`;
-      $('#tvOpen')!.onclick = () => api('reveal', { target: r.uri || path });
-      $<HTMLDialogElement>('#dlgTermsView')!.showModal();
+      const r = await api('pick_text');
+      if (r.text == null) return;
+      if ($<HTMLTextAreaElement>('#tNotes')!.value.trim() && !(await showConfirm('用这个文件替换现在的术语说明？', { title: '导入术语说明' }))) return;
+      $<HTMLTextAreaElement>('#tNotes')!.value = String(r.text).trim();
+      countTerms();
+      toast(`已导入「${r.name}」，记得点「保存这位老师」`);
     } catch (e) { fail(e); }
   };
   $('#tFileOpen')!.onclick = async () => {

@@ -2078,13 +2078,24 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       const savedSnap = JSON.parse(JSON.stringify(S.settings.ai_tasks || {}));
       const { msg: planMsg } = await withModal(true, () => $('#btnApplyGeminiPlanA').click());
       const rows = [...document.querySelectorAll('#aiTaskTable .ai-task[data-task]')];
-      const formOk = planMsg !== null
-        && rows.find(r => r.dataset.task === 'correct')?.querySelector('.at-prov')?.value === 'gemini'
-        && rows.find(r => r.dataset.task === 'correct')?.querySelector('.at-model')?.value === 'gemini-4-hydrogen'
-        && rows.find(r => r.dataset.task === 'correct')?.querySelector('.at-effort')?.value === 'low'
-        && rows.find(r => r.dataset.task === 'translate')?.querySelector('.at-model')?.value === 'gemini-3.8-flash'
-        && rows.find(r => r.dataset.task === 'chat')?.querySelector('.at-model')?.value === 'gemini-4-neon'
-        && rows.find(r => r.dataset.task === 'chat')?.querySelector('.at-effort')?.value === 'high';
+      const expectedPlanA = {
+        correct: ['gemini', 'gemini-4-hydrogen', 'low'],
+        translate: ['gemini', 'gemini-3.8-flash', 'low'],
+        summary: ['gemini', 'gemini-4-carbon', 'high'],
+        review: ['gemini', 'gemini-4-carbon', 'high'],
+        terms: ['gemini', 'gemini-4-hydrogen', 'medium'],
+        chat: ['gemini', 'gemini-4-neon', 'high'],
+        book: ['gemini', 'gemini-4-carbon', 'high'],
+        book_chat: ['gemini', 'gemini-4-neon', 'high'],
+        mentor: ['gemini', 'gemini-4-neon', 'high'],
+        distill: ['gemini', 'gemini-4-carbon', 'high'],
+      };
+      const formOk = planMsg !== null && Object.entries(expectedPlanA).every(([tid, [p, m, e]]) => {
+        const row = rows.find(r => r.dataset.task === tid);
+        return row?.querySelector('.at-prov')?.value === p
+          && row?.querySelector('.at-model')?.value === m
+          && row?.querySelector('.at-effort')?.value === e;
+      });
       const carbonRow = rows.find(r => r.dataset.task === 'summary');
       const carbonEffortEnabled = !carbonRow?.querySelector('.at-effort')?.disabled;
       const neonRow = rows.find(r => r.dataset.task === 'chat');
@@ -2093,14 +2104,17 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       await saveSettings(false);
       await until(() => !$('#dlgSettings').open, 4000);
       const reloadedSettings = await api('settings', {});
-      const persistedOk = reloadedSettings.settings?.ai_tasks?.correct?.model === 'gemini-4-hydrogen'
-        && reloadedSettings.settings?.ai_tasks?.translate?.model === 'gemini-3.8-flash'
-        && reloadedSettings.settings?.ai_tasks?.distill?.effort === 'high';
-      ok('Gemini 方案 A：一键套用 10 项配置并保存持久化，思考强度按模型正确解锁', formOk && carbonEffortEnabled && carbonXHighHint && neonXHighClean && persistedOk, { formOk, carbonEffortEnabled, carbonXHighHint, neonXHighClean, persistedOk });
+      const persistedOk = Object.entries(expectedPlanA).every(([tid, [p, m, e]]) => {
+        const t = reloadedSettings.settings?.ai_tasks?.[tid];
+        return t?.provider === p && t?.model === m && t?.effort === e;
+      });
+      ok('Gemini 方案 A：一键套用全部 10 项配置并保存持久化，思考强度按模型正确解锁', formOk && carbonEffortEnabled && carbonXHighHint && neonXHighClean && persistedOk, { formOk, carbonEffortEnabled, carbonXHighHint, neonXHighClean, persistedOk });
 
-      // Combobox：已有文本点开仍显示全部候选、键入关键词可筛选、可手动输入自定义模型
+      // Combobox + Top Layer Toast + #tImport + #accentCustom
       openSettings('gemini');
       await until(() => $('#dlgSettings').open);
+      const hasTImport = typeof $('#tImport')?.onclick === 'function';
+      const hasAccentCustom = !!$('#accentCustom');
       const gemInput = document.querySelector('#dlgSettings [data-k="providers.gemini.chat_model"]');
       const prevGemVal = gemInput.value;
       gemInput.value = 'gemini-4-carbon';
@@ -2113,43 +2127,153 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       await wait(40);
       const pop2 = document.querySelector('.cb-dropdown');
       const filteredOpts = pop2 ? [...pop2.querySelectorAll('.cb-opt .cb-id')].map(el => el.textContent) : [];
+      // 滚屏自动关闭 Combobox
+      const setBody = $('#settingsBody');
+      setBody?.dispatchEvent(new Event('scroll', { bubbles: false }));
+      await wait(30);
+      const closedOnScroll = !document.querySelector('.cb-dropdown');
+      // 按 Tab 自动关闭 Combobox
+      gemInput.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      await wait(30);
+      gemInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+      await wait(30);
+      const closedOnTab = !document.querySelector('.cb-dropdown');
+      // 模态框内弹出 Toast 可见且不被 <dialog> 遮挡
+      const origCheckUpdApi = window.api;
+      window.api = async (n, b) => n === 'pick_text' ? { name: '导入测试.txt', text: '导入术语内容' } : origCheckUpdApi(n, b);
+      $('#tImport').click();
+      await until(() => ($('#toasts')?.querySelectorAll('.toast').length || 0) > 0, 2000);
+      window.api = origCheckUpdApi;
+      const toastRect = $('#toasts')?.querySelector('.toast')?.getBoundingClientRect();
+      const toastTopLayerOk = !!toastRect && toastRect.width > 0 && toastRect.height > 0
+        && ($('#toasts').matches(':popover-open') || $('#dlgSettings').contains($('#toasts')));
       gemInput.value = 'my-custom-gemini-4-test';
       gemInput.dispatchEvent(new Event('input', { bubbles: true }));
       gemInput.dispatchEvent(new Event('change', { bubbles: true }));
       const customKept = gemInput.value === 'my-custom-gemini-4-test';
       gemInput.value = prevGemVal;
+      $('#tNotes').value = '';
       $('#dlgSettings').close();
       // 恢复测试前 ai_tasks
       await api('settings', { settings: { ai_tasks: savedSnap } });
       S.settings.ai_tasks = savedSnap;
-      ok('可搜索模型 Combobox：已有值点开仍展示全部候选、打字筛选、支持自定义模型 ID', allOptsCount > 1 && filteredOpts.some(v => v.includes('neon')) && customKept, { allOptsCount, filteredOpts, customKept });
+      ok('可搜索模型 Combobox 与模态框 Top Layer：滚屏/Tab 关闭、Toast 置顶可见、#tImport/#accentCustom 就绪',
+        allOptsCount > 1 && filteredOpts.some(v => v.includes('neon')) && closedOnScroll && closedOnTab && customKept && hasTImport && hasAccentCustom && toastTopLayerOk,
+        { allOptsCount, filteredOpts, closedOnScroll, closedOnTab, customKept, hasTImport, hasAccentCustom, toastTopLayerOk });
 
-      // 2. 长字幕 3000 句虚拟滚动、O(1) cueEl(2500) 与 .sub-shot 兼容
+      // 1.5 DOMPurify file: 协议、liveView 流式增量渲染、圆桌流式渲染、生成字幕弹窗 #trCorrect
+      {
+        const probe = document.createElement('div');
+        window.safeSetHtml(probe, '<img src="file:///C:/test.png" onerror="alert(1)"><a href="javascript:alert(2)">x</a>');
+        const imgSrc = probe.querySelector('img')?.getAttribute('src') || '';
+        const hasOnError = probe.querySelector('img')?.hasAttribute('onerror') || false;
+        const linkHref = probe.querySelector('a')?.getAttribute('href') || '';
+        ok('DOMPurify(safeSetHtml)：放行 file:/// 图片 src 且剥离 onerror/javascript:', imgSrc.startsWith('file:///C:/test.png') && !hasOnError && !linkHref.includes('javascript:'), { imgSrc, hasOnError, linkHref });
+
+        const sumHtmlKeep = $('#summaryBox').innerHTML;
+        const lv = liveView();
+        lv.onItems(['## 流式小节\n\n第一行内容']);
+        await wait(60);
+        lv.finish();
+        const streamRendered = $('#summaryBox').textContent.includes('流式小节') && $('#summaryBox').textContent.includes('第一行内容');
+        lv.destroy();
+        $('#summaryBox').innerHTML = sumHtmlKeep;
+        ok('liveView() 流式增量渲染不销毁宿主且 destroy() 正常清理', streamRendered, streamRendered);
+
+        // 圆桌流式渲染
+        const origApiRd = window.api;
+        const keepR = { mode: window.R.mode, round: window.R.round, job: window.R.job };
+        window.R.mode = 'round';
+        window.R.job = null;
+        window.R.round = { id: 'rd-test-1', title: '圆桌测试', people: [{ name: '测试师', mid: 'm1' }], messages: [] };
+        let rdStep = 0;
+        let rdAskCalled = false;
+        window.api = async (n, b) => {
+          if (n === 'round_ask') { rdAskCalled = true; return { job: 'rd-job-1', chat: { ...window.R.round, messages: [{ role: 'user', content: b.question }] } }; }
+          if (n === 'job' && b.id === 'rd-job-1') {
+            rdStep++;
+            if (rdStep === 1) return { job: { id: 'rd-job-1', status: 'running', total: 1, items: [{ kind: 'start', who: 'm1', role: 'teacher', name: '测试师', round: 1 }] } };
+            if (rdStep === 2) return { job: { id: 'rd-job-1', status: 'running', total: 2, items: [{ kind: 'text', who: 'm1', text: '圆桌流式回答内容' }] } };
+            return { job: { id: 'rd-job-1', status: 'done', total: 2, items: [] } };
+          }
+          if (n === 'round_load') return { chat: { ...window.R.round, messages: [{ role: 'user', content: 'q' }, { role: 'teacher', name: '测试师', mid: 'm1', content: '圆桌流式回答内容' }] } };
+          if (n === 'round_list') return { rounds: [], topics: [], folders: [] };
+          return origApiRd(n, b);
+        };
+        const rdP = roundAsk('测试圆桌问题');
+        await until(() => $('#mentorMsgs').textContent.includes('圆桌流式回答内容'), 4000);
+        const rdStreamed = $('#mentorMsgs').textContent.includes('圆桌流式回答内容');
+        await rdP;
+        window.api = origApiRd;
+        window.R.mode = keepR.mode; window.R.round = keepR.round; window.R.job = keepR.job;
+        ok('圆桌讨论 followRound() 流式期间增量渲染出回答文本（不卡在占位文案）', rdStreamed && rdAskCalled && rdStep >= 2, { rdAskCalled, rdStep, rdStreamed });
+
+        // 生成字幕弹窗 #trCorrect 回归
+        openTranscribe();
+        await until(() => $('#dlgTranscribe').open, 2000);
+        const trOk = !!$('#trCorrect') && typeof $('#trCorrect').checked === 'boolean' && !!$('#trWarn') && !!$('#trTeacherHint');
+        $('#dlgTranscribe').close('cancel');
+        ok('生成字幕弹窗：#trCorrect / #trWarn / #trTeacherHint 存在且可正常读取', trOk, trOk);
+      }
+
+      // 2. 长字幕 3000 句虚拟滚动、跳 2500 不击穿、编辑保焦、2999 句替换、仅译文不污染 undo、$& 转义
       const vKeepDoc = JSON.parse(JSON.stringify(S.doc));
-      S.doc.segments = Array.from({ length: 3000 }, (_, i) => ({ start: i * 2, end: i * 2 + 1.8, text: `虚拟第${i}句 测试词alpha`, tr: '' }));
+      S.doc.segments = Array.from({ length: 3000 }, (_, i) => ({
+        start: i * 2, end: i * 2 + 1.8,
+        text: i === 2 ? '仅译文命中词beta' : `虚拟第${i}句 测试词alpha`,
+        tr: i === 2 ? '只有译文有 测试词alpha' : '',
+      }));
       S.doc.sub_shots = [{ t: 5000, at: 5000 }];
       renderCues();
       await wait(60);
       const domCueCount = document.querySelectorAll('#cues .cue').length;
       const target2500 = ensureCueRendered(2500);
       await wait(40);
+      const domCountAfter2500 = document.querySelectorAll('#cues .cue').length;
       const el2500Visible = !!target2500 && target2500.textContent.includes('虚拟第2500句') && cueEl(2500) === target2500;
       const hasShotInRange = !!document.querySelector('#cues .sub-shot');
-      ok('长字幕 3000 句虚拟滚动：DOM 节点数 < 150 且 O(1) cueEl(2500) 精确定位与插图兼容', domCueCount > 0 && domCueCount < 150 && el2500Visible && hasShotInRange, { domCueCount, el2500Visible, hasShotInRange });
+      // 在 2500 句进入编辑态并滚回顶部，验证不失焦且未击穿虚拟滚动
+      const src2500 = target2500?.querySelector('.src');
+      src2500?.focus();
+      await wait(20);
+      const cuesBox = $('#cues');
+      cuesBox.scrollTop = 0;
+      cuesBox.dispatchEvent(new Event('scroll'));
+      await wait(60);
+      const keptFocusOnEdit = document.activeElement === src2500;
+      const domCountWhileEditing = document.querySelectorAll('#cues .cue').length;
+      src2500?.blur();
+      await wait(20);
+      ok('长字幕 3000 句虚拟滚动：跳第 2500 句节点 < 100、编辑态滚屏不丢焦点且不击穿',
+        domCueCount > 0 && domCueCount < 100 && domCountAfter2500 < 100 && domCountWhileEditing < 100 && el2500Visible && hasShotInRange && keptFocusOnEdit,
+        { domCueCount, domCountAfter2500, domCountWhileEditing, el2500Visible, hasShotInRange, keptFocusOnEdit });
 
-      // 3. 字幕词级查找与批量替换（记入 fixes）+ 多步 Undo / Redo
+      // 3. 字幕词级查找与批量替换（记入 fixes，含 2999 句、$& 转义、仅译文不污染 undo）
       const searchIn = $('#search');
+      if ($('#subReplaceBar').hidden) $('#btnToggleReplace').click();
+      // 先测试仅译文命中点击单句替换，不应污染 S.undo
+      S.undo = []; S.redo = [];
       searchIn.value = '测试词alpha';
       searchIn.dispatchEvent(new Event('input', { bubbles: true }));
       await wait(60);
+      const trOnlyHit = S.hits.indexOf(2);
+      if (trOnlyHit >= 0) {
+        S.hitPos = trOnlyHit;
+        $('#replaceInput').value = '不应写入';
+        $('#btnReplaceOne').click();
+        await wait(30);
+      }
+      const noUndoOnTrOnly = S.undo.length === 0;
       const hasMarkHit = !!document.querySelector('#cues mark');
-      if ($('#subReplaceBar').hidden) $('#btnToggleReplace').click();
-      $('#replaceInput').value = '替换词beta';
+      $('#replaceInput').value = '替换词$&beta';
       $('#btnReplaceAll').click();
       await wait(60);
-      const replacedOk = S.doc.segments[0].text.includes('替换词beta') && (S.doc.fixes || []).some(f => f.after.includes('替换词beta'));
+      const replacedOk = S.doc.segments[0].text.includes('替换词$&beta')
+        && S.doc.segments[2999].text.includes('替换词$&beta')
+        && (S.doc.fixes || []).some(f => f.after.includes('替换词$&beta'));
       searchIn.value = ''; searchIn.dispatchEvent(new Event('input', { bubbles: true }));
-      ok('字幕词级查找 <mark> 与全部替换并记入 fixes', hasMarkHit && replacedOk, { hasMarkHit, replacedOk });
+      ok('字幕词级查找 <mark> 与全部替换：覆盖视口外 2999 句、$& 按字面替换、仅译文命中不污染 Undo',
+        hasMarkHit && noUndoOnTrOnly && replacedOk, { hasMarkHit, noUndoOnTrOnly, replacedOk });
 
       // 多步 Undo/Redo
       S.doc = JSON.parse(JSON.stringify(vKeepDoc));
@@ -2179,18 +2303,33 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       ok('全局命令面板 Ctrl+K 打开并支持搜索', cmdOpen && cmdFiltered, { cmdOpen, cmdFiltered });
 
       // 5. __mrEmit 实时推送驱动任务中心与后台暂停/继续
-      if (typeof window.__mrEmit === 'function') {
-        window.__mrEmit({ topic: 'bgqueue.changed', data: { paused: true, items: [{ id: 't-emit-1', path: 'D:\\测试\\推送.mp4', title: '推送测试课', status: 'waiting', step: '等待中' }] }, ts: Date.now() });
-        await wait(60);
-        const bgText = $('#bgbar')?.textContent || '';
-        const badgeText = $('#taskCenterBadge')?.textContent || '';
-        $('#btnTaskCenter')?.click();
-        await wait(40);
-        const drawerVisible = $('#taskDrawer') && !$('#taskDrawer').hidden && $('#taskDrawer').textContent.includes('推送测试课');
-        $('#tdClose')?.click();
-        window.__mrEmit({ topic: 'bgqueue.changed', data: { paused: false, items: [] }, ts: Date.now() });
-        ok('__mrEmit 实时推送驱动 #bgbar 与任务中心抽屉更新', bgText.includes('已暂停') && badgeText.includes('1') && drawerVisible, { bgText, badgeText, drawerVisible });
-      }
+      ok('window.__mrEmit 已挂载', typeof window.__mrEmit === 'function');
+      window.__mrEmit({ topic: 'bgqueue.changed', data: { paused: true, items: [{ id: 't-emit-1', path: 'D:\\测试\\推送.mp4', title: '推送测试课', status: 'waiting', step: '等待中' }] }, ts: Date.now() });
+      await wait(60);
+      const bgText = $('#bgbar')?.textContent || '';
+      const badgeText = $('#taskCenterBadge')?.textContent || '';
+      $('#btnTaskCenter')?.click();
+      await wait(40);
+      const drawerVisible = $('#taskDrawer') && !$('#taskDrawer').hidden && $('#taskDrawer').textContent.includes('推送测试课');
+      const bgCalls = [];
+      const origApiBg = window.api;
+      window.api = async (n, b) => {
+        if (n === 'bg_resume' || n === 'bg_pause') {
+          bgCalls.push(n);
+          return { paused: n === 'bg_pause', items: [{ id: 't-emit-1', path: 'D:\\测试\\推送.mp4', title: '推送测试课', status: 'waiting', step: '等待中' }] };
+        }
+        return origApiBg(n, b);
+      };
+      $('#tdPauseResume')?.click();
+      await wait(40);
+      $('#tdPauseResume')?.click();
+      await wait(40);
+      window.api = origApiBg;
+      $('#tdClose')?.click();
+      window.__mrEmit({ topic: 'bgqueue.changed', data: { paused: false, items: [] }, ts: Date.now() });
+      ok('__mrEmit 实时推送驱动 #bgbar 与任务中心抽屉更新，暂停/继续真实调用 bg_resume/bg_pause',
+        bgText.includes('已暂停') && badgeText.includes('1') && drawerVisible && bgCalls.includes('bg_resume') && bgCalls.includes('bg_pause'),
+        { bgText, badgeText, drawerVisible, bgCalls });
 
       // 6. 双 Canvas 截图编辑器关闭释放显存
       S.doc.sub_shots = [{ t: 1 }]; placeSubShots();

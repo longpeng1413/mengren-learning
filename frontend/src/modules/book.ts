@@ -4,6 +4,7 @@ import { api } from '../core/api';
 import { bookMd, StreamMdRenderer } from '../core/markdown';
 import { showConfirm } from '../components/modal';
 import { fail, toast } from '../components/toast';
+import { syncUndoButtons } from '../core/undo';
 import { runSteps } from './jobs';
 import { streamAI, stepResult } from './chat';
 import { showLightbox, saveClipRecord } from './summary';
@@ -117,6 +118,15 @@ export function openBook(d: any): void {
   S.undo = [];
   S.redo = [];
   S.sumUndo = [];
+  S.sumRedo = [];
+  S.searchQuery = '';
+  S.hits = [];
+  S.hitPos = -1;
+  const searchEl = $<HTMLInputElement>('#search');
+  if (searchEl) searchEl.value = '';
+  const searchCnt = $('#searchCount');
+  if (searchCnt) searchCnt.textContent = '';
+  syncUndoButtons();
   S.dirty = false;
   S.lastSaved = d.doc.updated || null;
   S.rev = d.doc.rev || 0;
@@ -357,8 +367,10 @@ async function sendBookChat(q: string): Promise<void> {
   const renderer = new StreamMdRenderer(bubble, { renderFn: bookMd, scrollBox: box });
   $('#bkChatSend')!.textContent = '停止';
   const sameBook = () => S.path === path && S.doc === doc;
+  let lastText = '';
   try {
     const text = await streamAI({ api: 'book_chat', path, scope: w.scope, i: w.i, key: w.key, messages: list }, t => {
+      lastText = t;
       if (sameBook() && bubble.isConnected) {
         bubble.classList.remove('typing');
         renderer.update(t);
@@ -370,7 +382,8 @@ async function sendBookChat(q: string): Promise<void> {
   } catch (e: any) {
     if (!sameBook()) return;
     if (e.name === 'AbortError') {
-      const t = bubble.innerText.trim();
+      renderer.flush();
+      const t = lastText.trim() || bubble.innerText.trim();
       if (t) list.push({ role: 'assistant', content: t + '（已停止）' });
     } else {
       fail(e);

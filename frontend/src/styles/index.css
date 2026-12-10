@@ -2,6 +2,7 @@
 :root {
   --accent: #e8b04a;
   --accent-ink: #1a1408;
+  --accent-fg: #141416;
   --accent-weak: color-mix(in srgb, var(--accent) 16%, transparent);
   --accent-line: color-mix(in srgb, var(--accent) 45%, transparent);
   --cue-size: 17px;
@@ -445,6 +446,12 @@ select { height: 30px; border-radius: var(--radius); border: 1px solid var(--lin
 .theme-pick button { width: 110px; height: 66px; border-radius: 10px; border: 2px solid var(--line); cursor: pointer; display: flex; align-items: flex-end; padding: 6px 9px; font-size: 13px; }
 .theme-pick button.active, .accent-pick button.active { border-color: var(--accent); }
 .accent-pick button { width: 34px; height: 34px; border-radius: 50%; border: 3px solid transparent; cursor: pointer; outline: 1px solid var(--line); }
+.accent-pick input[type="color"] { width: 34px; height: 34px; border-radius: 50%; padding: 0; border: 1px solid var(--line); background: none; cursor: pointer; overflow: hidden; }
+.accent-pick input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
+.accent-pick input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 50%; }
+.toasts[popover] { position: fixed; inset: auto 18px 18px auto; margin: 0; padding: 0; border: 0; background: transparent; overflow: visible; }
+.ctx-menu[popover] { margin: 0; inset: auto; }
+.cue-editing-offscreen { position: fixed !important; left: -99999px !important; top: 0 !important; width: 320px !important; height: 1px !important; overflow: hidden !important; opacity: 0 !important; pointer-events: none !important; }
 .tos { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px 2px; margin-bottom: 14px; }
 .account-box { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; display: flex; align-items: center; gap: 12px; }
 .account-box .who { flex: 1; }
@@ -486,7 +493,8 @@ select { height: 30px; border-radius: var(--radius); border: 1px solid var(--lin
 #summaryBox .shot-fig img, #summaryBox [data-sf="drag"] { touch-action: none; }
 #summaryBox [data-sf="drag"] { cursor: grab; }
 .sum-drag-source { opacity: .45; outline: 2px dashed var(--accent); }
-body.sum-dragging, body.sum-dragging * { cursor: grabbing !important; user-select: none !important; }
+body.sum-dragging { user-select: none; }
+body.sum-dragging::after { content: ""; position: fixed; inset: 0; z-index: 9999; cursor: grabbing; background: transparent; }
 .sum-drop-line { position: fixed; height: 3px; background: var(--accent); z-index: 1000; pointer-events: none; }
 /* 课程重点里的图：上移 / 下移 / 删除（2026-11-02） */
 .fig-tools { margin-left: auto; display: inline-flex; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; gap: 4px; }
