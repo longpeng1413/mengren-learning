@@ -83,6 +83,15 @@ def ffmpeg_files():
     if not exe:
         sys.exit('找不到 ffmpeg，请先安装：winget install Gyan.FFmpeg')
     bin_dir = Path(os.path.realpath(exe)).parent
+    shared_dlls = [
+        p.name for pattern in ('avcodec*.dll', 'avformat*.dll', 'avutil*.dll')
+        for p in bin_dir.glob(pattern)
+    ]
+    if shared_dlls:
+        sys.exit(
+            '检测到动态链接版 ffmpeg（依赖 ' + '、'.join(sorted(shared_dlls)[:6])
+            + ' 等 DLL），直接打包到其他电脑无法运行，请改用静态编译版（如 Gyan.FFmpeg essentials）'
+        )
     files = {'ffmpeg.exe': bin_dir / 'ffmpeg.exe', 'ffprobe.exe': bin_dir / 'ffprobe.exe'}
     for extra in ('LICENSE', 'README.txt'):
         p = bin_dir.parent / extra

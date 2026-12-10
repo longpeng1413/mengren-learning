@@ -7,6 +7,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.resolve(__dirname, '../app/web/dist');
 fs.mkdirSync(distDir, { recursive: true });
 
+const minify = !process.argv.includes('--no-minify');
 const t0 = Date.now();
 await Promise.all([
   esbuild.build({
@@ -16,7 +17,7 @@ await Promise.all([
     format: 'iife',
     platform: 'browser',
     target: ['chrome110', 'edge110'],
-    minify: false,
+    minify,
     sourcemap: false,
     charset: 'utf8',
     logLevel: 'info',
@@ -25,7 +26,7 @@ await Promise.all([
     entryPoints: [path.resolve(__dirname, 'src/styles/index.css')],
     outfile: path.join(distDir, 'app.css'),
     bundle: true,
-    minify: false,
+    minify,
     sourcemap: false,
     charset: 'utf8',
     logLevel: 'info',

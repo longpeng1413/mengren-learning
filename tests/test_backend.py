@@ -2959,66 +2959,126 @@ check('tasks.classify：MediaError/AuthError/BookError/OcrError 分类正确不�
       and _c_ocr_c[:2] == ('cancelled', False),
       (_c_ff, _c_ff_plain, _c_auth_net, _c_codex_net, _c_book_c, _c_ocr_c))
 
-# (7) llm.py：Claude cache_control + final.usage 缓存 token + OpenAI 不泄漏 _cache_split + Gemini 排序分页
+# (7) llm.py：Claude requests 直连 + cache_control + SSE usage 汇总 + refusal + 错误码 + list_models
 _cl_captured = []
 _cl_stream_sink = []
+_orig_cl_post = _llm._post_stream
+_orig_cl_get = _llm.requests.get
 
 
-class _FakeClaudeClient:
-    def __init__(self, *a, **kw):
-        self.messages = self
-        self.beta = self
+class _FakeClaudeSSEResp:
+    def __init__(self, events, closed_flag=None):
+        self._lines = ['data: ' + json.dumps(ev, ensure_ascii=False) for ev in events]
+        self._closed_flag = closed_flag
 
     def __enter__(self):
         return self
 
     def __exit__(self, *a):
+        if self._closed_flag is not None:
+            self._closed_flag[0] = True
         return False
 
-    def stream(self, **kw):
-        _cl_captured.append(kw)
-        class _S:
-            text_stream = iter(['{"译文": {"0": "你好"}}'])
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
-            def get_final_message(self):
-                u = type('U', (), {'input_tokens': 50, 'cache_creation_input_tokens': 300, 'cache_read_input_tokens': 650, 'output_tokens': 40})()
-                return type('M', (), {'usage': u, 'stop_reason': 'end_turn'})()
-        return _S()
+    def iter_lines(self, decode_unicode=True):
+        return iter(self._lines)
 
 
-_fake_anth_mod = type(sys)('anthropic')
-_fake_anth_mod.Anthropic = _FakeClaudeClient
-_fake_anth_mod.DefaultHttpxClient = lambda **kw: None
-_fake_anth_mod.AuthenticationError = type('AuthenticationError', (Exception,), {})
-_fake_anth_mod.PermissionDeniedError = type('PermissionDeniedError', (Exception,), {})
-_fake_anth_mod.NotFoundError = type('NotFoundError', (Exception,), {})
-_fake_anth_mod.RateLimitError = type('RateLimitError', (Exception,), {})
-_fake_anth_mod.APIStatusError = type('APIStatusError', (Exception,), {})
-_fake_anth_mod.APIConnectionError = type('APIConnectionError', (Exception,), {})
-_orig_anth_mod = sys.modules.get('anthropic')
-sys.modules['anthropic'] = _fake_anth_mod
+def _fake_cl_post(url, name, settings, cancel=None, **kw):
+    _cl_captured.append((url, kw.get('headers'), kw.get('json')))
+    return _FakeClaudeSSEResp([
+        {'type': 'message_start', 'message': {'usage': {'input_tokens': 50, 'cache_creation_input_tokens': 300, 'cache_read_input_tokens': 650, 'output_tokens': 1}}},
+        {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': '{"译文": '}},
+        {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': '{"0": "你好"}}'}},
+        {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': 40}},
+        {'type': 'message_stop'},
+    ])
+
+
 _cl_cfg = copy.deepcopy(config.load())
 _cl_cfg['providers']['claude']['key'] = 'sk-ant-fake-test-key-123456'
 _cl_cfg['providers']['claude']['chat_model'] = 'claude-sonnet-4'
 _cl_cfg['_usage'] = _cl_stream_sink
+_llm._post_stream = _fake_cl_post
 try:
     _tr_res_cl = _llm.translate_batch(_cl_cfg, 'claude', [(0, 'Hello')], '测试课', {'name': '师', 'terms': 'Alpha'})
 finally:
-    if _orig_anth_mod is None:
-        sys.modules.pop('anthropic', None)
-    else:
-        sys.modules['anthropic'] = _orig_anth_mod
+    _llm._post_stream = _orig_cl_post
 
-_cl_msg_blocks = _cl_captured[0]['messages'][0]['content'] if _cl_captured else []
-check('llm(claude)：translate_batch 注入 cache_control 且 final.usage 缓存 token 计入总输入',
+_cl_url, _cl_hdr, _cl_body = _cl_captured[0] if _cl_captured else ('', {}, {})
+_cl_msg_blocks = (_cl_body.get('messages') or [{}])[0].get('content', [])
+check('llm(claude)：requests 直连注入 cache_control 且 SSE message_start+message_delta 用量准确汇总',
       _tr_res_cl == {0: '你好'}
+      and _cl_url == 'https://api.anthropic.com/v1/messages'
+      and (_cl_hdr or {}).get('x-api-key') == 'sk-ant-fake-test-key-123456'
+      and (_cl_hdr or {}).get('anthropic-version') == '2023-06-01'
+      and _cl_body.get('stream') is True
       and isinstance(_cl_msg_blocks, list)
       and _cl_msg_blocks[0].get('cache_control') == {'type': 'ephemeral'}
       and len(_cl_stream_sink) == 1
       and _cl_stream_sink[0]['input'] == 1000
-      and _cl_stream_sink[0]['cached'] == 650,
+      and _cl_stream_sink[0]['cached'] == 650
+      and _cl_stream_sink[0]['output'] == 40,
       (_cl_captured, _cl_stream_sink))
+
+# Claude refusal / SSE error / cancel / list_models
+_cl_err_cases = []
+for _et, _want_code, _want_retry in [
+    ('authentication_error', 'auth', False),
+    ('permission_error', 'auth', False),
+    ('not_found_error', 'model', False),
+    ('rate_limit_error', 'quota', False),
+    ('overloaded_error', 'overloaded', True),
+    ('api_error', 'service', False),
+]:
+    _llm._post_stream = lambda *a, _et=_et, **kw: _FakeClaudeSSEResp([{'type': 'error', 'error': {'type': _et, 'message': 'err ' + _et}}])
+    try:
+        list(_llm.stream(_cl_cfg, 'claude', [{'role': 'user', 'content': 'hi'}]))
+    except _llm.LlmError as _e:
+        _cl_err_cases.append((_et, _e.code, _e.retryable) == (_et, _want_code, _want_retry))
+    finally:
+        _llm._post_stream = _orig_cl_post
+
+_llm._post_stream = lambda *a, **kw: _FakeClaudeSSEResp([
+    {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': '部分回答'}},
+    {'type': 'message_delta', 'delta': {'stop_reason': 'refusal'}, 'usage': {'output_tokens': 5}},
+])
+try:
+    _refusal_out = ''.join(_llm.stream(_cl_cfg, 'claude', [{'role': 'user', 'content': 'hi'}]))
+finally:
+    _llm._post_stream = _orig_cl_post
+
+_cl_closed = [False]
+_cl_ev = threading.Event()
+def _fake_cl_cancel(*a, **kw):
+    _cl_ev.set()
+    return _FakeClaudeSSEResp([{'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': '不应输出'}}], closed_flag=_cl_closed)
+_llm._post_stream = _fake_cl_cancel
+try:
+    _cancel_out = list(_llm.stream(_cl_cfg, 'claude', [{'role': 'user', 'content': 'hi'}], cancel=_cl_ev))
+finally:
+    _llm._post_stream = _orig_cl_post
+
+_cl_models_req = []
+def _fake_cl_models_get(url, params=None, headers=None, timeout=None, proxies=None):
+    _cl_models_req.append((url, params, headers))
+    return type('R', (), {
+        'status_code': 200,
+        'text': '{}',
+        'json': staticmethod(lambda: {'data': [{'id': 'claude-sonnet-4', 'display_name': 'Claude Sonnet 4'}, {'id': 'claude-haiku-4'}]}),
+    })()
+_llm.requests.get = _fake_cl_models_get
+try:
+    _cl_models = _llm.list_models(_cl_cfg, 'claude')
+finally:
+    _llm.requests.get = _orig_cl_get
+
+check('llm(claude)：refusal 提示、SSE error 分类、cancel 立即中断与 list_models',
+      len(_cl_err_cases) == 6 and all(_cl_err_cases)
+      and _refusal_out == '部分回答\n\n（Claude 拒绝回答这个请求）'
+      and _cancel_out == [] and _cl_closed[0] is True
+      and _cl_models == [{'id': 'claude-sonnet-4', 'name': 'Claude Sonnet 4'}, {'id': 'claude-haiku-4', 'name': 'claude-haiku-4'}]
+      and _cl_models_req[0][0] == 'https://api.anthropic.com/v1/models',
+      (_cl_err_cases, _refusal_out, _cancel_out, _cl_closed, _cl_models, _cl_models_req))
 
 _oai_bodies = []
 _oai_sink = []
@@ -3277,6 +3337,39 @@ finally:
 
 from core import index as _idx_end  # noqa: E402
 _idx_end.close_all()
+
+# (8) release.ffmpeg_files() 静态编译校验
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+import release as _release  # noqa: E402
+
+_ff_root = TMP / 'ff_check'
+_ff_dyn = _ff_root / 'dyn' / 'bin'
+_ff_sta = _ff_root / 'sta' / 'bin'
+_ff_dyn.mkdir(parents=True)
+_ff_sta.mkdir(parents=True)
+for _d in (_ff_dyn, _ff_sta):
+    (_d / 'ffmpeg.exe').write_bytes(b'exe')
+    (_d / 'ffprobe.exe').write_bytes(b'exe')
+(_ff_dyn / 'avcodec-61.dll').write_bytes(b'dll')
+(_ff_sta.parent / 'LICENSE').write_text('GPL', encoding='utf-8')
+_orig_ff_which = _release.shutil.which
+_dyn_err = ''
+try:
+    _release.shutil.which = lambda name: str(_ff_dyn / 'ffmpeg.exe')
+    try:
+        _release.ffmpeg_files()
+    except SystemExit as _e:
+        _dyn_err = str(_e)
+    _release.shutil.which = lambda name: str(_ff_sta / 'ffmpeg.exe')
+    _sta_files = _release.ffmpeg_files()
+finally:
+    _release.shutil.which = _orig_ff_which
+
+check('release.ffmpeg_files()：拒绝动态链接版 ffmpeg DLL，放行纯静态版',
+      '动态链接版 ffmpeg' in _dyn_err
+      and set(_sta_files.keys()) == {'ffmpeg.exe', 'ffprobe.exe', 'LICENSE'},
+      (_dyn_err, _sta_files))
 
 print(f'\n全部通过：{passed} 项')
 import logging  # noqa: E402

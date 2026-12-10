@@ -68,7 +68,7 @@ def _setup_log():
     root = logging.getLogger()
     root.handlers[:] = [h]
     root.setLevel(logging.INFO)
-    for noisy in ('urllib3', 'httpx', 'httpcore', 'anthropic', 'websocket'):
+    for noisy in ('urllib3', 'websocket'):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 

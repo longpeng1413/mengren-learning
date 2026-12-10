@@ -2,7 +2,7 @@
 支持的服务：
 - OpenAI 兼容接口：OpenAI、DeepSeek、豆包大模型（火山方舟）、硅基流动；
 - ChatGPT 官方登录（chatgpt_auth，api.openai.com/v1/responses）；旧登录方式（codex_auth，Codex 接口，备用）；
-- Claude（Anthropic 官方 SDK）；
+- Claude（Anthropic REST 接口）；
 - Gemini（Google 的 REST 接口）。
 每一项 AI 工作用哪个服务、模型、思考强度见 config.AI_TASKS / config.task_ai，调用前用 for_task(settings, 工作) 取。"""
 import difflib
@@ -151,6 +151,27 @@ def _sse_lines(r):
                     yield json.loads(data)
                 except ValueError:
                     continue
+
+
+def _claude_sse_error(d):
+    """将 Claude SSE 流中的 error 事件映射为精确的 LlmError。"""
+    err = d.get('error') if isinstance(d, dict) else None
+    if isinstance(err, dict):
+        etype = str(err.get('type') or '')
+        msg = str(err.get('message') or etype or '未知错误')
+    else:
+        etype, msg = '', str(d)
+    if etype == 'authentication_error':
+        return LlmError('auth', 'Claude 鉴权失败，请检查 API Key')
+    if etype == 'permission_error':
+        return LlmError('auth', ('Claude 拒绝访问：' + msg)[:200])
+    if etype == 'not_found_error':
+        return LlmError('model', 'Claude 找不到这个模型，请在设置里换一个')
+    if etype == 'rate_limit_error':
+        return LlmError('quota', 'Claude 请求太频繁或额度用完，请稍后再试')
+    if etype == 'overloaded_error':
+        return LlmError('overloaded', f'Claude 出错：{msg}'[:200], retryable=True)
+    return LlmError('service', f'Claude 出错：{msg}'[:200])
 
 
 _http_local = threading.local()
@@ -420,10 +441,7 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
         return
 
     if name == 'claude':
-        import anthropic
-        from anthropic import DefaultHttpxClient
         system, rest = _split_system(messages)
-        px = _proxies(settings, name)
         claude_msgs = []
         for m in rest:
             split_at = m.get('_cache_split')
@@ -436,48 +454,55 @@ def stream(settings, name, messages, cancel=None, json_mode=False):
             else:
                 mc = _to_claude(m['content'])
             claude_msgs.append({'role': m['role'], 'content': mc})
-        kwargs = dict(model=model, max_tokens=32000, messages=claude_msgs)
+        body = {'model': model, 'max_tokens': 32000, 'messages': claude_msgs, 'stream': True}
         if system:
             if len(system) >= 1024:
-                kwargs['system'] = [{'type': 'text', 'text': system, 'cache_control': {'type': 'ephemeral'}}]
+                body['system'] = [{'type': 'text', 'text': system, 'cache_control': {'type': 'ephemeral'}}]
             else:
-                kwargs['system'] = system
+                body['system'] = system
+        headers = {
+            'x-api-key': p['key'],
+            'anthropic-version': '2023-06-01',
+            'content-type': 'application/json',
+        }
+        if model in ('claude-opus-5-5', 'claude-opus-5', 'claude-fable-5-1', 'claude-sonnet-5-5'):
+            body['fallbacks'] = 'default'
+            headers['anthropic-beta'] = 'server-side-fallback-2026-07-01'
+        usage = {}
+        stop_reason = None
         try:
-            with anthropic.Anthropic(api_key=p['key'], max_retries=2,
-                                     http_client=DefaultHttpxClient(proxy=px['https']) if px else None) as client:
-                if model in ('claude-opus-5-5', 'claude-opus-5', 'claude-fable-5-1', 'claude-sonnet-5-5'):
-                    ctx = client.beta.messages.stream(betas=['server-side-fallback-2026-07-01'], fallbacks='default', **kwargs)
-                else:
-                    ctx = client.messages.stream(**kwargs)
-                with ctx as s:
-                    for text in s.text_stream:
-                        if cancel is not None and cancel.is_set():
-                            return
-                        yield text
-                    final = s.get_final_message()
-                    u = getattr(final, 'usage', None)
-                    if u is not None:
-                        _record_usage(settings, name, {
-                            'input_tokens': getattr(u, 'input_tokens', 0) or 0,
-                            'output_tokens': getattr(u, 'output_tokens', 0) or 0,
-                            'cache_creation_input_tokens': getattr(u, 'cache_creation_input_tokens', 0) or 0,
-                            'cache_read_input_tokens': getattr(u, 'cache_read_input_tokens', 0) or 0,
-                        })
-                    if final.stop_reason == 'refusal':
-                        yield '\n\n（Claude 拒绝回答这个请求）'
-        except anthropic.AuthenticationError:
-            raise LlmError('auth', 'Claude 鉴权失败，请检查 API Key')
-        except anthropic.PermissionDeniedError as e:
-            raise LlmError('auth', 'Claude 拒绝访问：' + str(e.message)[:200])
-        except anthropic.NotFoundError:
-            raise LlmError('model', 'Claude 找不到这个模型，请在设置里换一个')
-        except anthropic.RateLimitError:
-            raise LlmError('quota', 'Claude 请求太频繁或额度用完，请稍后再试')
-        except anthropic.APIStatusError as e:
-            retry = e.status_code in (429, 500, 502, 503, 504, 529)
-            raise LlmError('overloaded' if retry else 'service', f'Claude 出错（{e.status_code}）：{str(e.message)[:200]}', retryable=retry)
-        except anthropic.APIConnectionError:
+            with _post_stream('https://api.anthropic.com/v1/messages', name, settings, cancel=cancel, json=body, headers=headers) as r:
+                for d in _sse_lines(r):
+                    if cancel is not None and cancel.is_set():
+                        return
+                    ev_type = d.get('type')
+                    if ev_type == 'message_start':
+                        u = (d.get('message') or {}).get('usage')
+                        if isinstance(u, dict):
+                            for k, v in u.items():
+                                if v is not None:
+                                    usage[k] = v
+                    elif ev_type == 'content_block_delta':
+                        delta = d.get('delta') or {}
+                        if delta.get('type') == 'text_delta' and delta.get('text'):
+                            yield delta['text']
+                    elif ev_type == 'message_delta':
+                        delta = d.get('delta') or {}
+                        if delta.get('stop_reason'):
+                            stop_reason = delta['stop_reason']
+                        u = d.get('usage')
+                        if isinstance(u, dict):
+                            for k, v in u.items():
+                                if v is not None:
+                                    usage[k] = v
+                    elif ev_type == 'error':
+                        raise _claude_sse_error(d)
+        except requests.RequestException:
             raise LlmError('network', '连接 Claude 失败，请检查网络和代理设置', retryable=True)
+        if usage:
+            _record_usage(settings, name, usage)
+        if stop_reason == 'refusal':
+            yield '\n\n（Claude 拒绝回答这个请求）'
         return
 
     if name == 'gemini':
@@ -560,10 +585,15 @@ def list_models(settings, name):
     px = _proxies(settings, name)
     try:
         if name == 'claude':
-            import anthropic
-            from anthropic import DefaultHttpxClient
-            with anthropic.Anthropic(api_key=p['key'], http_client=DefaultHttpxClient(proxy=px['https']) if px else None) as client:
-                return [{'id': m.id, 'name': m.display_name} for m in client.models.list(limit=100)]
+            r = requests.get(
+                'https://api.anthropic.com/v1/models',
+                params={'limit': 100},
+                headers={'x-api-key': p['key'], 'anthropic-version': '2023-06-01'},
+                timeout=30,
+                proxies=px,
+            )
+            _raise_for(r, name)
+            return [{'id': m['id'], 'name': m.get('display_name') or m['id']} for m in r.json().get('data', []) if m.get('id')]
         if name == 'gemini':
             seen = {}
             seen_tokens = set()
