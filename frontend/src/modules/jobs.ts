@@ -3,7 +3,7 @@ import { $, $$, esc, sleep } from '../core/dom';
 import { api } from '../core/api';
 import { hasRecentPush, onEvent } from '../core/events';
 import { fail, toast } from '../components/toast';
-import { showCtx } from '../components/contextMenu';
+import { hideCtx, showCtx } from '../components/contextMenu';
 import { renderTaskCenter } from '../components/taskCenter';
 
 export const BG_ACTIVE = new Set(['waiting', 'running']);
@@ -345,15 +345,15 @@ export function bgMenu(x: number, y: number): void {
     + (rows.some(b => !BG_ACTIVE.has(b.status)) ? '<button class="menu-item" data-bg-clear>清掉已经结束的记录</button>' : ''),
     m => {
       const rsm = $('[data-bg-resume]', m);
-      if (rsm) rsm.onclick = async () => { m.hidden = true; try { const r = await api('bg_resume', {}); applyBg(r.items, r.paused); pollBg(); } catch (e) { fail(e); } };
+      if (rsm) rsm.onclick = async () => { hideCtx(); try { const r = await api('bg_resume', {}); applyBg(r.items, r.paused); pollBg(); } catch (e) { fail(e); } };
       const pse = $('[data-bg-pause]', m);
-      if (pse) pse.onclick = async () => { m.hidden = true; try { const r = await api('bg_pause', {}); applyBg(r.items, r.paused); } catch (e) { fail(e); } };
-      $$('[data-bg-open]', m).forEach(el => (el as HTMLElement).onclick = () => { m.hidden = true; bridge?.openPath(el.dataset.bgOpen!); });
-      $$('[data-bg-stop]', m).forEach(el => (el as HTMLElement).onclick = async () => { m.hidden = true; try { const r = await api('bg_cancel', { id: el.dataset.bgStop }); applyBg(r.items, r.paused); } catch (e) { fail(e); } });
+      if (pse) pse.onclick = async () => { hideCtx(); try { const r = await api('bg_pause', {}); applyBg(r.items, r.paused); } catch (e) { fail(e); } };
+      $$('[data-bg-open]', m).forEach(el => (el as HTMLElement).onclick = () => { hideCtx(); bridge?.openPath(el.dataset.bgOpen!); });
+      $$('[data-bg-stop]', m).forEach(el => (el as HTMLElement).onclick = async () => { hideCtx(); try { const r = await api('bg_cancel', { id: el.dataset.bgStop }); applyBg(r.items, r.paused); } catch (e) { fail(e); } });
       const all = $('[data-bg-all]', m);
-      if (all) all.onclick = async () => { m.hidden = true; try { const r = await api('bg_cancel', {}); applyBg(r.items, r.paused); } catch (e) { fail(e); } };
+      if (all) all.onclick = async () => { hideCtx(); try { const r = await api('bg_cancel', {}); applyBg(r.items, r.paused); } catch (e) { fail(e); } };
       const c = $('[data-bg-clear]', m);
-      if (c) c.onclick = async () => { m.hidden = true; try { const r = await api('bg_clear'); applyBg(r.items, r.paused); } catch (e) { fail(e); } };
+      if (c) c.onclick = async () => { hideCtx(); try { const r = await api('bg_clear'); applyBg(r.items, r.paused); } catch (e) { fail(e); } };
     }
   );
 }

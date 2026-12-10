@@ -2389,7 +2389,7 @@
     ],
     FORBID_TAGS: ["script", "iframe", "object", "embed", "style"],
     FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus", "onblur"],
-    ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|file):|data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml);|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i,
+    ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|file):|data:image\/(?:png|jpe?g|gif|webp|bmp);|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i,
     ALLOW_DATA_ATTR: true
   };
   function sanitizeHtml(html3) {
@@ -2413,12 +2413,12 @@
     if (!d || !d.ok) throw new Error(d && d.error || "出错了");
     return d;
   }
-  function api(name, body = {}) {
+  async function api(name, body = {}) {
     const fn = window.api;
     if (typeof fn === "function" && fn !== api && fn !== rawApi) {
-      return Promise.resolve(fn(name, body));
+      return await fn(name, body);
     }
-    return rawApi(name, body);
+    return await rawApi(name, body);
   }
   function bridgeReady() {
     const w = window;
@@ -2449,7 +2449,17 @@
     }
     const dlgs = document.querySelectorAll("dialog[open]");
     const target = dlgs.length ? dlgs[dlgs.length - 1] : document.body;
-    if (m.parentElement !== target) target.appendChild(m);
+    if (m.parentElement !== target) {
+      target.appendChild(m);
+      if (target instanceof HTMLDialogElement) {
+        target.addEventListener("close", () => {
+          if (m.parentElement === target) {
+            hideCtx();
+            document.body.appendChild(m);
+          }
+        }, { once: true });
+      }
+    }
   }
   function hideCtx() {
     const m = $("#ctxMenu");
@@ -5098,7 +5108,14 @@ ${text2}</tr>
       }
     }
     const hostParent = topDialogHost();
-    if (el.parentElement !== hostParent) hostParent.appendChild(el);
+    if (el.parentElement !== hostParent) {
+      hostParent.appendChild(el);
+      if (hostParent instanceof HTMLDialogElement) {
+        hostParent.addEventListener("close", () => {
+          if (el.parentElement === hostParent) document.body.appendChild(el);
+        }, { once: true });
+      }
+    }
   }
   function hideTopLayer(el) {
     const anyEl = el;
@@ -6279,7 +6296,7 @@ ${text2}</tr>
       (m) => {
         const rsm = $("[data-bg-resume]", m);
         if (rsm) rsm.onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           try {
             const r = await api("bg_resume", {});
             applyBg(r.items, r.paused);
@@ -6290,7 +6307,7 @@ ${text2}</tr>
         };
         const pse = $("[data-bg-pause]", m);
         if (pse) pse.onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           try {
             const r = await api("bg_pause", {});
             applyBg(r.items, r.paused);
@@ -6299,11 +6316,11 @@ ${text2}</tr>
           }
         };
         $$("[data-bg-open]", m).forEach((el) => el.onclick = () => {
-          m.hidden = true;
+          hideCtx();
           bridge?.openPath(el.dataset.bgOpen);
         });
         $$("[data-bg-stop]", m).forEach((el) => el.onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           try {
             const r = await api("bg_cancel", { id: el.dataset.bgStop });
             applyBg(r.items, r.paused);
@@ -6313,7 +6330,7 @@ ${text2}</tr>
         });
         const all = $("[data-bg-all]", m);
         if (all) all.onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           try {
             const r = await api("bg_cancel", {});
             applyBg(r.items, r.paused);
@@ -6323,7 +6340,7 @@ ${text2}</tr>
         };
         const c = $("[data-bg-clear]", m);
         if (c) c.onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           try {
             const r = await api("bg_clear");
             applyBg(r.items, r.paused);
@@ -7977,7 +7994,7 @@ ${text2}</tr>
     function rateMenu(r) {
       showCtx(r.left, r.bottom + 4, RATES.map((x) => menuItem(x + "×", x === rate(), `data-rate="${x}"`)).join(""), (m) => {
         $$("[data-rate]", m).forEach((el) => el.onclick = () => {
-          m.hidden = true;
+          hideCtx();
           setRate(+el.dataset.rate);
         });
       });
@@ -8005,19 +8022,19 @@ ${text2}</tr>
       }
       showCtx(r.left, r.bottom + 4, html3, (m) => {
         $$("[data-eng]", m).forEach((el) => el.onclick = () => {
-          m.hidden = true;
+          hideCtx();
           change({ tts_engine: el.dataset.eng });
         });
         $$("[data-voice]", m).forEach((el) => el.onclick = () => {
-          m.hidden = true;
+          hideCtx();
           change({ tts_voice: el.dataset.voice });
         });
         $$("[data-voice-en]", m).forEach((el) => el.onclick = () => {
-          m.hidden = true;
+          hideCtx();
           change({ tts_voice_en: el.dataset.voiceEn });
         });
         $$("[data-sys]", m).forEach((el) => el.onclick = () => {
-          m.hidden = true;
+          hideCtx();
           change({ tts_sys_voice: el.dataset.sys });
         });
       });
@@ -8030,11 +8047,11 @@ ${text2}</tr>
         menuItem("从头朗读", false, 'data-from="start"') + menuItem("从当前屏幕开始朗读", false, 'data-from="here"') + '<div class="menu-label">高亮颜色</div>' + Object.entries(HL).map(([k, v]) => menuItem(v[0], k === cur, `data-hl="${k}"`)).join(""),
         (m) => {
           $$("[data-from]", m).forEach((el) => el.onclick = () => {
-            m.hidden = true;
+            hideCtx();
             start(el.dataset.from, s && s.src || source());
           });
           $$("[data-hl]", m).forEach((el) => el.onclick = () => {
-            m.hidden = true;
+            hideCtx();
             S.settings.tts_hl = el.dataset.hl;
             savePrefs();
             highlight();
@@ -9023,6 +9040,7 @@ ${text2}</tr>
     S.redo.push(makeSnapshot());
     if (S.redo.length > MAX_UNDO) S.redo.shift();
     applyCueSnapshot(S.undo.pop());
+    S.undoTarget = "cues";
     syncUndoButtons();
     keepCueInPlace(first ? +(first.dataset.i || -1) : -1, renderCues);
     markDirty();
@@ -9037,6 +9055,7 @@ ${text2}</tr>
     S.undo.push(makeSnapshot());
     if (S.undo.length > MAX_UNDO) S.undo.shift();
     applyCueSnapshot(S.redo.pop());
+    S.undoTarget = "cues";
     syncUndoButtons();
     keepCueInPlace(first ? +(first.dataset.i || -1) : -1, renderCues);
     markDirty();
@@ -9875,10 +9894,12 @@ ${text2}</tr>
     pruneLibSelection();
     if (S.libError && !S.lib.length) {
       body.innerHTML = `<div class="lib-empty">媒体库暂时读不出来：<br>${esc(S.libError)}<br>点上面的「刷新」重试。</div>`;
+      syncBatchBar();
       return;
     }
     if (!S.lib.length) {
       body.innerHTML = '<div class="lib-empty">还没有添加文件。<br>点上面的 <b>＋文件夹</b> 一次加入整个文件夹（含子文件夹）里的视频、音频和文档，以后点哪个看哪个。</div>';
+      syncBatchBar();
       return;
     }
     const scroll = body.scrollTop;
@@ -9999,20 +10020,20 @@ ${text2}</tr>
     <button class="menu-item" data-a="distill">用这个文件夹的课蒸馏一位老师…</button>
     ${n.top ? '<button class="menu-item danger" data-a="remove">从媒体库移除（不删除文件）</button>' : ""}`, (m) => {
       $("[data-a=distill]", m).onclick = () => {
-        m.hidden = true;
+        hideCtx();
         bridge5?.switchView("mentor");
         bridge5?.openDistill({ folder: n.path, name: n.name });
       };
       $("[data-a=teacher]", m).onchange = async (e) => {
         n.teacher = e.target.value;
-        m.hidden = true;
+        hideCtx();
         await api("library_set", { path: n.path, teacher: n.teacher });
         renderLibrary();
         toast(n.teacher ? "已设置：这个文件夹和它下面没单独绑定的文件夹，里面的课都用这位老师的术语表" : n.top ? "已取消绑定" : "已取消绑定，沿用上一层文件夹的设置");
       };
       $("[data-a=asr]", m).onchange = async (e) => {
         const v = e.target.value;
-        m.hidden = true;
+        hideCtx();
         try {
           await loadLibrary((await api("library_set", { path: n.path, asr: v, refresh: true })).groups);
         } catch (err) {
@@ -10023,11 +10044,11 @@ ${text2}</tr>
         toast(v ? `「${n.name}」里的中文课以后用${v === "doubao" ? "豆包语音" : "本机识别"}生成字幕` : `「${n.name}」恢复成默认识别方式`, { ms: 6e3 });
       };
       $("[data-a=bgall]", m).onclick = () => {
-        m.hidden = true;
+        hideCtx();
         openFolderBg(n);
       };
       $("[data-a=nosum]", m).onclick = async () => {
-        m.hidden = true;
+        hideCtx();
         const off = !n.no_summary;
         try {
           await loadLibrary((await api("library_set", { path: n.path, no_summary: off, refresh: true })).groups);
@@ -10039,21 +10060,21 @@ ${text2}</tr>
         toast(off ? `「${n.name}」里的课以后不写课程重点` : `「${n.name}」里的课以后照常写课程重点`, { ms: 6e3 });
       };
       $("[data-a=rename]", m).onclick = () => {
-        m.hidden = true;
+        hideCtx();
         renameNode(n);
       };
       $("[data-a=rescan]", m).onclick = () => {
-        m.hidden = true;
+        hideCtx();
         loadLibrary();
       };
       $("[data-a=reveal]", m).onclick = () => {
-        m.hidden = true;
+        hideCtx();
         api("reveal", { target: n.path });
       };
       const rm = $("[data-a=remove]", m);
       if (rm) {
         rm.onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           if (await showConfirm(`从媒体库移除「${n.name}」？
 不会删除电脑上的文件。`, { okText: "移除", danger: true })) {
             loadLibrary((await api("library_remove", { kind: "folder", path: n.path })).groups);
@@ -10071,13 +10092,13 @@ ${text2}</tr>
     <button class="menu-item" data-a="reveal">在资源管理器中显示</button>
     ${n.top ? '<button class="menu-item danger" data-a="remove">从媒体库移除（不删除文件）</button>' : ""}`, (m) => {
       $("[data-a=open]", m).onclick = () => {
-        m.hidden = true;
+        hideCtx();
         bridge5?.openPath(path);
       };
       const bg = $("[data-a=bg]", m);
       if (bg) {
         bg.onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           if (S.path && S.path.toLowerCase() === path.toLowerCase()) await bridge5?.flushSave();
           try {
             await bgAdd({ path });
@@ -10088,17 +10109,17 @@ ${text2}</tr>
         };
       }
       $("[data-a=rename]", m).onclick = () => {
-        m.hidden = true;
+        hideCtx();
         renameNode(n);
       };
       $("[data-a=reveal]", m).onclick = () => {
-        m.hidden = true;
+        hideCtx();
         api("reveal", { target: path });
       };
       const rm = $("[data-a=remove]", m);
       if (rm) {
         rm.onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           loadLibrary((await api("library_remove", { kind: "file", path })).groups);
         };
       }
@@ -10591,7 +10612,7 @@ ${text2}</tr>
       $("[data-a=w]", m).oninput = (e) => pick(+e.target.value);
       $$("[data-p]", m).forEach((b) => b.onclick = () => pick(+(b.dataset.p || 0)));
       $("[data-a=all]", m).onclick = () => {
-        m.hidden = true;
+        hideCtx();
         all(now);
         markDirty();
         toast(now ? `这节课的图都改成 ${now} 像素宽了` : "这节课的图都恢复成原来的大小了");
@@ -11257,7 +11278,7 @@ ${text2}</tr>
       markDirty();
     } else ta.dispatchEvent(new Event("input", { bubbles: true }));
   }
-  function openSumEditor(block2, isNew = false, split = false, init2, caret) {
+  function openSumEditor(block2, isNew = false, split = false, init2, caret, hasNewUndo = false) {
     const box = $("#summaryBox");
     const boxTop = box.scrollTop;
     const spec = (block2.dataset.l || "").split("-").map(Number);
@@ -11323,7 +11344,7 @@ ${text2}</tr>
       renderSummary(true);
       box.scrollTop = prevTop;
       const again = $(`[data-l^="${a}-"]`, box);
-      if (again) openSumEditor(again, isNew, false, text2, pos2);
+      if (again) openSumEditor(again, isNew, false, text2, pos2, hasNewUndo);
     };
     const finish = (doSave, nextLine = false) => {
       if (closed) return;
@@ -11337,7 +11358,7 @@ ${text2}</tr>
         if (isNew) {
           cur.splice(a, b - a + 1);
           S.doc.summary = sumTidy(cur);
-          if ((S.sumUndo || []).length) S.sumUndo.pop();
+          if (hasNewUndo && (S.sumUndo || []).length) S.sumUndo.pop();
           renderSummary(true);
         } else {
           keepSumViewport(box, () => renderSummary(true), [a, b]);
@@ -11371,10 +11392,13 @@ ${text2}</tr>
       const outputKind = rep.length && HEAD_RE.test(rep[0]) ? "head" : kind;
       const changed = rep.join("\n") !== raw;
       if (isNew || changed) {
-        if (!isNew) pushSumUndo();
+        if (!hasNewUndo) pushSumUndo();
         cur.splice(a, b - a + 1, ...rep);
       }
       if (nextLine && rep.length) {
+        const cleanSummary = sumTidy(cur);
+        S.doc.summary = cleanSummary;
+        pushSumUndo();
         let at = a + rep.length;
         let ins;
         let nl;
@@ -11405,7 +11429,15 @@ ${text2}</tr>
         renderSummary(true);
         box.scrollTop = prevTop;
         const nextEl = $(`[data-l^="${nl}-"]`, box);
-        if (nextEl) openSumEditor(nextEl, true, false);
+        if (nextEl) {
+          openSumEditor(nextEl, true, false, void 0, void 0, true);
+        } else {
+          S.doc.summary = cleanSummary;
+          if ((S.sumUndo || []).length) S.sumUndo.pop();
+          if (isNew || changed) markDirty();
+          keepSumViewport(box, () => renderSummary(true), [a, b]);
+          bridge6?.ttsResumeSummaryEdit?.();
+        }
         return;
       }
       if (isNew || changed) {
@@ -12253,6 +12285,8 @@ ${text2}</tr>
     } finally {
       live.destroy();
       if (abort && S.chatAbort === abort) S.chatAbort = null;
+      const btnSum = $("#btnSummary");
+      if (btnSum) btnSum.textContent = S.doc && (S.doc.summary || "").trim() ? "重新生成" : "生成课程重点";
     }
     if (res.status === "detached") return false;
     bridge7?.renderDoc();
@@ -14260,19 +14294,19 @@ ${q.text || "（这一处没有字幕）"}
       <button class="menu-item" data-a="round">新建圆桌讨论（几位老师一起讨论）…</button>
       <button class="menu-item" data-a="topic">新建主题蒸馏（比较几位老师）…</button>`, (m) => {
         $("[data-a=distill]", m).onclick = () => {
-          m.hidden = true;
+          hideCtx();
           openDistill({});
         };
         $("[data-a=import]", m).onclick = () => {
-          m.hidden = true;
+          hideCtx();
           importMentor();
         };
         $("[data-a=round]", m).onclick = () => {
-          m.hidden = true;
+          hideCtx();
           bridge9?.openMulti("round");
         };
         $("[data-a=topic]", m).onclick = () => {
-          m.hidden = true;
+          hideCtx();
           bridge9?.openMulti("topic");
         };
       });
@@ -14296,7 +14330,7 @@ ${q.text || "（这一处没有字幕）"}
       if (c) {
         showCtx(e.clientX, e.clientY, '<button class="menu-item" data-a="rename">改名…</button><button class="menu-item danger" data-a="del">删除这个对话</button>', (m) => {
           $("[data-a=rename]", m).onclick = async () => {
-            m.hidden = true;
+            hideCtx();
             const now = (M.list.find((x) => x.id === c.dataset.mid)?.chats.find((x) => x.id === c.dataset.cid) || {}).title || "";
             const name2 = (await showPrompt("对话改名：", now, { title: "对话改名" }) || "").trim();
             if (!name2) return;
@@ -14312,7 +14346,7 @@ ${q.text || "（这一处没有字幕）"}
             }
           };
           $("[data-a=del]", m).onclick = async () => {
-            m.hidden = true;
+            hideCtx();
             if (!await showConfirm("删除这个对话？删除后找不回来。", { okText: "删除", danger: true })) return;
             try {
               await api("mentor_chat_delete", { id: c.dataset.mid, cid: c.dataset.cid });
@@ -14338,12 +14372,12 @@ ${q.text || "（这一处没有字幕）"}
       <button class="menu-item danger" data-a="remove">从老师工作台移除</button>`, (m) => {
         const up = $("[data-a=up]", m);
         if (up) up.onclick = () => {
-          m.hidden = true;
+          hideCtx();
           if (me.distill_done) openDistill({ mid: t.dataset.mid });
           else startDistill(t.dataset.mid);
         };
         $("[data-a=rescan]", m).onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           try {
             const r = await api("mentor_refresh", { id: t.dataset.mid });
             if (M.cur && M.cur.mentor.id === t.dataset.mid) M.cur = r;
@@ -14355,11 +14389,11 @@ ${q.text || "（这一处没有字幕）"}
           }
         };
         $("[data-a=reveal]", m).onclick = () => {
-          m.hidden = true;
+          hideCtx();
           if (me) api("reveal", { target: me.folder });
         };
         $("[data-a=clear]", m).onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           if (!await showConfirm(`清空和「${name}」的全部对话？`, { okText: "清空", danger: true })) return;
           try {
             await api("mentor_chat_delete", { id: t.dataset.mid, all: true });
@@ -14374,7 +14408,7 @@ ${q.text || "（这一处没有字幕）"}
           }
         };
         $("[data-a=remove]", m).onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           if (!await showConfirm(`从老师工作台移除「${name}」？Obsidian 里的数据不会删。`, { okText: "移除", danger: true })) return;
           try {
             await api("mentor_remove", { id: t.dataset.mid });
@@ -14889,7 +14923,7 @@ ${q.text || "（这一处没有字幕）"}
       if (r) {
         showCtx(e.clientX, e.clientY, '<button class="menu-item" data-a="rename">改名…</button><button class="menu-item danger" data-a="del">删除这个圆桌讨论</button>', (m) => {
           $("[data-a=rename]", m).onclick = async () => {
-            m.hidden = true;
+            hideCtx();
             const now = (R.rounds.find((x) => x.id === r.dataset.rid) || {}).title || "";
             const name = (await showPrompt("圆桌讨论改名：", now, { title: "圆桌讨论改名" }) || "").trim();
             if (!name) return;
@@ -14905,7 +14939,7 @@ ${q.text || "（这一处没有字幕）"}
             }
           };
           $("[data-a=del]", m).onclick = async () => {
-            m.hidden = true;
+            hideCtx();
             if (!await showConfirm("删除这个圆桌讨论？删除后找不回来。", { okText: "删除", danger: true })) return;
             try {
               await api("round_delete", { cid: r.dataset.rid });
@@ -14923,16 +14957,16 @@ ${q.text || "（这一处没有字幕）"}
       ${tp.file ? '<button class="menu-item" data-a="reveal">在资源管理器中显示文件</button>' : ""}
       <button class="menu-item danger" data-a="del">删除记录（不删 Obsidian 里的文件）</button>`, (m) => {
         $("[data-a=redo]", m).onclick = () => {
-          m.hidden = true;
+          hideCtx();
           redoTopic(tp);
         };
         const rv = $("[data-a=reveal]", m);
         if (rv) rv.onclick = () => {
-          m.hidden = true;
+          hideCtx();
           api("reveal", { target: tp.file });
         };
         $("[data-a=del]", m).onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           if (!await showConfirm(`删除「${tp.topic}」这条主题蒸馏的记录？Obsidian 里写好的文件不动。`, { okText: "删除", danger: true })) return;
           try {
             await api("topic_delete", { id: tp.id });
@@ -14952,7 +14986,7 @@ ${q.text || "（这一处没有字幕）"}
       const rc = e.currentTarget.getBoundingClientRect();
       showCtx(rc.left, rc.bottom + 4, '<div class="menu-label">存进「02、主题蒸馏资料」的哪个主题文件夹</div>' + R.folders.map((f) => `<button class="menu-item" data-f="${esc(f)}">${esc(f)}${c.saved && c.saved.folder === f ? "（更新）" : ""}</button>`).join(""), (m) => {
         $$("[data-f]", m).forEach((b) => b.onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           try {
             const r = await api("round_save", { cid: c.id, folder: b.dataset.f });
             R.round = r.chat;

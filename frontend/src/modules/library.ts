@@ -2,7 +2,7 @@ import { S, SUMMARY_STALE_AT } from '../core/state';
 import { $, $$, esc, fmt } from '../core/dom';
 import { api } from '../core/api';
 import { showConfirm, showPrompt } from '../components/modal';
-import { showCtx } from '../components/contextMenu';
+import { hideCtx, showCtx } from '../components/contextMenu';
 import { fail, toast } from '../components/toast';
 import { applyAreaText, savePrefs } from './theme';
 import { bgAdd, bgOf, bgTag, applyBg, pollBg } from './jobs';
@@ -229,10 +229,12 @@ export function renderLibrary(): void {
   pruneLibSelection();
   if (S.libError && !S.lib.length) {
     body.innerHTML = `<div class="lib-empty">媒体库暂时读不出来：<br>${esc(S.libError)}<br>点上面的「刷新」重试。</div>`;
+    syncBatchBar();
     return;
   }
   if (!S.lib.length) {
     body.innerHTML = '<div class="lib-empty">还没有添加文件。<br>点上面的 <b>＋文件夹</b> 一次加入整个文件夹（含子文件夹）里的视频、音频和文档，以后点哪个看哪个。</div>';
+    syncBatchBar();
     return;
   }
   const scroll = body.scrollTop;
@@ -365,36 +367,36 @@ export function folderMenu(path: string, x: number, y: number): void {
     <button class="menu-item" data-a="reveal">在资源管理器中打开</button>
     <button class="menu-item" data-a="distill">用这个文件夹的课蒸馏一位老师…</button>
     ${n.top ? '<button class="menu-item danger" data-a="remove">从媒体库移除（不删除文件）</button>' : ''}`, m => {
-    $('[data-a=distill]', m)!.onclick = () => { m.hidden = true; bridge?.switchView('mentor'); bridge?.openDistill({ folder: n.path, name: n.name }); };
+    $('[data-a=distill]', m)!.onclick = () => { hideCtx(); bridge?.switchView('mentor'); bridge?.openDistill({ folder: n.path, name: n.name }); };
     $<HTMLSelectElement>('[data-a=teacher]', m)!.onchange = async e => {
       n.teacher = (e.target as HTMLSelectElement).value;
-      m.hidden = true;
+      hideCtx();
       await api('library_set', { path: n.path, teacher: n.teacher });
       renderLibrary();
       toast(n.teacher ? '已设置：这个文件夹和它下面没单独绑定的文件夹，里面的课都用这位老师的术语表' : (n.top ? '已取消绑定' : '已取消绑定，沿用上一层文件夹的设置'));
     };
     $<HTMLSelectElement>('[data-a=asr]', m)!.onchange = async e => {
       const v = (e.target as HTMLSelectElement).value;
-      m.hidden = true;
+      hideCtx();
       try { await loadLibrary((await api('library_set', { path: n.path, asr: v, refresh: true })).groups); } catch (err) { fail(err); return; }
       if (S.path && insideDir(S.path, n.path)) S.folderAsr = libAsr(S.path);
       toast(v ? `「${n.name}」里的中文课以后用${v === 'doubao' ? '豆包语音' : '本机识别'}生成字幕` : `「${n.name}」恢复成默认识别方式`, { ms: 6000 });
     };
-    $('[data-a=bgall]', m)!.onclick = () => { m.hidden = true; openFolderBg(n); };
+    $('[data-a=bgall]', m)!.onclick = () => { hideCtx(); openFolderBg(n); };
     $('[data-a=nosum]', m)!.onclick = async () => {
-      m.hidden = true;
+      hideCtx();
       const off = !n.no_summary;
       try { await loadLibrary((await api('library_set', { path: n.path, no_summary: off, refresh: true })).groups); } catch (e) { fail(e); return; }
       if (S.path && insideDir(S.path, n.path)) S.noSummary = libNoSummary(S.path);
       toast(off ? `「${n.name}」里的课以后不写课程重点` : `「${n.name}」里的课以后照常写课程重点`, { ms: 6000 });
     };
-    $('[data-a=rename]', m)!.onclick = () => { m.hidden = true; renameNode(n); };
-    $('[data-a=rescan]', m)!.onclick = () => { m.hidden = true; loadLibrary(); };
-    $('[data-a=reveal]', m)!.onclick = () => { m.hidden = true; api('reveal', { target: n.path }); };
+    $('[data-a=rename]', m)!.onclick = () => { hideCtx(); renameNode(n); };
+    $('[data-a=rescan]', m)!.onclick = () => { hideCtx(); loadLibrary(); };
+    $('[data-a=reveal]', m)!.onclick = () => { hideCtx(); api('reveal', { target: n.path }); };
     const rm = $('[data-a=remove]', m);
     if (rm) {
       rm.onclick = async () => {
-        m.hidden = true;
+        hideCtx();
         if (await showConfirm(`从媒体库移除「${n.name}」？\n不会删除电脑上的文件。`, { okText: '移除', danger: true })) {
           loadLibrary((await api('library_remove', { kind: 'folder', path: n.path })).groups);
         }
@@ -411,11 +413,11 @@ export function itemMenu(path: string, x: number, y: number): void {
     <button class="menu-item" data-a="rename">重命名…</button>
     <button class="menu-item" data-a="reveal">在资源管理器中显示</button>
     ${n.top ? '<button class="menu-item danger" data-a="remove">从媒体库移除（不删除文件）</button>' : ''}`, m => {
-    $('[data-a=open]', m)!.onclick = () => { m.hidden = true; bridge?.openPath(path); };
+    $('[data-a=open]', m)!.onclick = () => { hideCtx(); bridge?.openPath(path); };
     const bg = $('[data-a=bg]', m);
     if (bg) {
       bg.onclick = async () => {
-        m.hidden = true;
+        hideCtx();
         if (S.path && S.path.toLowerCase() === path.toLowerCase()) await bridge?.flushSave();
         try {
           await bgAdd({ path });
@@ -423,12 +425,12 @@ export function itemMenu(path: string, x: number, y: number): void {
         } catch (e) { fail(e); }
       };
     }
-    $('[data-a=rename]', m)!.onclick = () => { m.hidden = true; renameNode(n); };
-    $('[data-a=reveal]', m)!.onclick = () => { m.hidden = true; api('reveal', { target: path }); };
+    $('[data-a=rename]', m)!.onclick = () => { hideCtx(); renameNode(n); };
+    $('[data-a=reveal]', m)!.onclick = () => { hideCtx(); api('reveal', { target: path }); };
     const rm = $('[data-a=remove]', m);
     if (rm) {
       rm.onclick = async () => {
-        m.hidden = true;
+        hideCtx();
         loadLibrary((await api('library_remove', { kind: 'file', path })).groups);
       };
     }

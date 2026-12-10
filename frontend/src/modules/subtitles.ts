@@ -319,6 +319,7 @@ export function undo(): boolean {
   S.redo.push(makeSnapshot());
   if (S.redo.length > MAX_UNDO) S.redo.shift();
   applyCueSnapshot(S.undo.pop());
+  S.undoTarget = 'cues';
   syncUndoButtons();
   keepCueInPlace(first ? +(first.dataset.i || -1) : -1, renderCues);
   markDirty();
@@ -334,6 +335,7 @@ export function redo(): boolean {
   S.undo.push(makeSnapshot());
   if (S.undo.length > MAX_UNDO) S.undo.shift();
   applyCueSnapshot(S.redo.pop());
+  S.undoTarget = 'cues';
   syncUndoButtons();
   keepCueInPlace(first ? +(first.dataset.i || -1) : -1, renderCues);
   markDirty();

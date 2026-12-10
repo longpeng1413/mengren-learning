@@ -290,6 +290,8 @@ export async function doSummary(): Promise<boolean> {
   } catch (e) { fail(e); return false; } finally {
     live.destroy();
     if (abort && S.chatAbort === abort) S.chatAbort = null;
+    const btnSum = $('#btnSummary');
+    if (btnSum) btnSum.textContent = S.doc && (S.doc.summary || '').trim() ? '重新生成' : '生成课程重点';
   }
   if (res.status === 'detached') return false;
   bridge?.renderDoc();

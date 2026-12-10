@@ -14,7 +14,17 @@ function mountMenuTopLayer(m: HTMLElement): void {
   }
   const dlgs = document.querySelectorAll<HTMLDialogElement>('dialog[open]');
   const target = dlgs.length ? dlgs[dlgs.length - 1] : document.body;
-  if (m.parentElement !== target) target.appendChild(m);
+  if (m.parentElement !== target) {
+    target.appendChild(m);
+    if (target instanceof HTMLDialogElement) {
+      target.addEventListener('close', () => {
+        if (m.parentElement === target) {
+          hideCtx();
+          document.body.appendChild(m);
+        }
+      }, { once: true });
+    }
+  }
 }
 
 export function hideCtx(): void {

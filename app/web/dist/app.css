@@ -2147,6 +2147,9 @@ select {
   background: transparent;
   overflow: visible;
 }
+.toasts[popover]:not(:popover-open) {
+  display: none;
+}
 .ctx-menu[popover] {
   margin: 0;
   inset: auto;

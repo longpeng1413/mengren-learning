@@ -25,7 +25,14 @@ function showTopLayer(el: HTMLElement): void {
     }
   }
   const hostParent = topDialogHost();
-  if (el.parentElement !== hostParent) hostParent.appendChild(el);
+  if (el.parentElement !== hostParent) {
+    hostParent.appendChild(el);
+    if (hostParent instanceof HTMLDialogElement) {
+      hostParent.addEventListener('close', () => {
+        if (el.parentElement === hostParent) document.body.appendChild(el);
+      }, { once: true });
+    }
+  }
 }
 
 function hideTopLayer(el: HTMLElement): void {

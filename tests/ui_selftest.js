@@ -2138,15 +2138,25 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       gemInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
       await wait(30);
       const closedOnTab = !document.querySelector('.cb-dropdown');
-      // 模态框内弹出 Toast 可见且不被 <dialog> 遮挡
+      // 模态框内弹出 Toast 可见且不被 <dialog> 遮挡，且 #tImport 写入内容、#accentCustom 更新 CSS 变量
       const origCheckUpdApi = window.api;
       window.api = async (n, b) => n === 'pick_text' ? { name: '导入测试.txt', text: '导入术语内容' } : origCheckUpdApi(n, b);
       $('#tImport').click();
+      const tImported = await until(() => $('#tNotes').value === '导入术语内容', 2000);
       await until(() => ($('#toasts')?.querySelectorAll('.toast').length || 0) > 0, 2000);
       window.api = origCheckUpdApi;
       const toastRect = $('#toasts')?.querySelector('.toast')?.getBoundingClientRect();
       const toastTopLayerOk = !!toastRect && toastRect.width > 0 && toastRect.height > 0
         && ($('#toasts').matches(':popover-open') || $('#dlgSettings').contains($('#toasts')));
+      const accentInp = $('#accentCustom');
+      const prevAccent = accentInp?.value || S.settings.accent;
+      let accentCssOk = false;
+      if (accentInp) {
+        accentInp.value = '#12ab34';
+        accentInp.dispatchEvent(new Event('input', { bubbles: true }));
+        accentCssOk = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim().toLowerCase() === '#12ab34';
+        accentInp.value = prevAccent;
+      }
       gemInput.value = 'my-custom-gemini-4-test';
       gemInput.dispatchEvent(new Event('input', { bubbles: true }));
       gemInput.dispatchEvent(new Event('change', { bubbles: true }));
@@ -2157,30 +2167,49 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       // 恢复测试前 ai_tasks
       await api('settings', { settings: { ai_tasks: savedSnap } });
       S.settings.ai_tasks = savedSnap;
-      ok('可搜索模型 Combobox 与模态框 Top Layer：滚屏/Tab 关闭、Toast 置顶可见、#tImport/#accentCustom 就绪',
-        allOptsCount > 1 && filteredOpts.some(v => v.includes('neon')) && closedOnScroll && closedOnTab && customKept && hasTImport && hasAccentCustom && toastTopLayerOk,
-        { allOptsCount, filteredOpts, closedOnScroll, closedOnTab, customKept, hasTImport, hasAccentCustom, toastTopLayerOk });
+      ok('可搜索模型 Combobox 与模态框 Top Layer：滚屏/Tab 关闭、Toast 置顶可见、#tImport/#accentCustom 生效',
+        allOptsCount > 1 && filteredOpts.some(v => v.includes('neon')) && closedOnScroll && closedOnTab && customKept && hasTImport && tImported && hasAccentCustom && accentCssOk && toastTopLayerOk,
+        { allOptsCount, filteredOpts, closedOnScroll, closedOnTab, customKept, hasTImport, tImported, hasAccentCustom, accentCssOk, toastTopLayerOk });
 
-      // 1.5 DOMPurify file: 协议、liveView 流式增量渲染、圆桌流式渲染、生成字幕弹窗 #trCorrect
+      // 1.5 DOMPurify file:/svg+xml 防护、liveView 宿主复用、圆桌流式渲染、课程重点新增取消不误删撤销栈、#trCorrect
       {
         const probe = document.createElement('div');
-        window.safeSetHtml(probe, '<img src="file:///C:/test.png" onerror="alert(1)"><a href="javascript:alert(2)">x</a>');
-        const imgSrc = probe.querySelector('img')?.getAttribute('src') || '';
-        const hasOnError = probe.querySelector('img')?.hasAttribute('onerror') || false;
-        const linkHref = probe.querySelector('a')?.getAttribute('href') || '';
-        ok('DOMPurify(safeSetHtml)：放行 file:/// 图片 src 且剥离 onerror/javascript:', imgSrc.startsWith('file:///C:/test.png') && !hasOnError && !linkHref.includes('javascript:'), { imgSrc, hasOnError, linkHref });
+        window.safeSetHtml(
+          probe,
+          '<img class="file-img" src="file:///C:/test.png" onerror="alert(1)">'
+          + '<img class="png-img" src="data:image/png;base64,iVBORw0KGgo=">'
+          + '<img class="svg-img" src="data:image/svg+xml;base64,PHN2Zz4=">'
+          + '<a class="js-a" href="javascript:alert(2)">x</a>'
+          + '<a class="svg-a" href="data:image/svg+xml;base64,PHN2Zz4=">y</a>'
+        );
+        const imgSrc = probe.querySelector('img.file-img')?.getAttribute('src') || '';
+        const pngSrc = probe.querySelector('img.png-img')?.getAttribute('src') || '';
+        const svgImgSrc = probe.querySelector('img.svg-img')?.getAttribute('src') || '';
+        const hasOnError = probe.querySelector('img.file-img')?.hasAttribute('onerror') || false;
+        const linkHref = probe.querySelector('a.js-a')?.getAttribute('href') || '';
+        const svgHref = probe.querySelector('a.svg-a')?.getAttribute('href') || '';
+        ok('DOMPurify(safeSetHtml)：放行 file:/// 与 png dataURI，剥离 onerror / javascript: / data:image/svg+xml',
+          imgSrc.startsWith('file:///C:/test.png') && pngSrc.startsWith('data:image/png;') && !svgImgSrc && !hasOnError && !linkHref.includes('javascript:') && !svgHref,
+          { imgSrc, pngSrc, svgImgSrc, hasOnError, linkHref, svgHref });
 
         const sumHtmlKeep = $('#summaryBox').innerHTML;
         const lv = liveView();
-        lv.onItems(['## 流式小节\n\n第一行内容']);
-        await wait(60);
+        lv.onItems(['## 流式小节\n\n第一行内容\n\n']);
+        await wait(40);
+        const settledHost1 = $('#summaryBox .stream-settled');
+        lv.onItems(['第二段增量内容']);
+        await wait(40);
+        const settledHost2 = $('#summaryBox .stream-settled');
         lv.finish();
-        const streamRendered = $('#summaryBox').textContent.includes('流式小节') && $('#summaryBox').textContent.includes('第一行内容');
+        const streamRendered = !!settledHost1 && settledHost1 === settledHost2
+          && $('#summaryBox').textContent.includes('流式小节')
+          && $('#summaryBox').textContent.includes('第一行内容')
+          && $('#summaryBox').textContent.includes('第二段增量内容');
         lv.destroy();
         $('#summaryBox').innerHTML = sumHtmlKeep;
-        ok('liveView() 流式增量渲染不销毁宿主且 destroy() 正常清理', streamRendered, streamRendered);
+        ok('liveView() 连续 chunk 复用同一 .stream-settled 宿主且 destroy() 正常清理', streamRendered, streamRendered);
 
-        // 圆桌流式渲染
+        // 圆桌流式渲染（在 R.job 未结束前断言 .stream-tail/.stream-settled 出现流式文本，区别于 round_load 终态文本）
         const origApiRd = window.api;
         const keepR = { mode: window.R.mode, round: window.R.round, job: window.R.job };
         window.R.mode = 'round';
@@ -2188,25 +2217,72 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
         window.R.round = { id: 'rd-test-1', title: '圆桌测试', people: [{ name: '测试师', mid: 'm1' }], messages: [] };
         let rdStep = 0;
         let rdAskCalled = false;
+        let releaseRdGate = null;
+        const rdGate = new Promise(resolve => { releaseRdGate = resolve; });
         window.api = async (n, b) => {
           if (n === 'round_ask') { rdAskCalled = true; return { job: 'rd-job-1', chat: { ...window.R.round, messages: [{ role: 'user', content: b.question }] } }; }
           if (n === 'job' && b.id === 'rd-job-1') {
             rdStep++;
             if (rdStep === 1) return { job: { id: 'rd-job-1', status: 'running', total: 1, items: [{ kind: 'start', who: 'm1', role: 'teacher', name: '测试师', round: 1 }] } };
-            if (rdStep === 2) return { job: { id: 'rd-job-1', status: 'running', total: 2, items: [{ kind: 'text', who: 'm1', text: '圆桌流式回答内容' }] } };
+            if (rdStep === 2) return { job: { id: 'rd-job-1', status: 'running', total: 2, items: [{ kind: 'text', who: 'm1', text: '圆桌流式增量内容' }] } };
+            await rdGate;
             return { job: { id: 'rd-job-1', status: 'done', total: 2, items: [] } };
           }
-          if (n === 'round_load') return { chat: { ...window.R.round, messages: [{ role: 'user', content: 'q' }, { role: 'teacher', name: '测试师', mid: 'm1', content: '圆桌流式回答内容' }] } };
+          if (n === 'round_load') return { chat: { ...window.R.round, messages: [{ role: 'user', content: 'q' }, { role: 'teacher', name: '测试师', mid: 'm1', content: '圆桌最终落盘内容' }] } };
           if (n === 'round_list') return { rounds: [], topics: [], folders: [] };
           return origApiRd(n, b);
         };
         const rdP = roundAsk('测试圆桌问题');
-        await until(() => $('#mentorMsgs').textContent.includes('圆桌流式回答内容'), 4000);
-        const rdStreamed = $('#mentorMsgs').textContent.includes('圆桌流式回答内容');
+        const rdStreamVisible = await until(() => {
+          if (window.R.job !== 'rd-job-1') return false;
+          const host = $('#mentorMsgs').querySelector('.stream-tail, .stream-settled');
+          return !!host && ($('#mentorMsgs').textContent || '').includes('圆桌流式增量内容');
+        }, 4000);
+        const rdStillRunning = window.R.job === 'rd-job-1';
+        releaseRdGate?.();
         await rdP;
+        const rdFinalized = ($('#mentorMsgs').textContent || '').includes('圆桌最终落盘内容');
         window.api = origApiRd;
         window.R.mode = keepR.mode; window.R.round = keepR.round; window.R.job = keepR.job;
-        ok('圆桌讨论 followRound() 流式期间增量渲染出回答文本（不卡在占位文案）', rdStreamed && rdAskCalled && rdStep >= 2, { rdAskCalled, rdStep, rdStreamed });
+        ok('圆桌讨论 followRound() 未结束前在 .stream-tail/.stream-settled 增量渲染，完成后切换落盘文本',
+          rdStreamVisible && rdStillRunning && rdFinalized && rdAskCalled && rdStep >= 2,
+          { rdAskCalled, rdStep, rdStreamVisible, rdStillRunning, rdFinalized });
+
+        // 课程重点行内编辑：改字 -> Enter 新增空行 -> Esc 取消 -> Ctrl+Z 准确撤销上一行改动
+        const keepSumStr = S.doc.summary;
+        const keepSumUndo = (S.sumUndo || []).slice();
+        const keepSumRedo = (S.sumRedo || []).slice();
+        const keepUndoTarget = S.undoTarget;
+        S.doc.summary = '- 撤销验证原句\n- 第二条';
+        S.sumUndo = [];
+        S.sumRedo = [];
+        renderSummary(true);
+        const firstLi = $('#summaryBox li');
+        if (firstLi) openSumEditor(firstLi, false, false);
+        const ta1 = $('#summaryBox .sum-edit textarea');
+        if (ta1) {
+          ta1.value = '撤销验证改后';
+          ta1.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', shiftKey: false, bubbles: true, cancelable: true }));
+        }
+        await until(() => {
+          const ta2 = $('#summaryBox .sum-edit textarea');
+          return !!ta2 && ta2.value === '';
+        }, 2000);
+        const ta2 = $('#summaryBox .sum-edit textarea');
+        if (ta2) {
+          ta2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        }
+        await until(() => !$('#summaryBox .sum-edit'), 2000);
+        const afterEscOk = S.doc.summary.includes('撤销验证改后') && !S.doc.summary.includes('…');
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true }));
+        const afterCtrlZOk = S.doc.summary === '- 撤销验证原句\n- 第二条';
+        S.doc.summary = keepSumStr;
+        S.sumUndo = keepSumUndo;
+        S.sumRedo = keepSumRedo;
+        S.undoTarget = keepUndoTarget;
+        renderSummary(true);
+        ok('课程重点行内编辑：改字 -> Enter 新增空行 -> Esc 取消（无残留…）-> Ctrl+Z 准确撤销上一行',
+          afterEscOk && afterCtrlZOk, { afterEscOk, afterCtrlZOk });
 
         // 生成字幕弹窗 #trCorrect 回归
         openTranscribe();

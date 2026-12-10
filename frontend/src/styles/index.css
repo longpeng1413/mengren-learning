@@ -450,6 +450,7 @@ select { height: 30px; border-radius: var(--radius); border: 1px solid var(--lin
 .accent-pick input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
 .accent-pick input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 50%; }
 .toasts[popover] { position: fixed; inset: auto 18px 18px auto; margin: 0; padding: 0; border: 0; background: transparent; overflow: visible; }
+.toasts[popover]:not(:popover-open) { display: none; }
 .ctx-menu[popover] { margin: 0; inset: auto; }
 .cue-editing-offscreen { position: fixed !important; left: -99999px !important; top: 0 !important; width: 320px !important; height: 1px !important; overflow: hidden !important; opacity: 0 !important; pointer-events: none !important; }
 .tos { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px 2px; margin-bottom: 14px; }

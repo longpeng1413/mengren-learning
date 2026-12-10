@@ -3,7 +3,7 @@ import { api } from '../core/api';
 import { hasRecentPush, onEvent } from '../core/events';
 import { StreamMdRenderer } from '../core/markdown';
 import { showConfirm, showPrompt } from '../components/modal';
-import { showCtx } from '../components/contextMenu';
+import { hideCtx, showCtx } from '../components/contextMenu';
 import { fail, toast } from '../components/toast';
 import { M, answerHTML, markLabels, renderMentorHead, renderMentorList, renderMentorMsgs } from './mentor';
 
@@ -415,14 +415,14 @@ export function bindRound(): void {
     if (r) {
       showCtx((e as MouseEvent).clientX, (e as MouseEvent).clientY, '<button class="menu-item" data-a="rename">改名…</button><button class="menu-item danger" data-a="del">删除这个圆桌讨论</button>', m => {
         $('[data-a=rename]', m)!.onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           const now = (R.rounds.find((x: any) => x.id === r.dataset.rid) || {}).title || '';
           const name = (await showPrompt('圆桌讨论改名：', now, { title: '圆桌讨论改名' }) || '').trim();
           if (!name) return;
           try { const x = await api('round_rename', { cid: r.dataset.rid, title: name }); if (R.round && R.round.id === x.chat.id) { R.round = x.chat; renderMentorHead(); } refreshRounds(); } catch (err) { fail(err); }
         };
         $('[data-a=del]', m)!.onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           if (!(await showConfirm('删除这个圆桌讨论？删除后找不回来。', { okText: '删除', danger: true }))) return;
           try { await api('round_delete', { cid: r.dataset.rid }); if (R.round && R.round.id === r.dataset.rid) leaveRound(); refreshRounds(); } catch (err) { fail(err); }
         };
@@ -433,11 +433,11 @@ export function bindRound(): void {
     showCtx((e as MouseEvent).clientX, (e as MouseEvent).clientY, `<button class="menu-item" data-a="redo">重新蒸馏…</button>
       ${tp.file ? '<button class="menu-item" data-a="reveal">在资源管理器中显示文件</button>' : ''}
       <button class="menu-item danger" data-a="del">删除记录（不删 Obsidian 里的文件）</button>`, m => {
-      $('[data-a=redo]', m)!.onclick = () => { m.hidden = true; redoTopic(tp); };
+      $('[data-a=redo]', m)!.onclick = () => { hideCtx(); redoTopic(tp); };
       const rv = $('[data-a=reveal]', m);
-      if (rv) rv.onclick = () => { m.hidden = true; api('reveal', { target: tp.file }); };
+      if (rv) rv.onclick = () => { hideCtx(); api('reveal', { target: tp.file }); };
       $('[data-a=del]', m)!.onclick = async () => {
-        m.hidden = true;
+        hideCtx();
         if (!(await showConfirm(`删除「${tp.topic}」这条主题蒸馏的记录？Obsidian 里写好的文件不动。`, { okText: '删除', danger: true }))) return;
         try { await api('topic_delete', { id: tp.id }); if (R.topic && R.topic.topic.id === tp.id) leaveRound(); refreshRounds(); } catch (err) { fail(err); }
       };
@@ -453,7 +453,7 @@ export function bindRound(): void {
     showCtx(rc.left, rc.bottom + 4, '<div class="menu-label">存进「02、主题蒸馏资料」的哪个主题文件夹</div>'
       + R.folders.map((f: string) => `<button class="menu-item" data-f="${esc(f)}">${esc(f)}${c.saved && c.saved.folder === f ? '（更新）' : ''}</button>`).join(''), m => {
       $$('[data-f]', m).forEach(b => (b as HTMLElement).onclick = async () => {
-        m.hidden = true;
+        hideCtx();
         try {
           const r = await api('round_save', { cid: c.id, folder: b.dataset.f });
           R.round = r.chat;

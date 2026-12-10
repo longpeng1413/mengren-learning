@@ -50,7 +50,7 @@ const PURIFY_CONFIG: DomPurifyConfig = {
   ],
   FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'style'],
   FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur'],
-  ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|file):|data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml);|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i,
+  ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|file):|data:image\/(?:png|jpe?g|gif|webp|bmp);|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i,
   ALLOW_DATA_ATTR: true,
 };
 

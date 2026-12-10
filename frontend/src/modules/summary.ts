@@ -3,7 +3,7 @@ import { $, $$, clamp, esc, fmt, safeSetHtml } from '../core/dom';
 import { api } from '../core/api';
 import { md } from '../core/markdown';
 import { showConfirm } from '../components/modal';
-import { showCtx } from '../components/contextMenu';
+import { hideCtx, showCtx } from '../components/contextMenu';
 import { fail, toast } from '../components/toast';
 import { frameUrl, setShotProp, doubtOf, findIndex, markDirty, save, flushSave } from './subtitles';
 import { openShotEdit } from './shotedit';
@@ -140,7 +140,7 @@ export function openSizeMenu(btn: HTMLElement, { w, cur, set, all }: { w: number
     $<HTMLInputElement>('[data-a=w]', m)!.oninput = e => pick(+(e.target as HTMLInputElement).value);
     $$('[data-p]', m).forEach(b => (b as HTMLElement).onclick = () => pick(+(b.dataset.p || 0)));
     $('[data-a=all]', m)!.onclick = () => {
-      m.hidden = true;
+      hideCtx();
       all(now);
       markDirty();
       toast(now ? `这节课的图都改成 ${now} 像素宽了` : '这节课的图都恢复成原来的大小了');
@@ -778,7 +778,7 @@ export function applySummaryFormat(action: string, ta: HTMLTextAreaElement = $<H
   else ta.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
-export function openSumEditor(block: HTMLElement, isNew = false, split = false, init?: string, caret?: number): void {
+export function openSumEditor(block: HTMLElement, isNew = false, split = false, init?: string, caret?: number, hasNewUndo = false): void {
   const box = $('#summaryBox')!;
   const boxTop = box.scrollTop;
   const spec = (block.dataset.l || '').split('-').map(Number);
@@ -838,7 +838,7 @@ export function openSumEditor(block: HTMLElement, isNew = false, split = false, 
     renderSummary(true);
     box.scrollTop = prevTop;
     const again = $<HTMLElement>(`[data-l^="${a}-"]`, box);
-    if (again) openSumEditor(again, isNew, false, text, pos);
+    if (again) openSumEditor(again, isNew, false, text, pos, hasNewUndo);
   };
 
   const finish = (doSave: boolean, nextLine = false) => {
@@ -853,7 +853,7 @@ export function openSumEditor(block: HTMLElement, isNew = false, split = false, 
       if (isNew) {
         cur.splice(a, b - a + 1);
         S.doc.summary = sumTidy(cur);
-        if ((S.sumUndo || []).length) S.sumUndo.pop();
+        if (hasNewUndo && (S.sumUndo || []).length) S.sumUndo.pop();
         renderSummary(true);
       } else {
         keepSumViewport(box, () => renderSummary(true), [a, b]);
@@ -887,10 +887,13 @@ export function openSumEditor(block: HTMLElement, isNew = false, split = false, 
     const outputKind = rep.length && HEAD_RE.test(rep[0]) ? 'head' : kind;
     const changed = rep.join('\n') !== raw;
     if (isNew || changed) {
-      if (!isNew) pushSumUndo();
+      if (!hasNewUndo) pushSumUndo();
       cur.splice(a, b - a + 1, ...rep);
     }
     if (nextLine && rep.length) {
+      const cleanSummary = sumTidy(cur);
+      S.doc.summary = cleanSummary;
+      pushSumUndo();
       let at = a + rep.length;
       let ins: string[];
       let nl: number;
@@ -921,7 +924,15 @@ export function openSumEditor(block: HTMLElement, isNew = false, split = false, 
       renderSummary(true);
       box.scrollTop = prevTop;
       const nextEl = $<HTMLElement>(`[data-l^="${nl}-"]`, box);
-      if (nextEl) openSumEditor(nextEl, true, false);
+      if (nextEl) {
+        openSumEditor(nextEl, true, false, undefined, undefined, true);
+      } else {
+        S.doc.summary = cleanSummary;
+        if ((S.sumUndo || []).length) S.sumUndo.pop();
+        if (isNew || changed) markDirty();
+        keepSumViewport(box, () => renderSummary(true), [a, b]);
+        bridge?.ttsResumeSummaryEdit?.();
+      }
       return;
     }
     if (isNew || changed) {

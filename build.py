@@ -20,7 +20,7 @@ if '--skip-frontend' not in sys.argv and (FRONTEND_DIR / 'package.json').is_file
         latest_src = max((p.stat().st_mtime for p in src_dir.rglob('*') if p.is_file()), default=0.0) if src_dir.is_dir() else 0.0
         dist_js = WEB_DIST / 'app.js'
         dist_css = WEB_DIST / 'app.css'
-        if not dist_js.is_file() or not dist_css.is_file() or latest_src > dist_js.stat().st_mtime:
+        if not dist_js.is_file() or not dist_css.is_file() or latest_src > min(dist_js.stat().st_mtime, dist_css.stat().st_mtime):
             raise RuntimeError(
                 '检测到 frontend/src 有更新或缺少产物，但缺少 npm 或 frontend/node_modules，无法自动构建最新前端产物。'
                 '请先安装依赖并运行 npm --prefix frontend run build（或显式传 --skip-frontend）。'

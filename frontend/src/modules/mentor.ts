@@ -4,7 +4,7 @@ import { api } from '../core/api';
 import { hasRecentPush, onEvent } from '../core/events';
 import { md, StreamMdRenderer } from '../core/markdown';
 import { showConfirm, showPrompt } from '../components/modal';
-import { showCtx } from '../components/contextMenu';
+import { hideCtx, showCtx } from '../components/contextMenu';
 import { fail, toast } from '../components/toast';
 import { applyAreaText } from './theme';
 
@@ -634,10 +634,10 @@ export function bindMentor(b: MentorBridge): void {
       <div class="menu-sep"></div>
       <button class="menu-item" data-a="round">新建圆桌讨论（几位老师一起讨论）…</button>
       <button class="menu-item" data-a="topic">新建主题蒸馏（比较几位老师）…</button>`, m => {
-      $('[data-a=distill]', m)!.onclick = () => { m.hidden = true; openDistill({}); };
-      $('[data-a=import]', m)!.onclick = () => { m.hidden = true; importMentor(); };
-      $('[data-a=round]', m)!.onclick = () => { m.hidden = true; bridge?.openMulti('round'); };
-      $('[data-a=topic]', m)!.onclick = () => { m.hidden = true; bridge?.openMulti('topic'); };
+      $('[data-a=distill]', m)!.onclick = () => { hideCtx(); openDistill({}); };
+      $('[data-a=import]', m)!.onclick = () => { hideCtx(); importMentor(); };
+      $('[data-a=round]', m)!.onclick = () => { hideCtx(); bridge?.openMulti('round'); };
+      $('[data-a=topic]', m)!.onclick = () => { hideCtx(); bridge?.openMulti('topic'); };
     });
   };
 
@@ -658,7 +658,7 @@ export function bindMentor(b: MentorBridge): void {
     if (c) {
       showCtx((e as MouseEvent).clientX, (e as MouseEvent).clientY, '<button class="menu-item" data-a="rename">改名…</button><button class="menu-item danger" data-a="del">删除这个对话</button>', m => {
         $('[data-a=rename]', m)!.onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           const now = (M.list.find((x: any) => x.id === c.dataset.mid)?.chats.find((x: any) => x.id === c.dataset.cid) || {}).title || '';
           const name = (await showPrompt('对话改名：', now, { title: '对话改名' }) || '').trim();
           if (!name) return;
@@ -669,7 +669,7 @@ export function bindMentor(b: MentorBridge): void {
           } catch (err) { fail(err); }
         };
         $('[data-a=del]', m)!.onclick = async () => {
-          m.hidden = true;
+          hideCtx();
           if (!(await showConfirm('删除这个对话？删除后找不回来。', { okText: '删除', danger: true }))) return;
           try {
             await api('mentor_chat_delete', { id: c.dataset.mid, cid: c.dataset.cid });
@@ -688,19 +688,19 @@ export function bindMentor(b: MentorBridge): void {
       <button class="menu-item" data-a="clear">清空和他的全部对话</button>
       <button class="menu-item danger" data-a="remove">从老师工作台移除</button>`, m => {
       const up = $('[data-a=up]', m);
-      if (up) up.onclick = () => { m.hidden = true; if (me.distill_done) openDistill({ mid: t!.dataset.mid }); else startDistill(t!.dataset.mid!); };
+      if (up) up.onclick = () => { hideCtx(); if (me.distill_done) openDistill({ mid: t!.dataset.mid }); else startDistill(t!.dataset.mid!); };
       $('[data-a=rescan]', m)!.onclick = async () => {
-        m.hidden = true;
+        hideCtx();
         try { const r = await api('mentor_refresh', { id: t!.dataset.mid }); if (M.cur && M.cur.mentor.id === t!.dataset.mid) M.cur = r; await refreshMentorList(); renderMentorMsgs(); toast(`找到 ${r.mentor.sources.filter((s: any) => s.found).length}/${r.mentor.sources.length} 节课程视频`); } catch (err) { fail(err); }
       };
-      $('[data-a=reveal]', m)!.onclick = () => { m.hidden = true; if (me) api('reveal', { target: me.folder }); };
+      $('[data-a=reveal]', m)!.onclick = () => { hideCtx(); if (me) api('reveal', { target: me.folder }); };
       $('[data-a=clear]', m)!.onclick = async () => {
-        m.hidden = true;
+        hideCtx();
         if (!(await showConfirm(`清空和「${name}」的全部对话？`, { okText: '清空', danger: true }))) return;
         try { await api('mentor_chat_delete', { id: t!.dataset.mid, all: true }); if (M.cur && M.cur.mentor.id === t!.dataset.mid) { M.chat = null; renderMentorHead(); renderMentorMsgs(); } refreshMentorList(); } catch (err) { fail(err); }
       };
       $('[data-a=remove]', m)!.onclick = async () => {
-        m.hidden = true;
+        hideCtx();
         if (!(await showConfirm(`从老师工作台移除「${name}」？Obsidian 里的数据不会删。`, { okText: '移除', danger: true }))) return;
         try { await api('mentor_remove', { id: t!.dataset.mid }); if (M.cur && M.cur.mentor.id === t!.dataset.mid) { M.cur = null; M.chat = null; } await loadMentors(); } catch (err) { fail(err); }
       };

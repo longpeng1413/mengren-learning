@@ -1,7 +1,7 @@
 import { S } from '../core/state';
 import { $, $$, esc, sleep } from '../core/dom';
 import { api } from '../core/api';
-import { showCtx } from '../components/contextMenu';
+import { hideCtx, showCtx } from '../components/contextMenu';
 import { toast } from '../components/toast';
 import { savePrefs } from './theme';
 
@@ -604,7 +604,7 @@ export const TTS: any = (() => {
 
   function rateMenu(r: DOMRect): void {
     showCtx(r.left, r.bottom + 4, RATES.map(x => menuItem(x + '×', x === rate(), `data-rate="${x}"`)).join(''), m => {
-      $$('[data-rate]', m).forEach(el => (el as HTMLElement).onclick = () => { m.hidden = true; setRate(+el.dataset.rate!); });
+      $$('[data-rate]', m).forEach(el => (el as HTMLElement).onclick = () => { hideCtx(); setRate(+el.dataset.rate!); });
     });
   }
 
@@ -629,10 +629,10 @@ export const TTS: any = (() => {
       html += '<div class="menu-label">百度朗读只有一种声音（英文句子自动用英文读）；正在读的句子会发给百度翻译</div>';
     }
     showCtx(r.left, r.bottom + 4, html, m => {
-      $$('[data-eng]', m).forEach(el => (el as HTMLElement).onclick = () => { m.hidden = true; change({ tts_engine: el.dataset.eng }); });
-      $$('[data-voice]', m).forEach(el => (el as HTMLElement).onclick = () => { m.hidden = true; change({ tts_voice: el.dataset.voice }); });
-      $$('[data-voice-en]', m).forEach(el => (el as HTMLElement).onclick = () => { m.hidden = true; change({ tts_voice_en: el.dataset.voiceEn }); });
-      $$('[data-sys]', m).forEach(el => (el as HTMLElement).onclick = () => { m.hidden = true; change({ tts_sys_voice: el.dataset.sys }); });
+      $$('[data-eng]', m).forEach(el => (el as HTMLElement).onclick = () => { hideCtx(); change({ tts_engine: el.dataset.eng }); });
+      $$('[data-voice]', m).forEach(el => (el as HTMLElement).onclick = () => { hideCtx(); change({ tts_voice: el.dataset.voice }); });
+      $$('[data-voice-en]', m).forEach(el => (el as HTMLElement).onclick = () => { hideCtx(); change({ tts_voice_en: el.dataset.voiceEn }); });
+      $$('[data-sys]', m).forEach(el => (el as HTMLElement).onclick = () => { hideCtx(); change({ tts_sys_voice: el.dataset.sys }); });
     });
   }
 
@@ -644,9 +644,9 @@ export const TTS: any = (() => {
       menuItem('从头朗读', false, 'data-from="start"') + menuItem('从当前屏幕开始朗读', false, 'data-from="here"')
       + '<div class="menu-label">高亮颜色</div>' + Object.entries(HL).map(([k, v]) => menuItem(v[0], k === cur, `data-hl="${k}"`)).join(''),
       m => {
-        $$('[data-from]', m).forEach(el => (el as HTMLElement).onclick = () => { m.hidden = true; start(el.dataset.from, (s && s.src) || source()); });
+        $$('[data-from]', m).forEach(el => (el as HTMLElement).onclick = () => { hideCtx(); start(el.dataset.from, (s && s.src) || source()); });
         $$('[data-hl]', m).forEach(el => (el as HTMLElement).onclick = () => {
-          m.hidden = true;
+          hideCtx();
           S.settings.tts_hl = el.dataset.hl;
           savePrefs();
           highlight();
