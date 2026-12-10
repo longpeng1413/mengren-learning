@@ -31,15 +31,19 @@ if not (WEB_DIST / 'app.js').is_file() or not (WEB_DIST / 'app.css').is_file():
 # 截图认字（2026-11-11，PP-OCRv6，core/ppocr.py）：模型先下好（在 RapidOCR 自己的 models 文件夹），跟着软件一起打包，用户不用下载
 subprocess.run([sys.executable, '-c', 'import sys; sys.path.insert(0, "app"); from core import ppocr; print("认字模型：", ppocr.ensure_models())'],
                cwd=ROOT, check=True)
+api_hidden = [f'api.{p.stem}' for p in sorted((ROOT / 'app' / 'api').glob('*.py')) if p.stem != '__init__']
+core_hidden = [f'core.{p.stem}' for p in sorted((ROOT / 'app' / 'core').glob('*.py')) if p.stem != '__init__']
+hidden_args = []
+for mod in ('websocket', 'pystray._win32', *api_hidden, *core_hidden):
+    hidden_args.extend(['--hidden-import', mod])
+
 args = [
     sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean', '--windowed',
     '--name', '猛人学习',
     '--icon', str(ROOT / 'app' / 'assets' / 'icon.ico'),
     '--paths', str(ROOT / 'app'),
     '--add-data', f'{ROOT / "app" / "web"};web',
-    '--hidden-import', 'websocket',
-    '--hidden-import', 'pystray._win32',
-    '--collect-submodules', 'api',
+    *hidden_args,
     '--collect-all', 'edge_tts',  # 朗读（Edge 在线声音），LGPLv3，许可证随包附上
     '--collect-all', 'pypdfium2', '--collect-all', 'pypdfium2_raw', '--collect-all', 'pypdfium2_cfg',
     # 本机识别（2026-11-10）：sherpa-onnx 连同它自带的 onnxruntime.dll 等运行库一起打包；它要用 numpy，所以不再排除 numpy
