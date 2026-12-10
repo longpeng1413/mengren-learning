@@ -236,11 +236,13 @@
 ## 架构速览
 
 - `app/main.py`：入口、版本号 `VERSION`、开窗口、关闭流程、卡死监视（界面 20 秒无响应时把各线程堆栈写进日志）、自测入口。
-- `app/bridge.py`：界面调用后台的唯一入口 `Api.call(name, body)` → 分派到 `do_<name>`。出错会写日志并返回 `{'ok': False, 'error': ...}`。新增功能就加一个 `do_xxx`，前端用 `api('xxx', {...})` 调。
-- 耗时任务用 `app/core/jobs.py` 在后台线程跑（只在内存里），界面用 `api('job', {id, since})` 轮询进度；边做边显示的内容（识别出的字幕、课程重点的文字、AI 对话的回答）作为 job 的条目推给界面。整理步骤的 job 里跑的是 `workflow.process`，它另外在 `%APPDATA%\猛人学习\tasks\` 留持久的任务记录（界面和命令行的都在）。
+- `app/bridge.py` + `app/api/`：`Api.call(name, body)` 是界面调用后台的唯一入口，按需懒加载 `app/api/` 下的 9 个业务域子模块（`book`、`library`、`media`、`mentor`、`queue`、`settings`、`shot`、`update`、`window`）。出错会写日志并返回 `{'ok': False, 'error': ...}`。
+- 耗时任务用 `app/core/jobs.py` 在后台线程跑，通过 `app/core/events.py`（150ms 节流推送 `__mrEmit`）与 `api('job', {id, since})` 轮询双通道同步给界面；整理步骤的 job 里跑的是 `workflow.process`，它另外在 `%APPDATA%\猛人学习\tasks\` 留持久的任务记录（界面和命令行的都在）。
 - `app/core/`：
   - `asr.py`：识别。豆包只留四种模型（`DOUBAO_MODELS`，见下面「豆包语音的模型和账号」）：极速版 base64 直传；流式 2.0 走 WebSocket 二进制协议（发送和接收分开两个线程，不要改回「发一包等一包」，那样只有一两倍速；长视频切成约 300 秒的段、两路同时发，界面按发送比例显示进度）；录音文件 1.0 / 2.0 标准版「提交 + 查询」，直接带 base64 音频（`audio.data`），约 20 分钟一段。
-  - `llm.py`：AI 调用，支持 OpenAI 兼容接口、ChatGPT 账号（codex）、Claude（官方 anthropic SDK）、Gemini（REST）。
+  - `llm.py`：AI 调用，支持 OpenAI 兼容接口、ChatGPT 账号（`chatgpt_auth` / `codex_auth`）、Claude（`requests` 直连 Anthropic REST API，完整保留 Prompt Caching 与 SSE 用量汇总，不再依赖 `anthropic` SDK）、Gemini（REST API，支持 `thinkingLevel` 思考强度映射与方案 A 一键配置）。
+  - `store.py` / `paths.py` / `errors.py`：原子 JSON 存储（`JsonStore` 线程锁 + 备份）、路径归一化（含 `\\localhost\C$`）、结构化 `AppError` 错误码体系。
+  - `index.py` / `retriever.py`：SQLite 倒排与多轮追问加权检索（用于书籍整本问答与老师工作台）。
   - `chatgpt_auth.py`：ChatGPT 官方登录（Sign in with ChatGPT，2026-11-10 起推荐，见上面「每项 AI 工作单独设置、ChatGPT 官方登录」）。
   - `codex_auth.py`：ChatGPT 旧登录方式（借用 Codex 命令行工具的 OAuth，留作备用）。端口 1455 被占用时用「粘贴回调网址」兜底。
   - `local_asr.py`：本机识别（见上面「本机识别」）。
@@ -258,7 +260,7 @@
   - `library.py`：媒体库（见上面「媒体库」）；`ebook.py`：电子书、老版 Word、演示文稿的读取。
   - `doc.py`、`jobs.py`。
 - `app/cli.py`：命令行（给 Agent 用），只是一层薄入口，调 `workflow`。
-- `app/web/`：纯 HTML/CSS/JS，没有构建步骤，没有框架。
+- `frontend/` & `app/web/`：前端工程位于 `frontend/`（TypeScript + esbuild + `marked` + `DOMPurify`），通过 `npm --prefix frontend run build` 构建压缩后的离线单文件 IIFE 产物 `app/web/dist/app.js` 与 `app.css`（`app/web/index.html` 通过相对路径引入）；严守 `file://` 无服务器、零外链 CDN、零 `<script type="module">` 红线。
 
 ## 开发、测试
 
@@ -267,6 +269,10 @@ Windows 上：
 ```bat
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
+npm --prefix frontend install
+npm --prefix frontend run typecheck                   rem 前端 TypeScript 类型检查
+npm --prefix frontend run build                       rem 构建压缩离线单文件前端产物到 app/web/dist/
+.venv\Scripts\python -m pyflakes app tests            rem 静态变量检查
 .venv\Scripts\python app\main.py                    rem 运行（加 --debug 打开开发者工具）
 .venv\Scripts\python tests\test_backend.py          rem 后台测试，不联网
 .venv\Scripts\python tests\test_agent.py            rem Agent 自动整理和命令行的测试，不联网（识别和 AI 用假的）

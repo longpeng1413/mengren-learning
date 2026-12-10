@@ -58,7 +58,7 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       await until(() => window.__uiNativeDone === id);
     }
     menu.querySelector('[data-area-step="font_size:1"]').click();
-    await wait(650);
+    await until(async () => (await api('settings', {})).settings?.text_styles?.[area]?.font_size === before + 1, 3000);
     const persisted = (await api('settings', {})).settings;
     ok(TEXT_AREAS[area][0] + '：正文实际变大，刷新后记住，字幕和其他分区不变',
       parseFloat(getComputedStyle(el).fontSize) === before + 1 && S.settings.font_size === cueSize
@@ -117,7 +117,10 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
     ok('视频可以加载', await until(() => v.readyState >= 1 && v.duration > 39), { rs: v.readyState, d: v.duration });
     // 字幕里手动插截图（2026-10-30）：插在正在播放的这一句后面，可以上移 / 下移 / 删除
     const ssSegs = S.doc.segments, ssK = 2;
-    v.currentTime = (ssSegs[ssK].start + ssSegs[ssK].end) / 2; await wait(300);
+    const ssTargetT = (ssSegs[ssK].start + ssSegs[ssK].end) / 2;
+    v.currentTime = ssTargetT;
+    await until(() => Math.abs(v.currentTime - ssTargetT) < 0.5 && v.readyState >= 2, 3000);
+    await wait(40);
     ok('字幕栏有「插入截图」按钮（视频才有）', !document.querySelector('#btnSubShot').hidden);
     document.querySelector('#btnSubShot').click();
     const ssAfter = () => { const el = document.querySelector('#cues .sub-shot'); const prev = el && el.previousElementSibling; return prev && prev.classList.contains('cue') ? +prev.dataset.i : -1; };
@@ -336,7 +339,11 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       const largeShot = document.createElement('div');
       largeShot.style.height = `${Math.ceil(B.height * 2)}px`;
       cueEl(18).after(largeShot); box.scrollTop = 0;
-      followCue(20); await wait(900);
+      followCue(20);
+      await until(() => {
+        const r = cueEl(20)?.getBoundingClientRect();
+        return !!r && r.top >= B.top - 1 && r.bottom <= B.bottom + 1;
+      }, 3000);
       const currentRect = cueEl(20).getBoundingClientRect();
       ok('字幕跟随：前面有大图时仍能看到正在播放的字幕', currentRect.top >= B.top - 1 && currentRect.bottom <= B.bottom + 1, [currentRect.top, currentRect.bottom, B.top, B.bottom]);
       largeShot.remove();
@@ -488,7 +495,8 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
     ok('移回视频下方', document.querySelector('#aiPanel').parentElement.id === 'aiDockBottom');
     const vv = $('#video'), leftW0 = W('#left'), aiH0 = Hh('#aiDockBottom');
     vv.muted = true; await vv.play().catch(() => {});
-    document.querySelector('[data-pane-hide="video"]').click(); await wait(400);
+    document.querySelector('[data-pane-hide="video"]').click();
+    await until(() => $('#playerArea').classList.contains('pane-collapsed') && !vv.paused && vv.currentTime > 0, 3000);
     ok('隐藏视频：缩成横条，AI 区占满左边；声音照常播放', $('#playerArea').classList.contains('pane-collapsed') && Hh('#playerArea') < 50
       && Hh('#aiDockBottom') > aiH0 + 100 && !vv.paused && vv.currentTime > 0, [Hh('#playerArea'), Hh('#aiDockBottom'), aiH0, vv.paused]);
     vv.pause(); vv.muted = false;
@@ -819,7 +827,9 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
     ok('切到 AI 对话时隐藏课程重点截图按钮', sumShotBtn.hidden);
     $('.ai-tabs [data-tab="summary"]').click();
     ok('切回课程重点时显示截图按钮', !sumShotBtn.hidden);
-    v.currentTime = 25; await wait(300);
+    v.currentTime = 25;
+    await until(() => Math.abs(v.currentTime - 25) < 0.5 && v.readyState >= 2, 3000);
+    await wait(40);
     $('#btnSumShot').click();
     ok('插入截图：插在出处时间不晚于现在、最接近的那一条后面，图片加载出来', S.doc.summary.includes('- 要点乙 [00:20]\n\n![[画面 00:25]]\n\n## 二、后面')
       && S.doc.sum_shots.includes(25) && await until(() => (document.querySelector('#summaryBox .shot-fig img') || {}).src), S.doc.summary);
@@ -867,7 +877,9 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
     S.doc.sub_shots = []; placeSubShots();
     toggleSummaryEdit(true);
     const sed = $('#summaryEdit'); sed.selectionStart = sed.selectionEnd = sed.value.indexOf('要点甲');
-    v.currentTime = 33; await wait(300);
+    v.currentTime = 33;
+    await until(() => Math.abs(v.currentTime - 33) < 0.5 && v.readyState >= 2, 3000);
+    await wait(40);
     $('#btnSumShot').click();
     ok('编辑时插在光标那一行后面', S.doc.summary.includes('- 要点甲 [00:03]\n\n![[画面 00:33]]\n\n- 要点乙') && sed.value === S.doc.summary, S.doc.summary);
     toggleSummaryEdit(false);
@@ -1882,7 +1894,9 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
     ok('再打开视频回到视频界面', await until(() => S.mode === 'media' && !document.querySelector('#stageMain').hidden && document.querySelector('#bookMain').hidden && v.readyState >= 1 && !S.resumePending));
 
     // 播放进度续播
-    v.currentTime = 21.3; await wait(300);
+    v.currentTime = 21.3;
+    await until(() => Math.abs(v.currentTime - 21.3) < 0.5 && v.readyState >= 2, 3000);
+    await wait(40);
     await flushSave();
     document.querySelector('#optLoop').click();
     ok('打开单句循环开关时显示提示', document.querySelector('#optLoop').checked && !document.querySelector('#loopHint').hidden);

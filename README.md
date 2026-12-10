@@ -158,7 +158,7 @@
 | 硅基流动 | 和识别用同一个 Key | 校对、翻译 |
 | OpenAI | API Key，按用量付费 | 默认：填了 Key 就用它翻译英文课（gpt-6.1-terra，一节 30 分钟几分钱，不占 ChatGPT 会员额度） |
 
-「设置 → 每项 AI 工作」里，AI 校对、翻译、课程重点、查漏补缺、找新术语、各种对话、书籍整理、老师蒸馏等每一项都能单独选服务、模型和思考强度。默认（2026-11 实测后定的）：AI 校对、找新术语、课程里和书的 AI 对话用 gpt-6.1-terra（效果和 sol 差不多，额度省一半左右）；翻译填了 OpenAI 的 API Key 就用 OpenAI 的 gpt-6.1-terra，没填用 ChatGPT；课程重点、查漏补缺、书籍整理、老师对话、蒸馏用默认的 sol（terra 会漏写老师自述和原话）。用 ChatGPT 登录后软件自动按这个设好，自己选过的不会被改回去。书籍整理会把有图的书页一起交给 AI，DeepSeek 不能看图，用它时只看文字。
+「设置 → 每项 AI 工作」里，AI 校对、翻译、课程重点、查漏补缺、找新术语、各种对话、书籍整理、老师蒸馏等每一项都能单独选服务、模型和思考强度（支持 OpenAI、ChatGPT 与 Gemini 4/3.8 系列 `thinkingLevel`，并在「AI 工作」页提供一键套用 Gemini 推荐方案）。默认（2026-11 实测后定的）：AI 校对、找新术语、课程里和书的 AI 对话用 gpt-6.1-terra（效果和 sol 差不多，额度省一半左右）；翻译填了 OpenAI 的 API Key 就用 OpenAI 的 gpt-6.1-terra，没填用 ChatGPT；课程重点、查漏补缺、书籍整理、老师对话、蒸馏用默认的 sol（terra 会漏写老师自述和原话）。用 ChatGPT 登录后软件自动按这个设好，自己选过的不会被改回去。书籍整理会把有图的书页一起交给 AI，DeepSeek 不能看图，用它时只看文字。
 
 ChatGPT 推荐用「ChatGPT（官方登录）」：按 OpenAI 公开的「用 ChatGPT 登录」方式，用的是你套餐里的额度；原来借用 OpenAI Codex 命令行工具登录的方式改名「旧登录方式」，留作备用，以后可能会变化。
 
@@ -196,11 +196,14 @@ mengren.cmd process --todo --since today --json
 
 ## 从源码运行
 
-需要 Python 3.12 以上（开发用的是 3.14）和 ffmpeg。
+需要 Python 3.12 以上（开发用的是 3.14）、Node.js 18+（构建前端 TypeScript）和 ffmpeg。
 
 ```bat
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
+npm --prefix frontend install
+npm --prefix frontend run typecheck
+npm --prefix frontend run build
 
 rem 运行
 .venv\Scripts\python app\main.py
@@ -227,12 +230,12 @@ rem 打包：输出到 dist-next；关掉正在运行的猛人学习后，双击
 目录结构：
 
 - `app\main.py`：程序入口，负责开窗口和关闭流程；
-- `app\bridge.py`：界面调用后台功能的接口；
+- `app\bridge.py` 与 `app\api\`：界面调用后台的接口路由与 9 个业务域子模块；
 - `app\cli.py`：命令行，给 AI Agent 调用（项目根目录的 `mengren.cmd`）；
 - `app\core\`：
   - `asr.py`：字幕识别（豆包、硅基流动、OpenAI）；
   - `local_asr.py`：本机识别；
-  - `llm.py`：AI 调用（翻译、校对、课程重点、对话）；
+  - `llm.py`：AI 调用（OpenAI 兼容、ChatGPT、Claude REST、Gemini REST）；
   - `chatgpt_auth.py`：ChatGPT 官方登录；`codex_auth.py`：旧登录方式（备用）；
   - `library.py`：媒体库（树形显示、排列、拖动排序、合并、改名）；
   - `ebook.py`：电子书（EPUB、MOBI、AZW3）、老版 Word（.doc）、演示文稿（PPT / PPTX）的读取；
@@ -241,11 +244,12 @@ rem 打包：输出到 dist-next；关掉正在运行的猛人学习后，双击
   - `frames.py`：截图（插入截图、剪藏用）；`shotedit.py` / `ppocr.py` / `youdao.py`：截图编辑、认字、有道翻译；
   - `glossary.py`：把确认的新术语写进术语表；
   - `book.py`：书籍和文档（读取 PDF / Word / 文本、分章、页码、整理、全书总览、剪藏）；
-  - `config.py`：设置、老师档案、播放进度和存放位置；
+  - `config.py` / `store.py` / `paths.py` / `errors.py`：设置、原子 JSON 存储、路径兼容、错误码；
+  - `index.py` / `retriever.py` / `events.py`：本地检索索引与前后端实时事件推送；
   - `workflow.py`：任务层，命令行调用的「一键整理」各个步骤；
   - `tasks.py`：Agent 任务记录、错误分类、重试、取消；
   - `cache.py`、`log.py`、`jobs.py`：缓存清理、日志、后台任务；
-- `app\web\`：界面（HTML、CSS、JavaScript）。
+- `frontend\` 与 `app\web\`：TypeScript + esbuild 前端源码与离线单文件打包产物（`app\web\dist\`）。
 
 技术说明：界面用 [pywebview](https://pywebview.flowrl.com/)（Edge WebView2）显示，以 `file://` 加载，通过 pywebview 的 js_api 和 Python 后台通信，不开本地网络端口。这样做是因为有些安全软件和代理工具会干扰本机回环连接（127.0.0.1）。
 
