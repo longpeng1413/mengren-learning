@@ -1,6 +1,7 @@
 """课程打开/保存、整理步骤、对话、术语、导出剪藏、TTS 与本机识别接口。"""
 import base64
 import os
+import time
 from pathlib import Path
 
 from core import config
@@ -25,7 +26,7 @@ def step_args(b, need_steps=True):
 
 def do_open(api, b):
     from api.window import file_url
-    from core import cache, doc as docs, jobs, library, media, paths, tasks, workflow
+    from core import bgqueue, cache, doc as docs, jobs, library, media, paths, tasks, workflow
     path = os.path.abspath(str(b.get('path') or '').strip().strip('"'))
     if not os.path.isfile(path):
         raise ValueError('找不到这个文件：' + path)
@@ -45,9 +46,11 @@ def do_open(api, b):
     if not d.get('teacher'):
         d['teacher'] = library.folder_teacher(path)
     out = {'path': path, 'info': info, 'doc': d, 'plan': plan, 'position': config.get_position(path),
-           'busy': tasks.busy(docs.media_key(path)), 'summary_changes': docs.summary_changes(d),
+           'busy': tasks.busy(docs.media_key(path)), 'bg_live': bgqueue.live_snapshot(path),
+           'summary_changes': docs.summary_changes(d),
            'summary_outdated': docs.summary_outdated(d), 'pending': workflow.pending_now(path, d),
-           'no_summary': library.folder_no_summary(path), 'folder_asr': library.folder_asr(path)}
+           'no_summary': library.folder_no_summary(path), 'folder_asr': library.folder_asr(path),
+           'folder_asr_model': library.folder_asr_model(path)}
     cached = media.playable_path(path, info)
     if plan == 'direct':
         out['src'] = file_url(path)
@@ -115,6 +118,61 @@ def do_cancel(api, b):
     if job:
         job.cancel.set()
     return {}
+
+
+def do_translate_cues(api, b):
+    from core import llm, youdao
+    from core.log import log
+    t0 = time.perf_counter()
+    raw_items = b.get('items') or []
+    pairs = []
+    for it in raw_items[:20]:
+        if isinstance(it, dict) and str(it.get('text') or '').strip():
+            pairs.append((int(it.get('i', 0)), str(it['text']).strip()))
+    if not pairs:
+        raise ValueError('没有需要翻译的句子')
+    cfg = config.load()
+    own_cue = (cfg.get('ai_tasks') or {}).get('cue_translate') or {}
+    own_prov = str(own_cue.get('provider') or '').strip()
+    mode = cfg.get('cue_translate') or 'auto'
+
+    if own_prov == 'youdao':
+        want_youdao, strict_youdao = True, True
+        s, name = llm.for_task(cfg, 'cue_translate')
+    elif own_prov:
+        want_youdao, strict_youdao = False, False
+        s, name = llm.for_task(cfg, 'cue_translate')
+    else:
+        s, name = llm.for_task(cfg, 'translate')
+        want_youdao = (mode == 'youdao') or (mode == 'auto' and youdao.configured(cfg)) or (mode == 'ai' and name == 'youdao')
+        strict_youdao = (mode == 'youdao') or (name == 'youdao')
+
+    if want_youdao:
+        if strict_youdao:
+            res = youdao.translate_many(cfg, [t for _, t in pairs])
+            elapsed = time.perf_counter() - t0
+            log.info('单句翻译完成：%d 句，用时 %.2f 秒，服务：有道翻译', len(pairs), elapsed)
+            return {'translations': {str(i): tr for (i, _), tr in zip(pairs, res) if tr}, 'engine': '有道翻译', 'label': '有道翻译', 'elapsed': round(elapsed, 2)}
+        try:
+            res = youdao.translate_many(cfg, [t for _, t in pairs])
+            elapsed = time.perf_counter() - t0
+            log.info('单句翻译完成：%d 句，用时 %.2f 秒，服务：有道翻译', len(pairs), elapsed)
+            return {'translations': {str(i): tr for (i, _), tr in zip(pairs, res) if tr}, 'engine': '有道翻译', 'label': '有道翻译', 'elapsed': round(elapsed, 2)}
+        except youdao.YoudaoError as e:
+            log.warning('单句有道翻译失败，改用 AI：%s', e)
+    llm.check(s, name)
+    teacher = config.get_teacher(b.get('teacher'))
+    explicit_effort = bool(own_prov and str(own_cue.get('effort') or '').strip())
+    out = llm.translate_cues(
+        s, name, pairs, str(b.get('title') or ''), teacher,
+        context_before=str(b.get('before') or '').strip(),
+        context_after=str(b.get('after') or '').strip(),
+        force_fast_effort=not explicit_effort,
+    )
+    elapsed = time.perf_counter() - t0
+    label = llm.model_label(s, name)
+    log.info('单句翻译完成：%d 句，用时 %.2f 秒，服务：%s', len(pairs), elapsed, label)
+    return {'translations': {str(k): v for k, v in out.items()}, 'engine': config.PROVIDER_NAMES.get(name, name), 'label': label, 'elapsed': round(elapsed, 2)}
 
 
 def do_chat(api, b):
@@ -220,32 +278,35 @@ def do_tts_voices(api, b):
 
 def do_local_asr_status(api, b):
     from core import local_asr
-    return local_asr.status()
+    return local_asr.status(b.get('model'))
 
 
 def do_local_asr_download(api, b):
     from core import jobs, local_asr
     proxy = config.load().get('proxy') or ''
+    mid = str(b.get('model') or 'qwen3_asr')
 
     def run(job):
         try:
-            local_asr.download(job.report, job.cancel, proxy)
+            local_asr.download(job.report, job.cancel, proxy, model_id=mid)
         except local_asr.Cancelled:
             return {'cancelled': True}
-        return local_asr.status()
+        return local_asr.status(mid)
     return {'job': jobs.start('local_asr', run).id}
 
 
 def do_local_asr_delete(api, b):
     from core import local_asr
-    local_asr.delete()
+    mid = str(b.get('model') or 'sensevoice')
+    local_asr.delete(model_id=mid)
     return local_asr.status()
 
 
 def do_local_asr_test(api, b):
     from core import local_asr
+    mid = str(b.get('model') or 'qwen3_asr')
     try:
-        return local_asr.selftest(config.CACHE_DIR / 'audio')
+        return local_asr.selftest(config.CACHE_DIR / 'audio', model_id=mid)
     except ImportError as e:
         raise ValueError('本机识别的组件没有装好：' + str(e)[:120])
 

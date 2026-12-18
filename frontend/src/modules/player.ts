@@ -25,6 +25,8 @@ export interface PlayerBridge {
   runJob: (id: string, label: string, opts?: any) => Promise<boolean>;
   stopTts: () => void;
   isSummaryEditing: () => boolean;
+  reattachJobsForPath?: (path: string) => boolean;
+  applyBgLiveSnapshot?: (path: string, snap: any) => void;
 }
 
 let bridge: PlayerBridge | null = null;
@@ -219,7 +221,7 @@ export async function openPath(path: string): Promise<void> {
     if (seq !== S.openSeq) return;
     const d = await api('open', { path });
     if (seq !== S.openSeq) return;
-    if (S.job && S.jobInfo && S.jobInfo.path !== d.path) {
+    if (S.job && S.jobInfo && S.jobInfo.path.toLowerCase() !== d.path.toLowerCase()) {
       S.detached.set(S.job, S.jobInfo);
       if (S.jobInfo.label !== '正在准备播放…') {
         toast(`《${S.jobInfo.title}》的「${S.jobInfo.label.replace(/[…\s]+$/, '').replace(/中$/, '')}」会在后台接着做，做完会提示你`, { ms: 7000 });
@@ -261,6 +263,7 @@ export async function openPath(path: string): Promise<void> {
     S.pending = d.pending || [];
     S.noSummary = !!d.no_summary;
     S.folderAsr = d.folder_asr || '';
+    S.folderAsrModel = d.folder_asr_model || '';
     $<HTMLButtonElement>('#btnUndo')!.disabled = true;
     $('#empty')!.hidden = true;
     $('#stageMain')!.hidden = false;
@@ -274,6 +277,8 @@ export async function openPath(path: string): Promise<void> {
     bridge?.renderSummary();
     bridge?.renderChat();
     bridge?.updateButtons();
+    const reattached = bridge?.reattachJobsForPath?.(d.path);
+    if (!reattached) bridge?.applyBgLiveSnapshot?.(d.path, d.bg_live);
     updateSaveLabel();
     $<HTMLInputElement>('#optReviewed')!.checked = !!S.doc.reviewed;
     bridge?.renderLibrary();

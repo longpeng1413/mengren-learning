@@ -87,7 +87,7 @@ def maybe_fail(stage):
         raise f[1]
 
 
-def fake_recognise(path, duration, provider, lang, s, cancel, progress, on_cues, teacher=None, title=''):
+def fake_recognise(path, duration, provider, lang, s, cancel, progress, on_cues, teacher=None, title='', local_priority=1):
     calls['asr'] += 1
     seen['asr_provider'] = provider
     seen['asr_pick'] = s['providers']['doubao'].get('pick')
@@ -1099,6 +1099,53 @@ finally:
 check('workflow.st_organize：取消一章后跳过 verify_doubts 且不落盘半截笔记',
       _tc_cancel['status'] == 'cancelled' and _st_vd_calls[0] == 0 and all(not (c.get('md') or '').strip() for c in _after_cancel_chs),
       (_tc_cancel['status'], _st_vd_calls[0], _after_cancel_chs))
+
+# 6. bgqueue 实时字幕快照与 st_transcribe reset / stage_saved 事件
+_live_v = TMP / 'live_stream_test.mp4'
+shutil.copy(ROOT / 'test-media' / '演示视频.mp4', _live_v)
+_live_events = []
+_orig_asr_rec_live = asr.recognise
+_orig_emit_live = bgqueue.events.emit
+_live_mid_snap = [None]
+_live_gate = threading.Event()
+
+
+def _fake_asr_rec_live(media_path, duration, provider, language, settings, cancel, progress, on_cues, teacher=None, title='', local_priority=1):
+    assert local_priority == 0
+    on_cues([{'start': 0.0, 'end': 1.2, 'text': '第一句实时字幕'}])
+    time.sleep(0.05)
+    _live_mid_snap[0] = bgqueue.live_snapshot(str(_live_v))
+    on_cues([{'start': 1.2, 'end': 2.5, 'text': '第二句实时字幕'}])
+    _live_gate.set()
+    return [{'start': 0.0, 'end': 1.2, 'text': '第一句实时字幕'}, {'start': 1.2, 'end': 2.5, 'text': '第二句实时字幕'}]
+
+
+def _cap_emit_live(topic, data=None, *, key=None, immediate=False):
+    if topic == 'bg.items':
+        _live_events.append(data)
+    return _orig_emit_live(topic, data, key=key, immediate=immediate)
+
+
+asr.recognise = _fake_asr_rec_live
+bgqueue.events.emit = _cap_emit_live
+try:
+    bgqueue.add(str(_live_v), ['transcribe'], redo=['transcribe'], lang='zh', provider='local', options={'allow_no_teacher': True})
+    _live_gate.wait(timeout=10.0)
+    _t_live_end = time.time() + 10.0
+    while bgqueue.busy() and time.time() < _t_live_end:
+        time.sleep(0.05)
+finally:
+    asr.recognise = _orig_asr_rec_live
+    bgqueue.events.emit = _orig_emit_live
+Api().call('bg_clear', {})
+_flat_live_items = [e['item'] for ev in _live_events for e in ev.get('items', [])]
+check('bgqueue：实时收集字幕快照并在 st_transcribe 开始发 reset、完成发 stage_saved',
+      _live_mid_snap[0] is not None and _live_mid_snap[0]['cues_active'] is True
+      and len(_live_mid_snap[0]['cues']) == 1 and _live_mid_snap[0]['cues'][0]['text'] == '第一句实时字幕'
+      and any(isinstance(x, dict) and x.get('kind') == 'reset' for x in _flat_live_items)
+      and any(isinstance(x, dict) and x.get('kind') == 'stage_saved' and x.get('stage') == 'transcribe' for x in _flat_live_items)
+      and bgqueue.live_snapshot(str(_live_v)) is None,
+      (_live_mid_snap[0], _flat_live_items))
 
 from core import index as _idx_cleanup  # noqa: E402
 _idx_cleanup.close_all()

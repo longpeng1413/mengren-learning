@@ -52,5 +52,5 @@ def do_library_remove(api, b):
 
 def do_library_set(api, b):
     from core import library
-    library.set_folder(b.get('path') or '', **{k: b[k] for k in ('teacher', 'collapsed', 'name', 'no_summary', 'rule', 'asr') if k in b})
+    library.set_folder(b.get('path') or '', **{k: b[k] for k in ('teacher', 'collapsed', 'name', 'no_summary', 'rule', 'asr', 'asr_model') if k in b})
     return {'groups': library.view() if b.get('refresh') else None}

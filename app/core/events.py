@@ -61,7 +61,7 @@ def _ensure_worker() -> None:
         _thread.start()
 
 
-_INCREMENTAL_TOPICS = frozenset({'job.items'})
+_INCREMENTAL_TOPICS = frozenset({'job.items', 'bg.items'})
 
 
 def _merge_payload(topic: str, old_data: dict, new_data: dict) -> dict:

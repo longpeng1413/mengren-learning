@@ -2943,6 +2943,23 @@ check('events：bgqueue.changed 全量快照合并时覆盖而非拼接',
       len(_bg_ev_calls) == 1 and '"id": "1"' not in _bg_ev_calls[0] and '"id": "2"' in _bg_ev_calls[0] and '"paused": true' in _bg_ev_calls[0],
       _bg_ev_calls)
 
+_bg_item_ev_calls = []
+
+
+class _BgItemFakeWin:
+    def evaluate_js(self, js):
+        _bg_item_ev_calls.append(js)
+
+
+events.attach(_BgItemFakeWin())
+events.emit('bg.items', {'id': 'j1', 'path': 'a.mp4', 'items': [{'seq': 1, 'item': {'kind': 'cue'}}]}, key='j1')
+events.emit('bg.items', {'id': 'j1', 'path': 'a.mp4', 'items': [{'seq': 2, 'item': {'kind': 'cue'}}]}, key='j1')
+time.sleep(0.28)
+events.stop()
+check('events：bg.items 增量推送合并时拼接 items 而非覆盖',
+      len(_bg_item_ev_calls) == 1 and '"seq": 1' in _bg_item_ev_calls[0] and '"seq": 2' in _bg_item_ev_calls[0],
+      _bg_item_ev_calls)
+
 # (6) tasks.classify：MediaError / AuthError / BookError / OcrError 分类回归
 _c_ff = tasks.classify(media.MediaError('找不到 ffmpeg，请先安装 ffmpeg', code='config'))
 _c_ff_plain = tasks.classify(media.MediaError('找不到 ffmpeg，请先安装 ffmpeg'))
@@ -3210,6 +3227,7 @@ check('Api.call：优先分派实例 __dict__ 中的 do_* 兼容打桩', _stub_r
 _expected_plan_a = {
     'correct': ('gemini', 'gemini-4-hydrogen', 'low'),
     'translate': ('gemini', 'gemini-3.8-flash', 'low'),
+    'cue_translate': ('gemini', 'gemini-3.5-flash-lite', 'low'),
     'summary': ('gemini', 'gemini-4-carbon', 'high'),
     'review': ('gemini', 'gemini-4-carbon', 'high'),
     'terms': ('gemini', 'gemini-4-hydrogen', 'medium'),
@@ -3221,7 +3239,7 @@ _expected_plan_a = {
 }
 _plan_a_ok = (
     'gemini' in config.EFFORT_PROVIDERS
-    and len(config.GEMINI_PLAN_A) == 10
+    and len(config.GEMINI_PLAN_A) == 11
     and all(
         (config.GEMINI_PLAN_A[k]['provider'], config.GEMINI_PLAN_A[k]['model'], config.GEMINI_PLAN_A[k]['effort']) == v
         for k, v in _expected_plan_a.items()
@@ -3370,6 +3388,524 @@ check('release.ffmpeg_files()：拒绝动态链接版 ffmpeg DLL，放行纯静�
       '动态链接版 ffmpeg' in _dyn_err
       and set(_sta_files.keys()) == {'ffmpeg.exe', 'ffprobe.exe', 'LICENSE'},
       (_dyn_err, _sta_files))
+
+# (11) 单句翻译极速通道、连接池复用与 Gemini minimal 映射
+import threading as _th_cue
+_sess_a, _sess_b, _sess_px = [], [], []
+def _grab_a():
+    _sess_a.append(llm._session(''))
+def _grab_b():
+    _sess_b.append(llm._session(''))
+    _sess_px.append(llm._session('http://127.0.0.1:7890'))
+_t1 = _th_cue.Thread(target=_grab_a); _t2 = _th_cue.Thread(target=_grab_b)
+_t1.start(); _t1.join(); _t2.start(); _t2.join()
+check('llm._session：跨线程同代理共享连接池、不同代理隔离、禁用 Cookie',
+      len(_sess_a) == 1 and len(_sess_b) == 1 and len(_sess_px) == 1
+      and _sess_a[0] is _sess_b[0] and _sess_a[0] is not _sess_px[0]
+      and _sess_a[0].cookies.get_policy().allowed_domains() == (),
+      (_sess_a, _sess_b, _sess_px))
+
+check('llm._gemini_thinking_level：支持 minimal 映射与非支持模型自动降级',
+      llm._gemini_thinking_level('gemini-3.5-flash-lite', 'minimal') == 'minimal'
+      and llm._gemini_thinking_level('gemini-3.6-flash', 'minimal') == 'minimal'
+      and llm._gemini_thinking_level('gemini-flash-lite-latest', 'minimal') == 'minimal'
+      and llm._gemini_thinking_level('gemini-3.8-flash', 'minimal') == 'low'
+      and llm._gemini_thinking_level('gemini-4-carbon', 'minimal') == 'low'
+      and llm._gemini_thinking_level('gemini-2.5-pro', 'minimal') == '',
+      [llm._gemini_thinking_level(m, 'minimal') for m in (
+          'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-flash-lite-latest',
+          'gemini-3.8-flash', 'gemini-4-carbon', 'gemini-2.5-pro')])
+
+_cue_calls = []
+_orig_complete_cue = llm.complete
+def _stub_complete_cue(settings, name, messages, json_mode=False, cancel=None):
+    _cue_calls.append({
+        'name': name,
+        'effort': (settings.get('providers') or {}).get(name, {}).get('effort'),
+        'json_mode': json_mode,
+        'messages': messages,
+    })
+    if not json_mode:
+        return '"这是测试译文。"'
+    return '{"译文": {"0": "第一句译文", "1": "第二句译文"}}'
+
+llm.complete = _stub_complete_cue
+try:
+    _big_teacher = {
+        'name': '测试老师',
+        'terms': 'Agent, Guardrail\n错词 => 正词',
+        'notes': '冗长参考资料' * 2000,
+    }
+    _cfg_gem = config.merge_dict(config.DEFAULTS, {
+        'providers': {'gemini': {'key': 'AIza-test', 'chat_model': 'gemini-3.5-flash-lite', 'effort': 'high'}},
+    })
+    _out_single = llm.translate_cues(
+        _cfg_gem, 'gemini', [(3, 'And every engineer is an agent.')],
+        '测试课程', _big_teacher, context_before='Before line', context_after='After line',
+    )
+    _c1 = _cue_calls[-1]
+    _c1_txt = '\n'.join(m['content'] for m in _c1['messages'])
+
+    _cfg_gpt_high = config.merge_dict(config.DEFAULTS, {
+        'providers': {'chatgpt': {'oauth': {'refresh': 'r'}, 'chat_model': 'gpt-6.1-terra'}},
+    })
+    _cfg_gpt_high['providers']['chatgpt']['effort'] = 'high'
+    llm.translate_cues(_cfg_gpt_high, 'chatgpt', [(0, 'Hello')], '测试课程', _big_teacher)
+    _c2 = _cue_calls[-1]
+
+    _cfg_gpt_none = config.merge_dict(config.DEFAULTS, {
+        'providers': {'chatgpt': {'oauth': {'refresh': 'r'}, 'chat_model': 'gpt-6.1-terra'}},
+    })
+    _cfg_gpt_none['providers']['chatgpt']['effort'] = 'none'
+    _out_multi = llm.translate_cues(
+        _cfg_gpt_none, 'chatgpt', [(0, 'Hello'), (1, 'World')], '测试课程', _big_teacher,
+    )
+    _c3 = _cue_calls[-1]
+    _c3_txt = '\n'.join(m['content'] for m in _c3['messages'])
+
+    check('llm.translate_cues：单句走纯文本极速通道、剥离引号、剔除冗长 notes、压低思考强度',
+          _out_single == {3: '这是测试译文。'}
+          and _c1['json_mode'] is False
+          and _c1['effort'] == 'minimal'
+          and '冗长参考资料' not in _c1_txt
+          and 'Agent' in _c1_txt
+          and _c2['effort'] == 'low'
+          and _out_multi == {0: '第一句译文', 1: '第二句译文'}
+          and _c3['json_mode'] is True
+          and _c3['effort'] == 'none'
+          and '冗长参考资料' not in _c3_txt,
+          (_out_single, _c1, _c2, _out_multi, _c3))
+
+    _orig_cfg_load = config.load
+    _orig_get_teacher = config.get_teacher
+    config.load = lambda: config.merge_dict(config.DEFAULTS, {
+        'cue_translate': 'ai',
+        'providers': {'chatgpt': {'oauth': {'refresh': 'r'}, 'chat_model': 'gpt-6.1-terra'}},
+        'ai_tasks': {'translate': {'provider': 'chatgpt', 'model': 'gpt-6.1-terra', 'effort': 'high'}},
+    })
+    config.get_teacher = lambda tid: _big_teacher
+    try:
+        _api_cue_res = Api().call('translate_cues', {
+            'items': [{'i': 5, 'text': 'Agents write code fast.'}],
+            'before': 'Prev.', 'after': 'Next.', 'title': 'Demo', 'teacher': 't1',
+        })
+    finally:
+        config.load = _orig_cfg_load
+        config.get_teacher = _orig_get_teacher
+
+    check('Api.translate_cues(ai)：调用极速通道并返回 translations/engine/elapsed',
+          _api_cue_res.get('translations') == {'5': '这是测试译文。'}
+          and 'ChatGPT' in str(_api_cue_res.get('engine'))
+          and isinstance(_api_cue_res.get('elapsed'), float),
+          _api_cue_res)
+
+    _cfg_cue_inherit = config.merge_dict(config.DEFAULTS, {
+        'providers': {'chatgpt': {'oauth': {'refresh': 'r'}, 'chat_model': 'gpt-6.1-sol'}},
+        'ai_tasks': {'translate': {'provider': 'chatgpt', 'model': 'gpt-6.1-terra', 'effort': 'low'},
+                     'cue_translate': {'provider': '', 'model': '', 'effort': ''}},
+    })
+    _cfg_cue_own = config.merge_dict(config.DEFAULTS, {
+        'providers': {'gemini': {'key': 'AIza-test', 'chat_model': 'gemini-3.8-flash'}},
+        'ai_tasks': {'translate': {'provider': 'chatgpt', 'model': 'gpt-6.1-terra', 'effort': 'low'},
+                     'cue_translate': {'provider': 'gemini', 'model': 'gemini-3.5-flash-lite', 'effort': 'medium'}},
+    })
+    check('config.task_ai(cue_translate)：未单独指定时继承 translate，单独指定时独立生效',
+          config.task_ai(_cfg_cue_inherit, 'cue_translate') == ('chatgpt', 'gpt-6.1-terra', 'low')
+          and config.task_ai(_cfg_cue_own, 'cue_translate') == ('gemini', 'gemini-3.5-flash-lite', 'medium'),
+          (config.task_ai(_cfg_cue_inherit, 'cue_translate'), config.task_ai(_cfg_cue_own, 'cue_translate')))
+
+    _orig_cfg_load2 = config.load
+    _orig_get_teacher2 = config.get_teacher
+    config.load = lambda: config.merge_dict(config.DEFAULTS, {
+        'cue_translate': 'auto',
+        'providers': {
+            'youdao': {'app_id': 'yd-id', 'key': 'yd-key'},
+            'gemini': {'key': 'AIza-test', 'chat_model': 'gemini-3.8-flash'},
+        },
+        'ai_tasks': {
+            'translate': {'provider': 'chatgpt', 'model': 'gpt-6.1-terra', 'effort': 'low'},
+            'cue_translate': {'provider': 'gemini', 'model': 'gemini-3.5-flash-lite', 'effort': 'medium'},
+        },
+    })
+    config.get_teacher = lambda tid: _big_teacher
+    try:
+        _api_cue_own_res = Api().call('translate_cues', {
+            'items': [{'i': 7, 'text': 'Independent single cue model.'}],
+            'title': 'Demo', 'teacher': '',
+        })
+        _c_own = _cue_calls[-1]
+    finally:
+        config.load = _orig_cfg_load2
+        config.get_teacher = _orig_get_teacher2
+
+    check('Api.translate_cues(cue_translate 独立指定 AI)：覆盖有道 auto 并尊重自选思考强度',
+          _api_cue_own_res.get('translations') == {'7': '这是测试译文。'}
+          and _api_cue_own_res.get('engine') == 'Gemini'
+          and 'gemini-3.5-flash-lite' in str(_api_cue_own_res.get('label'))
+          and _c_own['effort'] == 'medium',
+          (_api_cue_own_res, _c_own))
+finally:
+    llm.complete = _orig_complete_cue
+
+# ------------------------------------------------- Qwen3-ASR 0.6B 热词模型专项测试 ----
+check('local_asr.default_model_for：中文默认升级为 qwen3_asr，英文默认 parakeet_en，兼容输入法别名',
+      local_asr.default_model_for('zh') == 'qwen3_asr'
+      and local_asr.default_model_for('en') == 'parakeet_en'
+      and local_asr.default_model_for('zh', 'qwen3-asr-0.6b') == 'qwen3_asr'
+      and local_asr.default_model_for('zh', 'sensevoice') == 'sensevoice')
+
+_hw_clean = local_asr.prepare_hotwords(['峰级线', '的', '123', 'BTC', 'btc', 'K线动能', '破级', '这是一个超过二十四个字非常长根本不是专有名词术语的句子说明'])
+check('local_asr.prepare_hotwords：保留中英专有术语、忽略大小写去重、过滤单字纯数字与超长句',
+      _hw_clean == ['峰级线', 'BTC', 'K线动能', '破级'], _hw_clean)
+
+_echo_hws = ['中证1000股指期货', '币安', 'OKX', 'UU远程', '猛人学习', '峰级线', 'GitHub', 'ChatGPT']
+check('local_asr._is_hotword_echo：拦截短音频背诵热词小抄幻觉，不误伤正常讲课句子',
+      local_asr._is_hotword_echo('中证1000股指期货 币安 OKX UU远程 猛人学习 峰级线 GitHub ChatGPT。', 1.2, _echo_hws)
+      and not local_asr._is_hotword_echo('今天我们用猛人学习整理峰级线和币安的复盘视频。', 4.0, _echo_hws))
+
+check('local_asr._has_speech：纯静音或极微弱底噪跳过推理，正常声音放行',
+      not local_asr._has_speech(_np.zeros(local_asr.SR * 2, dtype=_np.float32))
+      and not local_asr._has_speech(_np.ones(local_asr.SR * 2, dtype=_np.float32) * 0.001)
+      and local_asr._has_speech(_np.sin(2 * _np.pi * 300 * _np.arange(local_asr.SR) / local_asr.SR).astype(_np.float32) * 0.2))
+
+check('local_asr._strip_archive_root：保留 tokenizer 子目录相对路径并拦截路径穿越',
+      local_asr._strip_archive_root('sherpa-onnx-qwen3/tokenizer/vocab.json') == 'tokenizer/vocab.json'
+      and local_asr._strip_archive_root('sherpa-onnx-qwen3/encoder.int8.onnx') == 'encoder.int8.onnx'
+      and local_asr._strip_archive_root('sherpa-onnx-qwen3/../evil.onnx') == ''
+      and local_asr._strip_archive_root('onlyroot') == '')
+
+# 无逐字 timestamps 的句级时间戳对齐：前 1.0 秒静音 + 2.0 秒说话 + 0.6 秒换气停顿 + 2.0 秒说话 + 0.8 秒尾静音
+_rng_q = _np.random.default_rng(7)
+_q_seg = _np.concatenate([
+    _np.zeros(int(local_asr.SR * 1.0), dtype=_np.float32),
+    _rng_q.uniform(-0.35, 0.35, int(local_asr.SR * 2.0)).astype(_np.float32),
+    _np.zeros(int(local_asr.SR * 0.6), dtype=_np.float32),
+    _rng_q.uniform(-0.35, 0.35, int(local_asr.SR * 2.0)).astype(_np.float32),
+    _np.zeros(int(local_asr.SR * 0.8), dtype=_np.float32),
+])
+_q_sents = local_asr._sentences_by_pauses('大家好今天讲峰级线。然后再看回撤的结构。', _q_seg, 10.0, 16.4, 'zh')
+check('local_asr._sentences_by_pauses：掐掉首尾静音并将句间时间戳吸附到段内真实换气停顿',
+      len(_q_sents) == 2
+      and 10.8 <= _q_sents[0][0] <= 11.1
+      and 12.85 <= _q_sents[0][1] <= 13.15
+      and 13.45 <= _q_sents[1][0] <= 13.75
+      and 15.5 <= _q_sents[1][1] <= 15.85,
+      _q_sents)
+
+# asr.recognise_local：自动把老师术语表里的专用术语传给 Qwen3-ASR hotwords，并执行 =>! 直接替换
+_captured_local = {}
+_orig_find_m = local_asr.find_model
+_orig_trans_m = local_asr.transcribe
+_orig_ext_wav = asr.media.extract_wav
+try:
+    local_asr.find_model = lambda mid='': TMP / 'fake_qwen'
+    asr.media.extract_wav = lambda p, dur, prog, cancel: TMP / 'fake.wav'
+    def _fake_local_transcribe(wav, language='zh', cancel=None, progress=None, on_cues=None, model_dir=None, model_id='', hotwords=None, priority=1, locked_words=None):
+        _captured_local['model_id'] = model_id
+        _captured_local['hotwords'] = list(hotwords or [])
+        _captured_local['priority'] = priority
+        _captured_local['locked_words'] = list(locked_words or [])
+        if progress:
+            progress(0.0, '开始')
+            progress(0.5, '一半')
+        cues = [{'start': 0.5, 'end': 2.5, 'text': '这里讲托破旋和峰级线。'}]
+        if on_cues:
+            on_cues(cues)
+        return cues
+    local_asr.transcribe = _fake_local_transcribe
+    _got_stream = []
+    _prog_vals = []
+    _res_cues = asr.recognise_local(
+        'demo.mp4', 5.0, 'zh', config.DEFAULTS, threading.Event(), lambda f, m=None, e=None: _prog_vals.append(f), _got_stream.extend,
+        teacher={'name': '峰级老师', 'terms': '峰级线, 破级\n风级 => 峰级\n托破旋 =>! 拓扑学'}, title='第一课',
+        local_priority=0,
+    )
+    check('asr.recognise_local：中文默认走 qwen3_asr、注入术语热词并生效 =>! 强替换，模型就绪时进度从 0~0.05 起跳并透传 priority',
+          _captured_local.get('model_id') == 'qwen3_asr'
+          and _captured_local.get('hotwords') == ['峰级线', '破级', '峰级', '拓扑学']
+          and _captured_local.get('priority') == 0
+          and _res_cues[0]['text'] == '这里讲拓扑学和峰级线。'
+          and _prog_vals[0] == 0.0 and 0.04 <= _prog_vals[1] <= 0.06 and abs(_prog_vals[-2] - 0.525) < 0.01 and _prog_vals[-1] == 1.0,
+          (_captured_local, _res_cues, _prog_vals))
+finally:
+    local_asr.find_model = _orig_find_m
+    local_asr.transcribe = _orig_trans_m
+    asr.media.extract_wav = _orig_ext_wav
+
+# local_asr：活跃使用期间不被 _idle_release 误释放；前台 priority=1 抢占并让后台 priority=0 自动让路
+_orig_idle_sec = local_asr.IDLE
+_orig_rec_fn = local_asr._recognizer
+_orig_iter_fn = local_asr._iter_wav_chunks
+try:
+    local_asr.IDLE = 0.05
+    local_asr._rec.update({'r': object(), 'lang': 'zh', 'model_id': 'sensevoice', 'used': time.time() - 10, 'timer': None, 'active': 1})
+    local_asr._idle_release()
+    time.sleep(1.1)
+    _kept_while_active = local_asr._rec['r'] is not None
+    local_asr._rec.update({'r': None, 'model_id': '', 'active': 0, 'timer': None})
+    check('local_asr：模型活跃使用期间不被 _idle_release 误释放', _kept_while_active)
+finally:
+    local_asr.IDLE = _orig_idle_sec
+    local_asr._rec.update({'r': None, 'model_id': '', 'active': 0, 'timer': None})
+
+class _SchedDummyResult:
+    def __init__(self, txt):
+        self.tokens = [txt]
+        self.timestamps = [0.1]
+        self.text = txt
+
+class _SchedDummyStream:
+    def __init__(self):
+        self.txt = '测试句。'
+    def set_option(self, k, v):
+        pass
+    def accept_waveform(self, sr, seg):
+        pass
+    @property
+    def result(self):
+        return _SchedDummyResult(self.txt)
+
+class _SchedDummyRec:
+    def create_stream(self):
+        return _SchedDummyStream()
+    def decode_stream(self, s):
+        time.sleep(0.06)
+
+_sched_order = []
+_bg_entered = threading.Event()
+_orig_find_s = local_asr.find_model
+try:
+    local_asr.find_model = lambda mid='': TMP / 'fake_sv'
+    local_asr._recognizer = lambda d, lang, mid='sensevoice': _SchedDummyRec()
+    def _fake_iter_sched(wav, lo_s=10.0, max_s=20.0):
+        tag = 'bg' if 'bg' in str(wav) else 'fg'
+        chunks_n = 4 if tag == 'bg' else 2
+        for k in range(chunks_n):
+            if tag == 'bg' and k == 0:
+                _bg_entered.set()
+            _sched_order.append((tag, k))
+            yield k * 1600, (k + 1) * 1600, 0.5, _np.ones(1600, dtype=_np.float32) * 0.2, chunks_n * 1600, (k == chunks_n - 1)
+    local_asr._iter_wav_chunks = _fake_iter_sched
+    _bg_res, _fg_res = [], []
+    _t_bg_s = threading.Thread(target=lambda: _bg_res.extend(local_asr.transcribe(TMP / 'bg.wav', 'zh', model_id='sensevoice', priority=0)))
+    _t_bg_s.start()
+    _bg_entered.wait(timeout=2.0)
+    time.sleep(0.02)
+    _t_fg_s = threading.Thread(target=lambda: _fg_res.extend(local_asr.transcribe(TMP / 'fg.wav', 'zh', model_id='sensevoice', priority=1)))
+    _t_fg_s.start()
+    _t_fg_s.join(timeout=5.0)
+    _t_bg_s.join(timeout=5.0)
+    _fg_idxs = [idx for idx, (tag, _) in enumerate(_sched_order) if tag == 'fg']
+    _bg_after_fg = [idx for idx, (tag, _) in enumerate(_sched_order) if tag == 'bg' and idx > max(_fg_idxs)]
+    check('local_asr：后台 priority=0 运行中途遇前台 priority=1 自动让路，前台先完成且后台无缝接续',
+          len(_fg_res) == 2 and len(_bg_res) == 4 and len(_fg_idxs) == 2 and len(_bg_after_fg) >= 1,
+          (_sched_order, len(_fg_res), len(_bg_res)))
+finally:
+    local_asr.find_model = _orig_find_s
+    local_asr._recognizer = _orig_rec_fn
+    local_asr._iter_wav_chunks = _orig_iter_fn
+    local_asr.release()
+
+# ------------------------------------------------- 猛人输入法 v0.6.10/v0.6.11 移植专项测试 ----
+from core import cn_itn  # noqa: E402
+
+# 1. 中文数字 ITN 全量正例（移植自猛人输入法 itn.rs）
+_itn_pos_cases = [
+    ('百分之五十', '50%'), ('百分之三点五', '3.5%'), ('百分之零点零五', '0.05%'),
+    ('百分之百', '100%'), ('负百分之二点五', '-2.5%'), ('三点一四', '3.14'),
+    ('零点五', '0.5'), ('负五度', '-5度'), ('负三点二', '-3.2'), ('一点五倍', '1.5倍'),
+    ('零点六点一零', '0.6.10'), ('升级到零点六点一零正式版', '升级到0.6.10正式版'),
+    ('一点五分钟', '1.5分钟'), ('负十度', '-10度'), ('负十元', '-10元'), ('负十倍', '-10倍'),
+    ('零下五度', '零下5度'), ('一点五十元', '1.50元'), ('两点三十块', '2.30块'),
+    ('一点十五倍', '1.15倍'), ('一点五元', '1.5元'), ('涨了三点五点位', '涨了3.5点位'),
+    ('跌了零点五点位', '跌了0.5点位'), ('百分之三点五点位', '3.5%点位'),
+    ('下午三点十五楼见', '下午3点15楼见'), ('上午十点十二楼开会', '上午10点12楼开会'),
+    ('中午十二点三十度', '中午12点30度'), ('下午三点二十五度', '下午3点25度'),
+    ('早上八点十五度', '早上8点15度'), ('晚上八点三十岁生日', '晚上8点30岁生日'),
+    ('这两点二十页写不完', '这两点20页写不完'), ('下午三点二十万达广场见', '下午3点20万达广场见'),
+    ('背负十万元', '背负10万元'), ('欺负三岁小孩', '欺负3岁小孩'), ('辜负五年青春', '辜负5年青春'),
+    ('担负二十人', '担负20人'), ('正负五度', '正负5度'), ('正负百分之五', '正负5%'),
+    ('误差正负零点五', '误差正负0.5'), ('十五千克', '15千克'), ('二十五千米', '25千米'),
+    ('三十二千克', '32千克'), ('一百零五千瓦', '105千瓦'), ('五十千克', '50千克'),
+    ('一点五千米', '1.5千米'), ('零点五千克', '0.5千克'), ('三点二千瓦', '3.2千瓦'),
+    ('二零二六年十二月十七日', '2026年12月17日'), ('一九九八年三月五号', '1998年3月5号'),
+    ('十月一日', '10月1日'), ('二零二六年一月', '2026年1月'), ('从一月到三月', '从1月到3月'),
+    ('一月和二月', '1月和2月'), ('下午三点半', '下午3点半'), ('下午两点十分', '下午2点10分'),
+    ('上午十点十分', '上午10点10分'), ('十二点零五', '12点05'), ('下午三点零五', '下午3点05'),
+    ('早上八点零五', '早上8点05'), ('三点十五分', '3点15分'), ('三点零五分', '3点05分'),
+    ('十点二十', '10点20'), ('三十分钟', '30分钟'), ('十五分钟级别', '15分钟级别'),
+    ('十秒', '10秒'), ('三百毫秒', '300毫秒'), ('八小时', '8小时'), ('一秒钟', '1秒钟'),
+    ('一分钟', '1分钟'), ('一小时', '1小时'), ('一元', '1元'), ('一美元', '1美元'),
+    ('一GB内存和一ms延迟', '1GB内存和1ms延迟'), ('中证一千', '中证1000'), ('两百日均线', '200日均线'),
+    ('五日线', '5日线'), ('十日线', '10日线'), ('二十日线', '20日线'), ('两千五百元', '2500元'),
+    ('一千二', '1200'), ('三千五', '3500'), ('三万', '3万'), ('十万', '10万'), ('两千万', '2000万'),
+    ('五亿', '5亿'), ('一点五亿', '1.5亿'), ('三万五', '3.5万'), ('三万五千二百', '35200'),
+    ('壹佰贰拾元', '120元'), ('放肆十分钟', '放肆10分钟'), ('与虎为伍十年', '与虎为伍10年'),
+    ('水陆十公里', '水陆10公里'), ('零点六点二一直很稳', '0.6.2一直很稳'),
+    ('零点六点二一下就好了', '0.6.2一下就好了'), ('零点六点二一般不卡', '0.6.2一般不卡'),
+    ('一点零点零一直很好用', '1.0.0一直很好用'), ('升级到零点六点一零一天了', '升级到0.6.10一天了'),
+    ('零点六点九陆陆续续更新', '0.6.9陆陆续续更新'), ('关键一点一分钟讲完', '关键一点1分钟讲完'),
+    ('一二三四五', '12345'), ('零零零三零零', '000300'), ('五倍', '5倍'), ('五块', '5块'),
+    ('五天', '5天'), ('买两手', '买2手'), ('第十二集', '第12集'), ('第一百条', '第100条'),
+]
+_itn_pos_fail = [(a, b, cn_itn.normalize_text(a)) for a, b in _itn_pos_cases if cn_itn.normalize_text(a) != b]
+check(f'cn_itn：全部 {len(_itn_pos_cases)} 条数字/金融/时间/版本号正例精准转换', not _itn_pos_fail, _itn_pos_fail[:5])
+
+# 2. 中文数字 ITN 全量反例零误杀（移植自猛人输入法 itn.rs）
+_itn_keep_cases = [
+    '一心一意', '三心二意', '七上八下', '不三不四', '一模一样', '十全十美', '万无一失', '千方百计',
+    '九牛一毛', '独一无二', '一举两得', '五湖四海', '一五一十', '一清二楚', '七零八落', '三三两两',
+    '七七八八', '测试一下', '给我发一个文件', '一起去', '一般情况', '万一失败', '十分满意',
+    '我一点都不急', '好一点', '差一点', '快一点', '一点儿', '一点点', '有点问题', '归零轴',
+    '清零', '零件', '零售', '零碎', '第一版', '第一点。第二点？', '第三轮', '找张三', '李四来了',
+    '星期三', '周五开会', '七八个', '两三个', '三五个', '一两个', '三四个', '五六个', '十几个',
+    '几十个', '几百个', '上千个', '好几个', '五四运动', '九一八', '七七事变', '一二九',
+    '做好两手准备', '三天打鱼两天晒网', '二手房', '三角形', '大陆登陆元宇宙收拾队伍', '千万别忘了',
+    '两三千块', '五六百人', '三五万', '七八十岁', '一两百米', '十五六岁', '二十几岁', '七八月份',
+    '说两点建议', '这两点十分重要', '有两点十分关键', '一点二点三点', '零点一点二点',
+    '上午九点十点十一点都有空', '下午三点四点五点都行', '二十零', '一百零', '十万零', '两亿零',
+    '读书拾零', '零十', '零万', '零亿', '零五百', '重拾一贯作风', '重拾一点信心', '捡拾一片落叶',
+    '百分之零点几', '百分之三点几', '百分之一点多', '负百分之三点几', '十五六万', '二十七八万',
+    '十二三亿', '一百五六十', '一千两三百', '一万两三千', '两百七八十', '三四五百块', '百八十',
+    '千八百', '数十万', '数十年', '数十亿', '数十倍', '数十分钟', '大三周一有课', '初二周五放假',
+    '海陆分界线', '零元购', '两点一线', '三点一线', '一点一滴', '这两点一天说不完',
+    '有三点一页写不下', '最后一点一年后验证', '英语四六级', '四六级', '三天两头', '五十步笑百步',
+    '三步并作两步', '一目十行', '五月天', '十一国庆节',
+]
+_itn_keep_fail = [(s, cn_itn.normalize_text(s)) for s in _itn_keep_cases if cn_itn.normalize_text(s) != s]
+check(f'cn_itn：全部 {len(_itn_keep_cases)} 条成语/约数/序数/泛指反例 100% 零误杀', not _itn_keep_fail, _itn_keep_fail[:5])
+
+# 3. 术语表金钟罩锁定 + 严格幂等 + 安全标点归一化
+_locked_out = cn_itn.normalize_text('看十五分钟级别的二反转和归零轴，聊百分之三点五。', locked_words=['二反转', '归零轴'])
+_idem_src = '2026年12月17日 3.5% 中证1000 0.6.10 3.5万 1.5亿'
+_punc_ok = (
+    cn_itn.normalize_punctuation('，你好。。') == '你好。'
+    and cn_itn.normalize_punctuation('、第一点。，第二点？？') == '第一点。第二点？'
+    and cn_itn.normalize_punctuation('等等……升级到0.6.9...') == '等等……升级到0.6.9...'
+    and cn_itn.normalize_punctuation('../src and 1..10 ...? etc., more') == '../src and 1..10 ...? etc., more'
+)
+check('cn_itn：术语表金钟罩保护、阿拉伯数字严格幂等、标点归一化保省略号与路径',
+      _locked_out == '看15分钟级别的二反转和归零轴，聊3.5%。'
+      and cn_itn.normalize_text(_idem_src) == _idem_src
+      and cn_itn.normalize_text(cn_itn.normalize_text('二零二六年十二月十七日百分之三点五中证一千')) == '2026年12月17日3.5%中证1000'
+      and _punc_ok,
+      (_locked_out, _punc_ok))
+
+# 4. 高纯热词过滤（上限 16 词 + 过滤首尾 28 虚词）
+_hw_20 = [f'专词{chr(0x4e00 + k)}线' for k in range(20)] + ['的峰级', '破级了', '在均线']
+_hw_pure = local_asr.prepare_hotwords(_hw_20)
+check('local_asr.prepare_hotwords：收紧至 16 词高纯 Prompt 并过滤首尾虚词碎片',
+      len(_hw_pure) == 16 and '的峰级' not in _hw_pure and '破级了' not in _hw_pure and '在均线' not in _hw_pure,
+      _hw_pure)
+
+# 5. 音频预处理（P90 抗脉冲静音裁剪 + 低增益温和归一化）
+_pulse_seg = _np.zeros(int(local_asr.SR * 3.0), dtype=_np.float32)
+_pulse_seg[int(local_asr.SR * 0.1)] = 0.95  # 单点按键脉冲
+_pulse_seg[int(local_asr.SR * 1.0):int(local_asr.SR * 2.0)] = 0.015  # 轻声人声
+_trimmed_s, _ts0, _ts1 = local_asr._trim_edge_silence(_pulse_seg)
+_low_sig = _np.ones(local_asr.SR, dtype=_np.float32) * 0.02
+_norm_low = local_asr._normalize_low_gain(_low_sig)
+_normal_sig = _np.ones(local_asr.SR, dtype=_np.float32) * 0.35
+_norm_keep = local_asr._normalize_low_gain(_normal_sig)
+check('local_asr：抗脉冲静音裁剪不误切轻声人声并保 140ms 护边；低增益温和放大且正常音量零拷贝',
+      _ts1 >= int(local_asr.SR * 2.0) and abs(float(_np.max(_norm_low)) - 0.24) < 1e-3 and _norm_keep is _normal_sig,
+      (_ts0, _ts1, float(_np.max(_norm_low))))
+
+# 6. Qwen3-ASR 长窗自然停顿切段（7s/900ms Pause vs 18s Forced）与跨段标点衔接
+import wave as _wave  # noqa: E402
+def _write_test_wav(path, arr):
+    pcm = (_np.clip(arr, -1.0, 1.0) * 32767.0).astype(_np.int16)
+    with _wave.open(str(path), 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(local_asr.SR)
+        wf.writeframes(pcm.tobytes())
+
+_wav_pause = TMP / 'qwen_pause_test.wav'
+_write_test_wav(_wav_pause, _np.concatenate([
+    _np.ones(int(local_asr.SR * 9.0), dtype=_np.float32) * 0.2,
+    _np.zeros(int(local_asr.SR * 1.2), dtype=_np.float32),
+    _np.ones(int(local_asr.SR * 5.0), dtype=_np.float32) * 0.2,
+]))
+_p_chunks = list(local_asr._iter_qwen_chunks(_wav_pause))
+_wav_forced = TMP / 'qwen_forced_test.wav'
+_write_test_wav(_wav_forced, _np.ones(int(local_asr.SR * 22.0), dtype=_np.float32) * 0.2)
+_f_chunks = list(local_asr._iter_qwen_chunks(_wav_forced))
+check('local_asr._iter_qwen_chunks：9s+1.2s 停顿走 pause 切分且留 200ms 护边，22s 连续说话走 12~18s forced 强切',
+      len(_p_chunks) == 2 and _p_chunks[0][3] == 'pause' and 9.1 <= _p_chunks[0][1] / local_asr.SR <= 9.65
+      and len(_f_chunks) == 2 and _f_chunks[0][3] == 'forced' and 12.0 <= _f_chunks[0][1] / local_asr.SR <= 18.0,
+      ([(_c[1] / local_asr.SR, _c[3]) for _c in _p_chunks], [(_c[1] / local_asr.SR, _c[3]) for _c in _f_chunks]))
+
+check('local_asr._join_boundary_text：forced 粘着词无缝续接、pause 仅 14 前导词降逗号且不伤正常结句',
+      local_asr._join_boundary_text('我们看这个的。', '，结构很重要。', 'forced') == '我们看这个的结构很重要。'
+      and local_asr._join_boundary_text('今天讲完了。', '明天见。', 'forced') == '今天讲完了，明天见。'
+      and local_asr._join_boundary_text('因为。', '今天涨了。', 'pause') == '因为，今天涨了。'
+      and local_asr._join_boundary_text('有根据。', '所以放心。', 'pause') == '有根据。所以放心。')
+
+# 7. 回声幻觉无热词重试挽回原话（严禁直接清空）
+class _EchoRetryStream:
+    def __init__(self):
+        self.hw = ''
+    def set_option(self, k, v):
+        if k == 'hotwords':
+            self.hw = v
+    def accept_waveform(self, sr, seg):
+        pass
+    @property
+    def result(self):
+        txt = '中证1000股指期货 币安 OKX UU远程 猛人学习 峰级线。' if self.hw else '今天看百分之三点五的二反转。'
+        return _SchedDummyResult(txt) if False else type('R', (), {'tokens': [], 'timestamps': [], 'text': txt})()
+
+class _EchoRetryRec:
+    def __init__(self):
+        self.calls = []
+    def create_stream(self):
+        return _EchoRetryStream()
+    def decode_stream(self, s):
+        self.calls.append(bool(s.hw))
+
+_echo_rec = _EchoRetryRec()
+_orig_q_iter = local_asr._iter_qwen_chunks
+_orig_find_e = local_asr.find_model
+_orig_rec_e = local_asr._recognizer
+try:
+    local_asr.find_model = lambda mid='': TMP / 'fake_qwen'
+    local_asr._recognizer = lambda d, lang, mid='qwen3_asr': _echo_rec
+    local_asr._iter_qwen_chunks = lambda p: [(0, local_asr.SR * 2, 1.0, 'eof', _np.ones(local_asr.SR * 2, dtype=_np.float32) * 0.2, local_asr.SR * 2, True)]
+    _retry_out = local_asr.transcribe(
+        TMP / 'echo.wav', 'zh', model_id='qwen3_asr',
+        hotwords=['中证1000股指期货', '币安', 'OKX', 'UU远程', '猛人学习', '峰级线'],
+        locked_words=['二反转'],
+    )
+    check('local_asr.transcribe：检出热词回声幻觉后自动无热词重试挽回原话，并执行带金钟罩的数字 ITN',
+          _echo_rec.calls == [True, False]
+          and len(_retry_out) == 1
+          and _retry_out[0]['text'] == '今天看3.5%的二反转。',
+          (_echo_rec.calls, _retry_out))
+finally:
+    local_asr._iter_qwen_chunks = _orig_q_iter
+    local_asr.find_model = _orig_find_e
+    local_asr._recognizer = _orig_rec_e
+    local_asr.release()
+
+# 若本机有猛人输入法下好的 Qwen3-ASR 0.6B 模型，只读借用真跑一次带热词推理
+_real_shurufa = Path.home() / 'AppData' / 'Roaming' / 'Qingjian' / 'voice-model'
+if (_real_shurufa / local_asr.QWEN_FOLDER / 'encoder.int8.onnx').is_file():
+    local_asr.SHURUFA_ROOT = _real_shurufa
+    _q_st = local_asr.status('qwen3_asr')
+    check('Qwen3-ASR：自动识别并复用猛人输入法已下载的模型（where=shurufa）',
+          _q_st['ready'] and _q_st['where'] == 'shurufa' and _q_st['supports_hotwords'] is True, _q_st)
+    _q_wav = _real_shurufa / local_asr.QWEN_FOLDER / 'test_wavs' / 'raokouling.wav'
+    if _q_wav.is_file():
+        _q_16k = TMP / 'qwen_raokouling_16k.wav'
+        subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', str(_q_wav), '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(_q_16k)], check=True)
+        _q_out = local_asr.transcribe(_q_16k, 'zh', model_id='qwen3_asr', hotwords=['紫色柿子树', '骨质疏松症', '摄制组'])
+        _q_joined = ''.join(c['text'] for c in _q_out)
+        check('Qwen3-ASR：真实中文绕口令 + 热词直注（紫色柿子树/骨质疏松症）精准命中并产出多句时间戳',
+              len(_q_out) >= 2 and '紫色柿子树' in _q_joined and '骨质疏松症' in _q_joined and _q_out[0]['end'] > _q_out[0]['start'] > 0,
+              _q_out)
+        local_asr.release()
+        check('Qwen3-ASR：释放后内存状态复位', not local_asr.status('qwen3_asr')['loaded'])
 
 print(f'\n全部通过：{passed} 项')
 import logging  # noqa: E402

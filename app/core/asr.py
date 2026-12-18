@@ -1,13 +1,11 @@
 """字幕识别。
 
-支持三家服务：
-- OpenAI（whisper-1，返回句子级时间戳）；
-- 硅基流动（OpenAI 兼容接口，只返回文字，按停顿切成短段后按句长分配时间）；
-- 豆包（火山引擎），只留用户实测后选的四种（DOUBAO_MODELS），可以填几个账号，按 DOUBAO_ORDER 自动换：
-  * 流式识别 2.0（bigmodel_nostream）：WebSocket 直接发送本地音频；
-  * 录音文件识别 1.0 极速版：一次请求直接上传音频（base64），单次 ≤2 小时 / 100MB；
-  * 录音文件识别 1.0 / 2.0 标准版：提交 + 查询（两个版本接口一样，只是资源编号不同）。官方文档只写了传公网链接，
-    实测直接发 base64（audio.data）也可以，所以不需要对象存储（TOS）。
+支持五种服务：
+- 本机识别（Qwen3-ASR 0.6B 中文/多语支持热词、SenseVoice 轻量、Parakeet TDT 0.6B v2 英文）；
+- 豆包（火山引擎），四种模型自动/指定切换；
+- Google Gemini（通用多模态输出句级时间戳 JSON，或 gemini-3.5-transcribe 专用转写）；
+- OpenAI（whisper-1 带逐句时间戳；gpt-transcribe / gpt-4o-transcribe 等自动切短段保证时间准确）；
+- 硅基流动（OpenAI 兼容接口，按停顿切短段）。
 """
 import base64
 import gzip
@@ -219,6 +217,219 @@ def openai_transcribe(settings, name, path: Path, language, cancel, prompt=''):
                     raise Cancelled('已取消')
                 continue
     raise AsrError(f'连接{PROVIDER_NAMES[name]}失败：' + (last or '未知错误'))
+
+
+# ------------------------------------------------------------------ Google Gemini ----
+def _parse_ts(val) -> float | None:
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val or '').strip().rstrip('sS')
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    parts = s.split(':')
+    if len(parts) in (2, 3):
+        try:
+            nums = [float(x) for x in parts]
+            return nums[0] * 60 + nums[1] if len(nums) == 2 else nums[0] * 3600 + nums[1] * 60 + nums[2]
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_gemini_segments(raw_text: str, chunk_dur: float):
+    txt = str(raw_text or '').strip()
+    if not txt:
+        return '', None
+    m = re.search(r'```(?:json)?\s*([\s\S]*?)```', txt, re.I)
+    cand = m.group(1).strip() if m else txt
+    data = None
+    for s in (cand, txt):
+        try:
+            data = json.loads(s)
+            break
+        except ValueError:
+            pass
+    if data is None:
+        m2 = re.search(r'(\{[\s\S]*\}|\[[\s\S]*\])', cand)
+        if m2:
+            try:
+                data = json.loads(m2.group(1))
+            except ValueError:
+                data = None
+    items = data.get('segments') if isinstance(data, dict) else (data if isinstance(data, list) else None)
+    if isinstance(items, list):
+        segs = []
+        cap = max(float(chunk_dur or 0), 0.1) if chunk_dur else 36000.0
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            t = tidy(it.get('text') or it.get('transcript'))
+            a = _parse_ts(it.get('start'))
+            b = _parse_ts(it.get('end'))
+            if not t:
+                continue
+            if a is None or b is None:
+                segs = []
+                break
+            a = max(0.0, min(a, cap))
+            b = max(a, min(b, cap))
+            segs.append({'start': a, 'end': b, 'text': t})
+        if segs:
+            return ' '.join(s['text'] for s in segs), segs
+    return tidy(txt), None
+
+
+def _gemini_error(r):
+    if r.status_code in (401, 403):
+        return AsrError('Gemini 鉴权失败，请检查 API Key')
+    if r.status_code == 402 or r.status_code == 429 or re.search(r'quota|resource_exhausted|balance|billing', r.text[:500], re.I):
+        return AsrError('Gemini 额度不足或请求过于频繁：' + _error_detail(r))
+    return AsrError(f'Gemini 识别失败（HTTP {r.status_code}）：' + _error_detail(r))
+
+
+def _gemini_transcribe_dedicated(settings, path: Path, model: str, language: str, cancel, words=None):
+    p = settings['providers']['gemini']
+    proxies = proxies_for(settings, 'gemini')
+    headers = {'x-goog-api-key': p['key'], 'Content-Type': 'application/json'}
+    tcfg = {'mode': {'type': 'verbatim', 'timestamp_granularities': ['word']}}
+    if words:
+        # Gemini 3.5 Transcribe 规定 custom_vocabulary 与 timestamp_granularities 互斥，保留词表时只留语言提示
+        pass
+    if language in ('zh', 'en'):
+        tcfg['language_codes'] = ['zh-CN' if language == 'zh' else 'en-US']
+    b64 = base64.b64encode(path.read_bytes()).decode('ascii')
+    url = 'https://generativelanguage.googleapis.com/v1beta/interactions'
+    uploaded_name = ''
+
+    def call_with_input(inp):
+        body = {'model': f'models/{model}', 'input': inp, 'generation_config': {'transcription_config': tcfg}}
+        last = None
+        for attempt in range(RETRIES + 1):
+            if cancel.is_set():
+                raise Cancelled('已取消')
+            try:
+                r = requests.post(url, json=body, headers=headers, timeout=TIMEOUT, proxies=proxies)
+                if r.status_code in (429, 500, 502, 503, 504) and attempt < RETRIES:
+                    last = _error_detail(r)
+                    if cancel.wait(_retry_wait(attempt, r.headers.get('Retry-After'))):
+                        raise Cancelled('已取消')
+                    continue
+                return r
+            except requests.RequestException as e:
+                last = str(e)[:200]
+                if attempt < RETRIES:
+                    if cancel.wait(_retry_wait(attempt)):
+                        raise Cancelled('已取消')
+                    continue
+        raise AsrError('连接 Gemini 失败：' + (last or '未知错误'))
+
+    try:
+        r = call_with_input([{'type': 'audio', 'data': b64, 'mime_type': 'audio/mp3'}])
+        if r.status_code == 400 and re.search(r'file_uri|upload|inline|unsupported', r.text[:400], re.I):
+            up = requests.post(
+                'https://generativelanguage.googleapis.com/upload/v1beta/files?uploadType=media',
+                data=path.read_bytes(),
+                headers={'x-goog-api-key': p['key'], 'Content-Type': 'audio/mp3', 'X-Goog-Upload-Protocol': 'raw'},
+                timeout=TIMEOUT, proxies=proxies,
+            )
+            if up.status_code >= 400:
+                raise _gemini_error(up)
+            finfo = up.json().get('file') or up.json()
+            uploaded_name = finfo.get('name') or ''
+            furi = finfo.get('uri') or ''
+            if not furi:
+                raise AsrError('Gemini 上传音频失败：未返回 file uri')
+            r = call_with_input([{'type': 'audio', 'uri': furi, 'mime_type': 'audio/mp3'}])
+        if r.status_code >= 400:
+            raise _gemini_error(r)
+        d = r.json()
+        text = d.get('output_text') or ''
+        if not text:
+            for key in ('outputs', 'steps'):
+                for item in d.get(key) or []:
+                    if isinstance(item, dict):
+                        if item.get('text'):
+                            text += (' ' if text else '') + str(item['text'])
+                        for c in item.get('content') or []:
+                            if isinstance(c, dict) and c.get('text'):
+                                text += (' ' if text else '') + str(c['text'])
+        return tidy(text), None
+    finally:
+        if uploaded_name:
+            try:
+                requests.delete(f'https://generativelanguage.googleapis.com/v1beta/{uploaded_name}',
+                                headers={'x-goog-api-key': p['key']}, timeout=20, proxies=proxies)
+            except Exception:
+                pass
+
+
+def gemini_transcribe(settings, path: Path, language, cancel, teacher=None, title='', chunk_dur=0.0):
+    p = settings['providers']['gemini']
+    model = str(p.get('asr_model') or 'gemini-4-hydrogen').strip()
+    if model.lower().startswith('models/'):
+        model = model[7:]
+    words = []
+    if teacher:
+        from .llm import parse_terms
+        words, _h, _f = parse_terms(teacher.get('terms'))
+    if 'transcribe' in model.lower():
+        return _gemini_transcribe_dedicated(settings, path, model, language, cancel, words=words)
+
+    from .llm import _gemini_thinking_level
+    lang_desc = 'English' if language == 'en' else ('中文（简体）' if language == 'zh' else 'the spoken language')
+    hint_terms = f"\nDomain glossary / proper nouns for reference: {', '.join(words[:100])}" if words else ''
+    hint_title = f"\nLesson title: {title}" if title else ''
+    dur_hint = f' (audio duration is about {chunk_dur:.1f} seconds)' if chunk_dur else ''
+    prompt = (
+        f'Transcribe this audio verbatim in {lang_desc}.{dur_hint} Do NOT translate, summarize, or paraphrase. '
+        'Split naturally into sentence-level subtitle segments with accurate start and end timestamps in seconds relative to the start of this audio clip. '
+        'If the clip is silent or has no speech, return {"segments":[]}. '
+        'Output strict JSON only: {"segments":[{"start":0.0,"end":3.5,"text":"..."}]}.'
+        f'{hint_title}{hint_terms}'
+    )
+    gen_cfg = {'responseMimeType': 'application/json', 'temperature': 0.1}
+    t_level = _gemini_thinking_level(model, 'low')
+    if t_level:
+        gen_cfg['thinkingConfig'] = {'thinkingLevel': t_level}
+    b64 = base64.b64encode(path.read_bytes()).decode('ascii')
+    body = {
+        'contents': [{'role': 'user', 'parts': [{'inline_data': {'mime_type': 'audio/mp3', 'data': b64}}, {'text': prompt}]}],
+        'generationConfig': gen_cfg,
+    }
+    url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
+    headers = {'x-goog-api-key': p['key'], 'Content-Type': 'application/json'}
+    proxies = proxies_for(settings, 'gemini')
+    last = None
+    for attempt in range(RETRIES + 1):
+        if cancel.is_set():
+            raise Cancelled('已取消')
+        try:
+            r = requests.post(url, json=body, headers=headers, timeout=TIMEOUT, proxies=proxies)
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < RETRIES:
+                last = _error_detail(r)
+                if cancel.wait(_retry_wait(attempt, r.headers.get('Retry-After'))):
+                    raise Cancelled('已取消')
+                continue
+            if r.status_code >= 400:
+                raise _gemini_error(r)
+            d = r.json()
+            raw = ''
+            for c in d.get('candidates') or []:
+                for part in (c.get('content') or {}).get('parts') or []:
+                    if part.get('text') and not part.get('thought'):
+                        raw += str(part['text'])
+            return _parse_gemini_segments(raw, chunk_dur)
+        except requests.RequestException as e:
+            last = str(e)[:200]
+            if attempt < RETRIES:
+                if cancel.wait(_retry_wait(attempt)):
+                    raise Cancelled('已取消')
+                continue
+    raise AsrError('连接 Gemini 失败：' + (last or '未知错误'))
 
 
 # ------------------------------------------------------------------ 豆包 ----
@@ -639,7 +850,11 @@ def doubao_task(settings, mp3: Path, language, cancel, context=''):
 def chunk_plan(name, settings):
     """(目标段长, 最长段长, 并发数)"""
     if name == 'openai':
-        return 600, 900, 3
+        model = (settings['providers']['openai'].get('asr_model') or 'whisper-1').strip()
+        return (600, 900, 3) if model == 'whisper-1' else (30, 50, 3)
+    if name == 'gemini':
+        model = (settings['providers']['gemini'].get('asr_model') or 'gemini-4-hydrogen').strip().lower()
+        return (300, 480, 2) if 'transcribe' in model else (180, 240, 3)
     if name == 'siliconflow':
         return 20, 40, 3
     kind = DOUBAO_MODELS[settings['providers']['doubao']['model']]['kind']
@@ -694,16 +909,18 @@ class _Stop:
         return True
 
 
-def recognise(media_path, duration, provider, language, settings, cancel, progress, on_cues, teacher=None, title=''):
+def recognise(media_path, duration, provider, language, settings, cancel, progress, on_cues, teacher=None, title='', local_priority=1):
     """生成整段字幕。progress(fraction, message, extra=None)；on_cues(list) 按顺序收到每段的字幕。
     豆包按 doubao_plan 依次试「账号 × 模型」：额度用完（记下来，以后跳过）或没开通就换下一个，从头重新识别，
     换之前 on_cues(None) 表示前面收到的作废。识别完 progress 的 extra = {'used': 用的哪个, 'notes': [换过的原因]}。"""
     check_ready(settings, provider)
     if provider == 'local':
-        return recognise_local(media_path, duration, language, settings, cancel, progress, on_cues, teacher, title)
+        return recognise_local(media_path, duration, language, settings, cancel, progress, on_cues, teacher, title,
+                               local_priority=local_priority)
     if provider != 'doubao':
         cues = _recognise_once(media_path, duration, provider, language, settings, cancel, progress, on_cues, teacher, title)
-        progress(1.0, '识别完成')
+        used_model = settings['providers'][provider].get('asr_model') or ''
+        progress(1.0, '识别完成', {'used': used_model} if used_model else None)
         return cues
     plan = doubao_plan(settings['providers']['doubao'])
     pick = doubao_pick(settings['providers']['doubao'])
@@ -751,34 +968,53 @@ def recognise(media_path, duration, provider, language, settings, cancel, progre
     raise AuthError('豆包鉴权失败：' + '；'.join(notes) + '。请检查 API Key，以及在火山引擎控制台「豆包语音 → 开通管理」里开通了这几种模型')
 
 
-def recognise_local(media_path, duration, language, settings, cancel, progress, on_cues, teacher=None, title=''):
-    """本机识别（SenseVoice，见 local_asr）：模型没有时先准备（用猛人快传下好的，或者下载），再提取音频、识别。
-    术语表的「识别完直接替换」（=>!）照样做；热词用不上（SenseVoice 不支持），靠后面的 AI 校对按术语表改。"""
-    from . import local_asr
-    from .llm import apply_fixes
+def recognise_local(media_path, duration, language, settings, cancel, progress, on_cues, teacher=None, title='', local_priority=1):
+    """本机识别（中文默认 Qwen3-ASR 0.6B 支持术语热词 / 可切换 SenseVoice / 英文 Parakeet，见 local_asr）：
+    模型没有时先找猛人输入法或猛人快传下好的，再自动下载；Qwen3-ASR 直接把老师术语作为热词注入，
+    术语表的「识别完直接替换」（=>!）照样做；再配合后面的 AI 校对。"""
+    from . import cn_itn, local_asr
+    from .llm import apply_fixes, parse_terms
     _ctx, _prompt, fixes = asr_context(teacher, title, language)
+    words, _hints, _forced = parse_terms(teacher.get('terms')) if teacher else ([], [], [])
+    mid = local_asr.default_model_for(language, settings.get('local_asr_model', ''))
+    short = local_asr.MODELS[mid]['short']
+    mb = local_asr.MODELS[mid]['download_mb']
+    hotwords = local_asr.prepare_hotwords(words) if local_asr.MODELS[mid].get('supports_hotwords') else []
+    locked_words = list(words)
     try:
-        model = local_asr.find_model()
+        model = local_asr.find_model(mid)
         if not model:
-            progress(0.0, '第一次用本机识别，正在下载识别模型（约 230 MB，只下一次）…')
-            model = local_asr.download(lambda f, m=None: progress(0.3 * f, m), cancel, settings.get('proxy') or '')
-        progress(0.3, '正在提取音频…')
-        wav = media.extract_wav(media_path, duration, lambda f: progress(0.3 + 0.05 * f, '正在提取音频…'), cancel)
+            progress(0.0, f'第一次用「{short}」，正在下载识别模型（约 {mb} MB，只下一次）…')
+            model = local_asr.download(lambda f, m=None: progress(0.3 * f, m), cancel, settings.get('proxy') or '', model_id=mid)
+            ext_lo, ext_hi = 0.30, 0.35
+        else:
+            ext_lo, ext_hi = 0.0, 0.05
+        progress(ext_lo, '正在提取音频…')
+        wav = media.extract_wav(media_path, duration, lambda f: progress(ext_lo + (ext_hi - ext_lo) * f, '正在提取音频…'), cancel)
         if cancel.is_set():
             raise Cancelled('已取消')
 
         def got(cues):
             for c in cues:
-                c['text'] = apply_fixes(c['text'], fixes) if fixes else c['text']
+                if fixes:
+                    before = c['text']
+                    after = apply_fixes(before, fixes)
+                    if after != before and language != 'en':
+                        after = cn_itn.normalize_text(after, locked_words=locked_words, language=language)
+                    c['text'] = after
             on_cues(cues)
-        cues = local_asr.transcribe(wav, language, cancel, lambda f, m=None: progress(0.35 + 0.65 * f, m), got, model)
+        cues = local_asr.transcribe(
+            wav, language, cancel,
+            lambda f, m=None: progress(ext_hi + (1.0 - ext_hi) * f, m),
+            got, model, model_id=mid, hotwords=hotwords, priority=local_priority, locked_words=locked_words,
+        )
     except local_asr.Cancelled:
         raise Cancelled('已取消')
     except local_asr.LocalAsrError as e:
         raise AsrError(str(e))
     except ImportError as e:
-        raise AsrError('本机识别的组件没有装好（' + str(e)[:80] + '），请重新安装猛人学习，或先换成豆包识别')
-    progress(1.0, '识别完成', {'used': '本机识别（SenseVoice）'})
+        raise AsrError('本机识别的组件没有装好（' + str(e)[:80] + '），请重新安装猛人学习，或先换成其他识别服务')
+    progress(1.0, '识别完成', {'used': f'本机识别（{short}）'})
     return cues
 
 
@@ -832,6 +1068,8 @@ def _recognise_once(media_path, duration, provider, language, settings, cancel, 
                 return doubao_task(settings, piece, language, cancel, ctx_doubao)
             if provider == 'doubao':
                 return doubao_flash(settings, piece, language, cancel, ctx_doubao)
+            if provider == 'gemini':
+                return gemini_transcribe(settings, piece, language, cancel, teacher=teacher, title=title, chunk_dur=b - a)
             return openai_transcribe(settings, provider, piece, language, cancel, ctx_prompt)
         finally:
             piece.unlink(missing_ok=True)
@@ -874,6 +1112,9 @@ def test_provider(settings, name):
         media.run([media.tool('ffmpeg'), '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.5',
                    '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(wav)], timeout=60)
         cancel = threading.Event()
+        if name == 'gemini':
+            gemini_transcribe(settings, media.encode_chunk(wav, 0, 1.5, tmp / 'c'), 'zh', cancel, chunk_dur=1.5)
+            return '连接正常'
         if name != 'doubao':
             openai_transcribe(settings, name, media.encode_chunk(wav, 0, 1.5, tmp / 'c'), 'zh', cancel)
             return '连接正常'

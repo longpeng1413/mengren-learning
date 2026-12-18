@@ -76,6 +76,7 @@ function markNav(): void {
     siliconflow: P.siliconflow.has_key,
     openai: P.openai.has_key,
     doubao: P.doubao.has_key,
+    youdao: !!P.youdao?.has_key,
     teachers: S.teachers.length > 0,
   };
   $$('#settingsNav button').forEach(b => {
@@ -114,6 +115,23 @@ export async function loadSettings(): Promise<void> {
   renderTeacherSelect();
 }
 
+function asrModelCbProvider(p: string): string {
+  return ({ local: 'local_asr', gemini: 'gemini_asr', openai: 'openai_asr', siliconflow: 'siliconflow_asr' } as Record<string, string>)[p] || '';
+}
+
+function syncDefaultAsrModelFields(dlg: HTMLElement): void {
+  for (const [selKey, fieldId, inputKey] of [
+    ['asr_en', '#asrEnModelField', 'asr_en_model'],
+    ['asr_zh', '#asrZhModelField', 'asr_zh_model'],
+  ] as Array<[string, string, string]>) {
+    const sel = $<HTMLSelectElement>(`[data-k="${selKey}"]`, dlg);
+    const field = $(fieldId, dlg);
+    const inp = $<HTMLInputElement>(`[data-k="${inputKey}"]`, dlg);
+    if (!sel || !field || !inp) continue;
+    field.hidden = sel.value === 'doubao';
+  }
+}
+
 function initProviderComboboxes(): void {
   const dlg = $('#dlgSettings');
   if (!dlg) return;
@@ -126,6 +144,7 @@ function initProviderComboboxes(): void {
     ['providers.codex.chat_model', 'codex'],
     ['providers.claude.chat_model', 'claude'],
     ['providers.gemini.chat_model', 'gemini'],
+    ['providers.gemini.asr_model', 'gemini_asr'],
     ['providers.deepseek.chat_model', 'deepseek'],
     ['providers.ark.chat_model', 'ark'],
   ];
@@ -133,6 +152,28 @@ function initProviderComboboxes(): void {
     const input = $<HTMLInputElement>(`[data-k="${k}"]`, dlg);
     if (input) attachCombobox(input, { provider: prov });
   }
+  for (const [selKey, inputKey] of [['asr_en', 'asr_en_model'], ['asr_zh', 'asr_zh_model']] as Array<[string, string]>) {
+    const sel = $<HTMLSelectElement>(`[data-k="${selKey}"]`, dlg);
+    const inp = $<HTMLInputElement>(`[data-k="${inputKey}"]`, dlg);
+    if (sel && inp) {
+      attachCombobox(inp, { provider: () => asrModelCbProvider(sel.value) });
+      sel.onchange = () => {
+        inp.value = '';
+        syncDefaultAsrModelFields(dlg);
+      };
+    }
+  }
+  syncDefaultAsrModelFields(dlg);
+}
+
+function syncSecretInputs(dlg: HTMLElement, s: any): void {
+  $$<HTMLInputElement>('[data-secret]', dlg).forEach(el => {
+    const v = getPath(s, el.dataset.k!);
+    if (el.dataset.ph0 === undefined) el.dataset.ph0 = el.placeholder;
+    el.value = '';
+    delete el.dataset.cleared;
+    el.placeholder = v ? `已保存（${v}），直接粘贴新密钥可替换，留空不变` : el.dataset.ph0;
+  });
 }
 
 export function openSettings(section?: string): void {
@@ -142,16 +183,12 @@ export function openSettings(section?: string): void {
   renderThemePickers(s.theme || 'dark', s.accent || '#e8b04a');
   fillProviderSelects();
   $$<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('[data-k]', dlg).forEach(el => {
-    if (el.classList.contains('provider-select')) return;
+    if (el.classList.contains('provider-select') || el.hasAttribute('data-secret')) return;
     const v = getPath(s, el.dataset.k!);
     if ((el as HTMLInputElement).type === 'checkbox') (el as HTMLInputElement).checked = !!v;
-    else if (el.hasAttribute('data-secret')) {
-      if (el.dataset.ph0 === undefined) el.dataset.ph0 = (el as HTMLInputElement).placeholder;
-      el.value = '';
-      delete el.dataset.cleared;
-      (el as HTMLInputElement).placeholder = v ? `已保存（${v}），留空表示不修改` : el.dataset.ph0;
-    } else el.value = v ?? '';
+    else el.value = v ?? '';
   });
+  syncSecretInputs(dlg, s);
   initProviderComboboxes();
   $<HTMLTextAreaElement>('#summaryTemplate')!.value = s.summary_template || S.defaultTemplate;
   const p = s.providers.doubao;
@@ -261,8 +298,9 @@ export function collectSettings(): Record<string, any> {
     else if ((el as HTMLInputElement).type === 'number') v = Number(el.value) || 0;
     else v = el.value.trim();
     if (el.hasAttribute('data-secret')) {
-      if (el.dataset.cleared) v = null;
-      else if (!v) return;
+      if (v) delete el.dataset.cleared;
+      else if (el.dataset.cleared) v = null;
+      else return;
     }
     setPath(patch, el.dataset.k!, v);
   });
@@ -307,6 +345,10 @@ export async function saveSettings(close = true): Promise<boolean> {
     bridge?.renderLibrary();
     markNav();
     if (close) $<HTMLDialogElement>('#dlgSettings')!.close();
+    else {
+      syncSecretInputs($('#dlgSettings')!, S.settings);
+      renderAiTasks();
+    }
     if (close) toast('设置已保存');
     return true;
   } catch (e) { fail(e); return false; }
@@ -364,9 +406,12 @@ export function renderAiTasks(): void {
   table.innerHTML = `<div class="ai-task head"><span>工作</span><span>服务</span><span>模型（留空 = 用服务的默认模型）</span><span>思考强度</span></div>`
     + S.aiTasks.map(t => {
       const own = (s.ai_tasks || {})[t.id] || {};
-      const prov = own.provider || s[t.slot] || '';
+      const isCue = t.id === 'cue_translate';
+      const prov = isCue ? (own.provider || '') : (own.provider || s[t.slot] || '');
+      const provs = (t.id === 'translate' || isCue) ? [...S.chatProviders, 'youdao'] : S.chatProviders;
+      const headOpt = isCue ? `<option value="" ${!prov ? 'selected' : ''}>跟随「翻译（英文课）」</option>` : '';
       return `<div class="ai-task" data-task="${t.id}"><span class="at-name">${esc(t.name)}</span>
-        <select class="at-prov">${S.chatProviders.map(p => `<option value="${p}" ${p === prov ? 'selected' : ''}>${esc(S.providerNames[p])}${(s.providers[p] || {}).has_key ? '' : '（未设置）'}</option>`).join('')}</select>
+        <select class="at-prov">${headOpt}${provs.map(p => `<option value="${p}" ${p === prov ? 'selected' : ''}>${esc(S.providerNames[p])}${(s.providers[p] || {}).has_key ? '' : '（未设置）'}</option>`).join('')}</select>
         <span class="key-row"><input class="at-model" value="${esc(own.model || '')}"><button class="btn small at-list" title="向这个服务取模型列表">列表</button></span>
         <select class="at-effort">${S.efforts.map(e => `<option value="${e}" ${e === (own.effort || '') ? 'selected' : ''}>${EFFORT_NAMES[e] || e}</option>`).join('')}</select></div>`;
     }).join('');
@@ -375,6 +420,7 @@ export function renderAiTasks(): void {
     const modelInput = $<HTMLInputElement>('.at-model', r)!;
     const provSel = $<HTMLSelectElement>('.at-prov', r)!;
     const effSel = $<HTMLSelectElement>('.at-effort', r)!;
+    const listBtn = $<HTMLButtonElement>('.at-list', r)!;
 
     const cb = attachCombobox(modelInput, {
       provider: () => provSel.value,
@@ -383,8 +429,25 @@ export function renderAiTasks(): void {
 
     const sync = () => {
       const p = provSel.value;
-      const defModel = currentProviderDefaultModel(p);
-      modelInput.placeholder = defModel ? `默认：${defModel}` : '这个服务还没选默认模型';
+      const isFollow = r.dataset.task === 'cue_translate' && !p;
+      const isYoudao = p === 'youdao';
+      modelInput.disabled = isFollow || isYoudao;
+      listBtn.disabled = isFollow || isYoudao;
+      if (isFollow) {
+        modelInput.value = '';
+        modelInput.placeholder = '跟随「翻译（英文课）」的设置';
+        effSel.disabled = true;
+        effSel.value = '';
+        effSel.title = '跟随「翻译（英文课）」的设置';
+        return;
+      }
+      if (isYoudao) {
+        modelInput.value = '';
+        modelInput.placeholder = '有道文本翻译（无需模型）';
+      } else {
+        const defModel = currentProviderDefaultModel(p);
+        modelInput.placeholder = defModel ? `默认：${defModel}` : '这个服务还没选默认模型';
+      }
       updateEffortOptionsForRow(r);
       if (effSel.disabled) effSel.value = '';
     };
@@ -394,8 +457,9 @@ export function renderAiTasks(): void {
       modelInput.value = '';
       sync();
     };
-    $<HTMLButtonElement>('.at-list', r)!.onclick = async () => {
+    listBtn.onclick = async () => {
       const p = provSel.value;
+      if (p === 'youdao') return;
       try {
         const { models } = await api('models', { provider: p });
         cb.setModels(models);
@@ -414,9 +478,10 @@ async function applyGeminiPlanA(): Promise<void> {
   const typedGemKey = !!gemKeyEl?.value.trim();
   const hasGeminiKey = savedGemKey || typedGemKey;
   const msg = (hasGeminiKey ? '' : '提示：当前尚未填写 Gemini API Key（可先套用配置，稍后去左侧「AI 服务 → Gemini」填写 Key）。\n\n')
-    + '确认将「每项 AI 工作」全部 10 项切换为 2026-12 Gemini 推荐方案 A？\n'
+    + '确认将「每项 AI 工作」全部 11 项切换为 2026-12 Gemini 推荐方案 A？\n'
     + '• AI 校对 / 找新术语：gemini-4-hydrogen（低 / 中思考）\n'
     + '• 翻译：gemini-3.8-flash（低思考）\n'
+    + '• 字幕单句重译：gemini-3.5-flash-lite（低思考）\n'
     + '• 课程重点 / 查漏 / 书籍整理 / 蒸馏：gemini-4-carbon（高思考）\n'
     + '• 课程对话 / 书对话 / 老师圆桌：gemini-4-neon（高思考）\n\n'
     + '套用后仅填入表单，点击下方「保存设置」才正式生效。';
@@ -432,8 +497,11 @@ async function applyGeminiPlanA(): Promise<void> {
     if (!spec) return;
     const provSel = $<HTMLSelectElement>('.at-prov', r)!;
     const modelInput = $<HTMLInputElement>('.at-model', r)!;
+    const listBtn = $<HTMLButtonElement>('.at-list', r)!;
     const effSel = $<HTMLSelectElement>('.at-effort', r)!;
     provSel.value = spec.provider;
+    modelInput.disabled = false;
+    listBtn.disabled = false;
     modelInput.value = spec.model;
     modelInput.placeholder = defGeminiModel ? `默认：${defGeminiModel}` : '这个服务还没选默认模型';
     updateEffortOptionsForRow(r);
@@ -523,36 +591,64 @@ async function renderLocalAsr(): Promise<void> {
   if (!box) return;
   try {
     const st = await api('local_asr_status');
-    if (st.ready) {
-      box.innerHTML = `<div class="who">✓ 模型已就绪：${st.where === 'kuaichuan' ? '用的是猛人快传下好的那份（不重复下载）' : `已下载（${mb(st.own_size)}）`}
-        <div class="hint">${esc(st.path)}</div><div class="hint" id="localAsrMsg"></div></div>
-        <button class="btn small" id="localAsrTest" title="用一段 2 秒的测试音真识别一次">测试本机识别</button>
-        ${st.where === 'own' ? '<button class="btn small" id="localAsrDel">删除模型</button>' : ''}`;
-      $('#localAsrTest')!.onclick = async e => {
-        const b = e.target as HTMLButtonElement;
-        b.disabled = true; b.textContent = '测试中…';
-        try { const r = await api('local_asr_test'); $('#localAsrMsg')!.textContent = `✓ 本机识别能用（识别 2 秒测试音用了 ${r.seconds} 秒）`; } catch (err: any) { $('#localAsrMsg')!.textContent = '✗ ' + (err.message || err); }
-        b.disabled = false; b.textContent = '测试本机识别';
+    const models = st.models || {
+      sensevoice: { id: 'sensevoice', name: 'SenseVoice Small（中英多语）', short: 'SenseVoice', ...st },
+    };
+    const order = ['qwen3_asr', 'sensevoice', 'parakeet_en'].filter(id => models[id]);
+    box.innerHTML = order.map(id => {
+      const m = models[id];
+      const msgId = `localAsrMsg_${id}`;
+      if (m.ready) {
+        const whereText = m.where === 'shurufa'
+          ? '用的是猛人输入法下好的那份（不重复下载）'
+          : (m.where === 'kuaichuan' ? '用的是猛人快传下好的那份（不重复下载）' : `已下载（${mb(m.own_size)}）`);
+        return `<div class="account-box" data-local-asr="${id}">
+          <div class="who"><b>${esc(m.name)}</b>　✓ 已就绪：${whereText}
+            <div class="hint">${esc(m.path)}</div><div class="hint" id="${msgId}"></div></div>
+          <button class="btn small" data-local-test="${id}" title="用一段 2 秒的测试音真识别一次">测试</button>
+          ${m.where === 'own' ? `<button class="btn small" data-local-del="${id}">删除</button>` : ''}
+        </div>`;
+      }
+      return `<div class="account-box" data-local-asr="${id}">
+        <div class="who"><b>${esc(m.name)}</b><div class="hint muted">还没有模型（约 ${m.download_mb} MB，只下一次）</div></div>
+        <button class="btn small primary" data-local-dl="${id}">现在下载</button>
+      </div>`;
+    }).join('');
+
+    box.querySelectorAll<HTMLButtonElement>('[data-local-test]').forEach(btn => {
+      btn.onclick = async () => {
+        const id = btn.dataset.localTest!;
+        const msg = $(`#localAsrMsg_${id}`);
+        btn.disabled = true; btn.textContent = '测试中…';
+        try {
+          const r = await api('local_asr_test', { model: id });
+          if (msg) msg.textContent = `✓ 能用（识别 2 秒测试音用了 ${r.seconds} 秒）`;
+        } catch (err: any) {
+          if (msg) msg.textContent = '✗ ' + (err.message || err);
+        }
+        btn.disabled = false; btn.textContent = '测试';
       };
-      const delBtn = $('#localAsrDel');
-      if (delBtn) delBtn.onclick = async () => {
-        if (!(await showConfirm('删除本机识别模型？以后要用时再下载就行。', { okText: '删除', danger: true }))) return;
-        await api('local_asr_delete');
+    });
+    box.querySelectorAll<HTMLButtonElement>('[data-local-del]').forEach(btn => {
+      btn.onclick = async () => {
+        const id = btn.dataset.localDel!;
+        if (!(await showConfirm(`删除「${models[id]?.name || id}」？以后要用时再下载就行。`, { okText: '删除', danger: true }))) return;
+        await api('local_asr_delete', { model: id });
         renderLocalAsr();
         toast('已删除本机识别模型');
       };
-    } else {
-      box.innerHTML = `<div class="who muted">还没有模型（约 ${st.download_mb} MB，只下一次）</div><button class="btn small primary" id="localAsrDl">现在下载</button>`;
-      $('#localAsrDl')!.onclick = async e => {
-        const b = e.target as HTMLButtonElement;
-        b.disabled = true; b.textContent = '下载中…';
+    });
+    box.querySelectorAll<HTMLButtonElement>('[data-local-dl]').forEach(btn => {
+      btn.onclick = async () => {
+        const id = btn.dataset.localDl!;
+        btn.disabled = true; btn.textContent = '下载中…';
         try {
-          const { job } = await api('local_asr_download');
+          const { job } = await api('local_asr_download', { model: id });
           for (;;) {
             const j = (await api('job', { id: job })).job;
-            b.textContent = j.message || '下载中…';
+            btn.textContent = j.message || '下载中…';
             if (j.status !== 'running') {
-              if (j.status === 'done') toast('本机识别模型已准备好');
+              if (j.status === 'done') toast(`${models[id]?.short || '本机识别'}模型已准备好`);
               else fail(new Error(j.error || '下载失败'));
               break;
             }
@@ -561,7 +657,7 @@ async function renderLocalAsr(): Promise<void> {
         } catch (err) { fail(err); }
         renderLocalAsr();
       };
-    }
+    });
   } catch (_) {}
 }
 
@@ -838,11 +934,38 @@ export function bindSettings(b: SettingsBridge): void {
   $('#dbMore')!.addEventListener('click', e => { const btn = (e.target as HTMLElement).closest('[data-db-del]'); if (btn) btn.closest('.db-acct')?.remove(); });
   $('#dbSpent')!.addEventListener('click', e => { const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-db-revive]'); if (btn) reviveDoubao(btn.dataset.dbRevive!); });
   $$<HTMLInputElement>('input[name=dbAuth]').forEach(r => { r.onchange = refreshDoubaoFields; });
+  $$<HTMLInputElement>('[data-secret]').forEach(el => {
+    el.addEventListener('input', () => {
+      if (el.value.trim()) {
+        delete el.dataset.cleared;
+        if (el.dataset.ph0 !== undefined) el.placeholder = el.dataset.ph0;
+      }
+    });
+  });
   $$('[data-clear]').forEach(btn => (btn as HTMLElement).onclick = () => {
     const el = $<HTMLInputElement>(`[data-k="${(btn as HTMLElement).dataset.clear}"]`)!;
     el.value = '';
     el.dataset.cleared = '1';
-    el.placeholder = '保存后清除';
+    el.placeholder = '已标记清除：直接粘贴新密钥可替换，或点「保存」彻底删除';
+    el.focus();
+  });
+  $$<HTMLButtonElement>('[data-save-secret]').forEach(btn => btn.onclick = async () => {
+    const el = $<HTMLInputElement>(`[data-k="${btn.dataset.saveSecret}"]`)!;
+    const hasNew = !!el.value.trim();
+    const wasCleared = !!el.dataset.cleared;
+    if (!hasNew && !wasCleared) {
+      toast('请先粘贴新的密钥，或点「清除」后再保存');
+      el.focus();
+      return;
+    }
+    btn.disabled = true;
+    try {
+      if (await saveSettings(false)) {
+        toast(hasNew ? '密钥已保存' : '已清除密钥');
+      }
+    } finally {
+      btn.disabled = false;
+    }
   });
   $('#setCancel')!.onclick = () => $<HTMLDialogElement>('#dlgSettings')!.close();
   $('#dlgSettings')!.addEventListener('close', () => { clearInterval(codexPoll); clearInterval(chatgptPoll); applyLook(); });

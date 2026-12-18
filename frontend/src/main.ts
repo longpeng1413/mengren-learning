@@ -10,7 +10,7 @@ import { fail, toast } from './components/toast';
 import { initCommandPalette, openCommandPalette } from './components/commandPalette';
 import { initTaskCenter, openTaskCenter } from './components/taskCenter';
 import { TEXT_AREAS, applyLayout, applyLook, areaTextStyle, initThemeAndLayoutUi, savePrefs, setPane, taskAi } from './modules/theme';
-import { applyBg, bgAdd, bgMenu, initJobs, pollBg, renderBgBar, runJob, runSteps, stageOf } from './modules/jobs';
+import { applyBg, applyBgLiveSnapshot, bgAdd, bgMenu, initJobs, pollBg, reattachJobsForPath, renderBgBar, runJob, runSteps, stageOf } from './modules/jobs';
 import { SE, bindShotEditor, marksKey, openShotEdit, seClose, seTextBox } from './modules/shotedit';
 import { TTS, ttsInit, ttsStart, ttsStop } from './modules/tts';
 import {
@@ -466,6 +466,8 @@ bindPlayer({
   runJob,
   stopTts: ttsStop,
   isSummaryEditing,
+  reattachJobsForPath,
+  applyBgLiveSnapshot,
 });
 
 bindLibrary({

@@ -44,6 +44,7 @@ ROUTES = {
     'position': ('api.media', 'do_position'),
     'doc': ('api.media', 'do_doc'),
     'steps': ('api.media', 'do_steps'),
+    'translate_cues': ('api.media', 'do_translate_cues'),
     'job': ('api.media', 'do_job'),
     'cancel': ('api.media', 'do_cancel'),
     'chat': ('api.media', 'do_chat'),
@@ -75,6 +76,7 @@ ROUTES = {
     'bg_clear': ('api.queue', 'do_bg_clear'),
     'bg_pause': ('api.queue', 'do_bg_pause'),
     'bg_resume': ('api.queue', 'do_bg_resume'),
+    'bg_live': ('api.queue', 'do_bg_live'),
     # library / 媒体库树与重命名
     'library': ('api.library', 'do_library'),
     'library_add_folder': ('api.library', 'do_library_add_folder'),

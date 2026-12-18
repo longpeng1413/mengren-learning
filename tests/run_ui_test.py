@@ -64,6 +64,9 @@ def main():
     kc = Path(os.environ.get('APPDATA', '')) / 'com.personal.lantransfer' / 'lan_transfer' / 'asr_model' / 'sensevoice-int8-2024-07-17'
     if (kc / 'model.int8.onnx').is_file():
         env['MENGREN_ASR_MODEL_DIR'] = str(kc)
+    qf = Path(os.environ.get('APPDATA', '')) / 'Qingjian' / 'voice-model' / 'qwen3-asr-0.6b-int8-2026-03-25'
+    if (qf / 'encoder.int8.onnx').is_file():
+        env['MENGREN_ASR_QWEN_MODEL_DIR'] = str(qf)
     if '--exe' in sys.argv:
         cmd = [str(ROOT / 'dist-next' / '猛人学习' / '猛人学习.exe')]
     else:

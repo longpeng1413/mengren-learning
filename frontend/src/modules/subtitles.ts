@@ -32,12 +32,14 @@ let lastCaret = { i: -1, field: 'src', pos: null as number | null };
 const ICONS = {
   split: '<svg viewBox="0 0 24 24"><path d="M4 12h16M12 4v4m0 8v4"/></svg>',
   merge: '<svg viewBox="0 0 24 24"><path d="M7 4v6a5 5 0 0 0 10 0V4M12 15v5"/></svg>',
+  translate: '<svg viewBox="0 0 24 24"><path d="M4 5h9M8 3v2m3 0c-1 4-4 7-7 8m3-5c1 2 3 4 6 5"/><path d="M13 21l4-9 4 9m-7-3h6"/></svg>',
   del: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
 };
 
 export const cueToolsHTML = () =>
   `<button data-act="split" title="在光标处拆成两句，并从拆开处播放">${ICONS.split}</button>`
   + `<button data-act="merge" title="与下一句合并">${ICONS.merge}</button>`
+  + `<button data-act="translate" title="重新翻译这一句（结合前后文）">${ICONS.translate}</button>`
   + `<button data-act="del" title="删除这一句">${ICONS.del}</button>`;
 
 export function doubtOf(seg: any): any {
@@ -149,9 +151,15 @@ function restoreCuePlayback(top: number | null): void {
   bridge?.followCue(i);
 }
 
+function syncTrToolVisibility(): void {
+  const show = !!S.doc && (S.doc.lang === 'en' || !!(S.doc.segments || []).some((x: any) => String(x.tr || '').trim()));
+  document.documentElement.dataset.trTool = show ? '1' : '0';
+}
+
 export function renderCues(): void {
   const box = $('#cues');
   if (!box) return;
+  syncTrToolVisibility();
   const playbackTop = cuePlaybackTop();
   const segs = S.doc ? S.doc.segments : [];
   const oldShots = [...$$('.sub-shot', box)];
@@ -352,15 +360,75 @@ function caretOffset(el: HTMLElement): number | null {
   return r.toString().length;
 }
 
+async function translateSegRefs(targets: any[], anchorIdx?: number): Promise<void> {
+  const doc = S.doc;
+  if (!doc || !Array.isArray(doc.segments)) return;
+  const segs = doc.segments;
+  const rows = targets
+    .map(seg => ({ seg, idx: segs.indexOf(seg) }))
+    .filter(r => r.idx >= 0 && String(r.seg.text || '').trim());
+  if (!rows.length) {
+    toast('没有可翻译的句子');
+    return;
+  }
+  const minIdx = Math.min(...rows.map(r => r.idx));
+  const maxIdx = Math.max(...rows.map(r => r.idx));
+  const before = segs.slice(Math.max(0, minIdx - 2), minIdx).map((s: any) => String(s.text || '').trim()).filter(Boolean).join(' ');
+  const after = segs.slice(maxIdx + 1, maxIdx + 2).map((s: any) => String(s.text || '').trim()).filter(Boolean).join(' ');
+  const btns: HTMLButtonElement[] = [];
+  for (const r of rows) {
+    const btn = $<HTMLButtonElement>(`.cue[data-i="${r.idx}"] .cue-tools [data-act="translate"]`);
+    if (btn) { btn.classList.add('busy'); btns.push(btn); }
+  }
+  try {
+    const res = await api('translate_cues', {
+      items: rows.map(r => ({ i: r.idx, text: String(r.seg.text || '').trim() })),
+      before,
+      after,
+      title: doc.title || '',
+      teacher: doc.teacher || '',
+    });
+    if (S.doc !== doc) return;
+    const map = res?.translations || {};
+    const valid = rows.filter(r => doc.segments.includes(r.seg) && map[String(r.idx)]);
+    if (!valid.length) {
+      toast('没有拿到新的译文', { error: true });
+      return;
+    }
+    snapshot();
+    for (const r of valid) {
+      r.seg.tr = String(map[String(r.idx)]).trim();
+    }
+    const anchor = anchorIdx != null ? anchorIdx : valid[0].idx;
+    keepCueInPlace(anchor, renderCues);
+    markDirty();
+    const label = res?.label || res?.engine || '';
+    const sec = typeof res?.elapsed === 'number' ? `${res.elapsed.toFixed(2)}s` : '';
+    const meta = [label, sec].filter(Boolean).join('，');
+    const suffix = meta ? `（${meta}）` : '';
+    toast(valid.length > 1 ? `已重译这 ${valid.length} 句${suffix}` : `已更新这一句译文${suffix}`);
+  } catch (e) {
+    fail(e);
+  } finally {
+    btns.forEach(b => b.classList.remove('busy'));
+  }
+}
+
 export function cueAction(act: string, i: number): void {
   const segs = S.doc.segments;
   const seg = segs[i];
   if (!seg) return;
   let split: any = null;
+  let hintAction: { msg: string; label: string; run: () => void } | null = null;
+  if (act === 'translate') {
+    translateSegRefs([seg], i);
+    return;
+  }
   if (act === 'split') {
     const pos = lastCaret.i === i && lastCaret.field === 'src' && lastCaret.pos != null ? lastCaret.pos : null;
     const text = seg.text;
     const at = pos != null && pos > 0 && pos < text.length ? pos : Math.round(text.length / 2);
+    const hadTr = !!(seg.tr || '').trim();
     snapshot();
     const mid = +(seg.start + (seg.end - seg.start) * at / Math.max(1, text.length)).toFixed(2);
     const part2 = { start: mid, end: seg.end, text: text.slice(at).trim(), tr: '' };
@@ -368,15 +436,22 @@ export function cueAction(act: string, i: number): void {
     segs.splice(i + 1, 0, part2);
     seg.text = text.slice(0, at).trim();
     seg.end = mid;
+    if (hadTr || S.doc.lang === 'en') {
+      hintAction = { msg: '已拆成两句，可一键更新这两句的译文', label: '重译这两句', run: () => translateSegRefs([seg, part2], i) };
+    }
   } else if (act === 'merge') {
     const next = segs[i + 1];
     if (!next) { toast('这已经是最后一句了'); return; }
+    const hadTr = !!((seg.tr || '').trim() || (next.tr || '').trim());
     snapshot();
     const sep = /[A-Za-z0-9,.!?]$/.test(seg.text) && /^[A-Za-z0-9]/.test(next.text) ? ' ' : '';
     seg.text = seg.text + sep + next.text;
     seg.tr = [seg.tr, next.tr].filter(Boolean).join('');
     seg.end = next.end;
     segs.splice(i + 1, 1);
+    if (hadTr || S.doc.lang === 'en') {
+      hintAction = { msg: '已合并成一句', label: '重译这一句', run: () => translateSegRefs([seg], i) };
+    }
   } else if (act === 'del') {
     snapshot();
     segs.splice(i, 1);
@@ -384,6 +459,7 @@ export function cueAction(act: string, i: number): void {
   keepCueInPlace(i, renderCues);
   markDirty();
   if (split) snapSplit(i, split);
+  if (hintAction) toast(hintAction.msg, { ms: 8000, action: { label: hintAction.label, run: hintAction.run } });
 }
 
 async function snapSplit(i: number, sp: any): Promise<void> {

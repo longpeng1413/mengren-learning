@@ -397,7 +397,7 @@ def _tree(path, lib, positions, budget, top=False, env=None, inherit='', idx_map
     own = conf.get('summary') or ''
     node = {'type': 'folder', 'path': path, 'name': Path(path).name or path, 'top': top, 'teacher': conf.get('teacher') or '',
             'collapsed': bool(conf.get('collapsed')), 'summary': own, 'no_summary': (own or inherit) == 'off', 'asr': conf.get('asr') or '',
-            'missing': not os.path.isdir(path), 'count': 0, 'children': []}
+            'asr_model': conf.get('asr_model') or '', 'missing': not os.path.isdir(path), 'count': 0, 'children': []}
     if node['missing']:
         return node
     dirs, files = _listdir(path)
@@ -527,7 +527,7 @@ def add_folder(path, merge=None):
                 conf = lib['dirs'].setdefault(_key(f['path']), {})
                 if f.get('teacher'):
                     conf['teacher'] = f['teacher']
-                for name in ('summary', 'rule', 'asr'):
+                for name in ('summary', 'rule', 'asr', 'asr_model'):
                     if f.get(name):
                         conf[name] = f[name]
                 conf['collapsed'] = bool(f.get('collapsed'))
@@ -594,7 +594,7 @@ def remove(kind, path):
 
 def set_folder(path, **changes):
     """改一个文件夹的设置：teacher、collapsed、name（只有最上层）、no_summary（True / False：这里的课写不写课程重点）、rule（整理规则）、
-    asr（识别方式：local 本机 / doubao 豆包 / 空 = 沿用上层，2026-11-10）。"""
+    asr（识别方式：local / doubao / gemini / openai / siliconflow / 空 = 沿用上层）、asr_model（指定识别模型）。"""
     def _apply(lib):
         if path == '':  # 以前的「单个文件」一组
             return lib
@@ -603,20 +603,22 @@ def set_folder(path, **changes):
         if 'no_summary' in ch:  # 和上层一样就不单独记（以后改上层，这里跟着变）
             want = 'off' if ch.pop('no_summary') else 'on'
             ch['summary'] = '' if want == (_nearest(_summary_binds(lib), path) or 'on') else want
+        if 'asr' in ch and not ch['asr'] and 'asr_model' not in ch:
+            ch['asr_model'] = ''
         top = next((f for f in lib['folders'] if _key(f['path']) == k), None)
         if top is not None:
-            for name in ('teacher', 'collapsed', 'name', 'summary', 'rule', 'asr'):
+            for name in ('teacher', 'collapsed', 'name', 'summary', 'rule', 'asr', 'asr_model'):
                 if name in ch:
                     top[name] = ch[name]
         else:
             conf = lib['dirs'].setdefault(k, {})
-            for name in ('teacher', 'collapsed', 'summary', 'rule', 'asr'):
+            for name in ('teacher', 'collapsed', 'summary', 'rule', 'asr', 'asr_model'):
                 if name in ch:
                     conf[name] = ch[name]
-            for name in ('summary', 'rule', 'asr'):
+            for name in ('summary', 'rule', 'asr', 'asr_model'):
                 if not conf.get(name):
                     conf.pop(name, None)
-            if not any(conf.get(x) for x in ('teacher', 'collapsed', 'summary', 'rule', 'asr')):
+            if not any(conf.get(x) for x in ('teacher', 'collapsed', 'summary', 'rule', 'asr', 'asr_model')):
                 lib['dirs'].pop(k, None)
         return lib
 
@@ -679,8 +681,23 @@ def folder_no_summary(media_path):
 
 
 def folder_asr(media_path):
-    """视频所在文件夹（或最近一层设过的上级）选的识别方式：'local' / 'doubao' / 空（没设，按设置里的默认）。"""
+    """视频所在文件夹（或最近一层设过的上级）选的识别方式：local / doubao / gemini / openai / siliconflow / 空（按默认）。"""
     return _nearest(_binds(load(), 'asr'), media_path) or ''
+
+
+def folder_asr_model(media_path):
+    """视频所在文件夹（或最近一层设了 asr 的上级）选的指定识别模型。"""
+    lib = load()
+    asrs = _binds(lib, 'asr')
+    models = _binds(lib, 'asr_model')
+    d = os.path.dirname(_key(media_path))
+    while True:
+        if asrs.get(d):
+            return models.get(d) or ''
+        parent = os.path.dirname(d)
+        if parent == d:
+            return ''
+        d = parent
 
 
 def folder_rule(media_path):
@@ -689,11 +706,25 @@ def folder_rule(media_path):
 
 
 def folder_settings(folder):
-    """一个文件夹自己的设置加上沿用上层的：{teacher, no_summary, rule, asr}（「整个文件夹排进后台整理」对话框用）。"""
+    """一个文件夹自己的设置加上沿用上层的：{teacher, no_summary, rule, asr, asr_model}（「整个文件夹排进后台整理」对话框用）。"""
     lib = load()
     conf = _conf(lib, _key(folder))
     at = lambda name: conf.get(name) or _nearest(_binds(lib, name), folder)  # noqa: E731
-    return {'teacher': at('teacher') or '', 'no_summary': at('summary') == 'off', 'rule': at('rule') or None, 'asr': at('asr') or ''}
+    asrs = _binds(lib, 'asr')
+    models = _binds(lib, 'asr_model')
+    asr_model = conf.get('asr_model') or '' if conf.get('asr') else ''
+    if not conf.get('asr') and not asr_model:
+        d = os.path.dirname(_key(folder))
+        while True:
+            if asrs.get(d):
+                asr_model = models.get(d) or ''
+                break
+            parent = os.path.dirname(d)
+            if parent == d:
+                break
+            d = parent
+    return {'teacher': at('teacher') or '', 'no_summary': at('summary') == 'off', 'rule': at('rule') or None,
+            'asr': at('asr') or '', 'asr_model': asr_model}
 
 
 def _nearest(binds, media_path):

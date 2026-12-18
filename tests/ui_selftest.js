@@ -1636,13 +1636,18 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       && document.querySelector('#chatgptBox').compareDocumentPosition(document.querySelector('#codexBox')) & Node.DOCUMENT_POSITION_FOLLOWING
       && !!document.querySelector('[data-k="providers.chatgpt.chat_model"]') && !!document.querySelector('[data-test="chatgpt"]'));
     showSection('asr');
-    ok('设置：中文识别可以选本机识别', [...document.querySelectorAll('[data-k="asr_zh"] option')].some(o => o.value === 'local'));
-    ok('设置：显示本机识别模型在不在（测试环境里没有模型：能现在下载）', await until(() => /现在下载|模型已就绪/.test(document.querySelector('#localAsrBox').textContent)),
-      document.querySelector('#localAsrBox').textContent);
-    if (document.querySelector('#localAsrTest')) {  // run_ui_test.py 借到了这台电脑上现成的模型：真识别一次（打包版能确认运行库没问题）
-      document.querySelector('#localAsrTest').click();
-      ok('设置：「测试本机识别」真识别一段测试音，能用', await until(() => /本机识别能用|✗/.test(document.querySelector('#localAsrMsg').textContent), 60000)
-        && document.querySelector('#localAsrMsg').textContent.includes('能用'), document.querySelector('#localAsrMsg').textContent);
+    ok('设置：中文识别可以选本机识别（默认 Qwen3-ASR 支持热词）', [...document.querySelectorAll('[data-k="asr_zh"] option')].some(o => o.value === 'local' && o.textContent.includes('Qwen3-ASR')));
+    ok('设置：显示 Qwen3-ASR / SenseVoice / Parakeet 三种本机识别模型卡片', await until(() => {
+      const txt = document.querySelector('#localAsrBox').textContent;
+      return txt.includes('Qwen3-ASR 0.6B') && txt.includes('SenseVoice') && txt.includes('Parakeet') && /现在下载|已就绪/.test(txt);
+    }), document.querySelector('#localAsrBox').textContent);
+    const localTestBtn = document.querySelector('[data-local-test="qwen3_asr"]') || document.querySelector('[data-local-test="sensevoice"]');
+    if (localTestBtn) {  // run_ui_test.py 借到了这台电脑上现成的模型：真识别一次（打包版能确认运行库没问题）
+      const mid = localTestBtn.dataset.localTest;
+      localTestBtn.click();
+      const msgSelector = `#localAsrMsg_${mid}`;
+      ok(`设置：「测试本机识别（${mid}）」真识别一段测试音，能用`, await until(() => /能用|✗/.test(document.querySelector(msgSelector).textContent), 60000)
+        && document.querySelector(msgSelector).textContent.includes('能用'), document.querySelector(msgSelector).textContent);
     }
     showSection('teachers');
     ok('设置：老师列表', document.querySelectorAll('#teacherList button').length === 2);
@@ -2462,6 +2467,42 @@ Promise.race([new Promise(r => setTimeout(() => r((window.__R || []).concat(['TI
       const released = ($('#seBaseCanvas')?.width || 0) === 0 && ($('#seCanvas')?.width || 0) === 0;
       S.doc.sub_shots = []; placeSubShots();
       ok('双 Canvas 截图编辑器关闭后释放显存', dualSized && released, { dualSized, released });
+
+      // 6b. 后台实时字幕推送 bg.items（含 seq 去重）与任务中心「打开」按钮、课程重点 kind:text 流式输出
+      await flushSave();
+      const oldSegCount = (S.doc.segments || []).length;
+      window.__mrEmit({
+        topic: 'bg.items',
+        data: {
+          id: 'bg-live-1',
+          path: S.path,
+          items: [
+            { seq: 1, item: { kind: 'reset' } },
+            { seq: 2, item: { kind: 'cue', start: 0.2, end: 1.5, text: '后台实时第一句' } },
+            { seq: 2, item: { kind: 'cue', start: 0.2, end: 1.5, text: '重复序号应跳过' } },
+          ],
+        },
+        ts: Date.now(),
+      });
+      await wait(40);
+      const bgCueApplied = (S.doc.segments || []).length === 1 && S.doc.segments[0].text === '后台实时第一句';
+      const lv = window.liveView ? window.liveView({ mode: 'summary' }) : null;
+      if (lv) {
+        lv.onItems([{ kind: 'text', text: '流式课程重点测试' }]);
+        lv.finish();
+        lv.destroy();
+      }
+      const sumStreamOk = ($('#summaryBox')?.textContent || '').includes('流式课程重点测试');
+      S.activeJobs.set('tmp-fg-1', { id: 'tmp-fg-1', path: S.path, title: '即时课', label: '生成字幕', progress: 0.5, message: '识别中', status: 'running' });
+      $('#btnTaskCenter')?.click();
+      await wait(40);
+      const hasFgOpenBtn = !!document.querySelector('#taskDrawer [data-td-open]');
+      $('#tdClose')?.click();
+      S.activeJobs.delete('tmp-fg-1');
+      await api('doc', { path: S.path }).then(r => { if (r && r.doc) { S.doc = r.doc; renderCues(); renderSummary(); } });
+      ok('后台 bg.items 实时字幕（含去重）、kind:text 课程重点流式渲染、任务中心即时任务打开按钮',
+        bgCueApplied && sumStreamOk && hasFgOpenBtn && (S.doc.segments || []).length === oldSegCount,
+        { bgCueApplied, sumStreamOk, hasFgOpenBtn });
 
       // 7. 零原生 confirm/prompt 调用
       ok('零原生 window.confirm / window.prompt 调用', nativeDialogCalls === 0, nativeDialogCalls);

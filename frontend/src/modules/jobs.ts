@@ -5,6 +5,7 @@ import { hasRecentPush, onEvent } from '../core/events';
 import { fail, toast } from '../components/toast';
 import { hideCtx, showCtx } from '../components/contextMenu';
 import { renderTaskCenter } from '../components/taskCenter';
+import { StreamMdRenderer } from '../core/markdown';
 
 export const BG_ACTIVE = new Set(['waiting', 'running']);
 
@@ -28,6 +29,67 @@ const jobPushHooks = new Map<string, {
   onItems?: (d: any) => void;
   onStatus?: (d: any) => void;
 }>();
+const jobReattachHooks = new Map<string, () => void>();
+const samePath = (a?: string | null, b?: string | null) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+
+const bgLiveState = {
+  id: '',
+  path: '',
+  seq: 0,
+  sumR: null as StreamMdRenderer | null,
+  sumText: '',
+};
+
+function resetBgLive(): void {
+  bgLiveState.sumR?.destroy();
+  bgLiveState.sumR = null;
+  bgLiveState.sumText = '';
+  bgLiveState.id = '';
+  bgLiveState.path = '';
+  bgLiveState.seq = 0;
+}
+
+function appendBgSummary(chunk: string): void {
+  const box = $('#summaryBox');
+  if (!box) return;
+  if (!bgLiveState.sumR) bgLiveState.sumR = new StreamMdRenderer(box, { scrollBox: box });
+  bgLiveState.sumText += chunk;
+  bgLiveState.sumR.update(bgLiveState.sumText);
+}
+
+export function applyBgLiveSnapshot(path: string, snap: any): void {
+  resetBgLive();
+  if (!snap || !snap.id || !samePath(S.path, path) || S.job || S.dirty || !S.doc) return;
+  bgLiveState.id = String(snap.id);
+  bgLiveState.path = path;
+  bgLiveState.seq = Number(snap.seq || 0);
+  if (snap.cues_active) {
+    S.doc.segments = (snap.cues || []).map((c: any) => ({ start: c.start, end: c.end, text: c.text, tr: c.tr || '' }));
+    bridge?.renderCues?.();
+  }
+  if (snap.summary_active && typeof snap.summary === 'string' && snap.summary) {
+    appendBgSummary(snap.summary);
+  }
+}
+
+export function reattachJobsForPath(path: string): boolean {
+  let matched = false;
+  for (const [id, info] of [...S.detached.entries()]) {
+    if (!samePath(info?.path, path)) continue;
+    S.detached.delete(id);
+    if (!S.job) {
+      S.job = id;
+      S.jobInfo = info;
+    }
+    jobReattachHooks.get(id)?.();
+    matched = true;
+  }
+  if (matched) {
+    resetBgLive();
+    bridge?.updateButtons();
+  }
+  return matched;
+}
 
 export function initJobs(b: JobsBridge): void {
   bridge = b;
@@ -61,6 +123,51 @@ export function initJobs(b: JobsBridge): void {
     applyBg(data.items || [], data.paused);
   });
 
+  onEvent('bg.items', data => {
+    if (!data || !data.id || !samePath(S.path, data.path) || S.job || S.dirty || !S.doc) return;
+    if (bgLiveState.id !== data.id) {
+      resetBgLive();
+      bgLiveState.id = String(data.id);
+      bgLiveState.path = String(data.path || '');
+      bgLiveState.seq = 0;
+    }
+    let cuesDirty = false;
+    let needReload = false;
+    for (const entry of data.items || []) {
+      const hasSeq = entry && typeof entry.seq === 'number';
+      if (hasSeq) {
+        if (entry.seq <= bgLiveState.seq) continue;
+        bgLiveState.seq = entry.seq;
+      }
+      const x = hasSeq ? entry.item : entry;
+      if (x && x.kind === 'reset') {
+        S.doc.segments = [];
+        cuesDirty = true;
+      } else if (x && x.kind === 'cue') {
+        S.doc.segments.push({ start: x.start, end: x.end, text: x.text, tr: '' });
+        cuesDirty = true;
+      } else if (x && x.kind === 'stage_saved') {
+        if (x.stage === 'summary') {
+          bgLiveState.sumR?.flush();
+          bgLiveState.sumR?.destroy();
+          bgLiveState.sumR = null;
+          bgLiveState.sumText = '';
+        }
+        needReload = true;
+      } else {
+        const chunk = typeof x === 'string' ? x : (x && x.kind === 'text' && typeof x.text === 'string' ? x.text : null);
+        if (chunk !== null) appendBgSummary(chunk);
+      }
+    }
+    if (cuesDirty) bridge?.renderCues?.();
+    if (needReload && !S.dirty && !S.job) {
+      const targetPath = String(data.path || '');
+      bridge?.reloadDoc().then(() => {
+        if (samePath(S.path, targetPath)) bridge?.renderDoc();
+      }).catch(() => {});
+    }
+  });
+
   const jobCancel = $('#jobCancel');
   if (jobCancel) {
     jobCancel.onclick = () => {
@@ -90,8 +197,9 @@ export function initJobs(b: JobsBridge): void {
 export async function runJob(
   id: string,
   label: string,
-  { onItems, onDone, onError, onExtra, detachable = false, quiet = false }: {
+  { onItems, onReattach, onDone, onError, onExtra, detachable = false, quiet = false }: {
     onItems?: (items: any[]) => void;
+    onReattach?: () => void;
     onDone?: (job: any) => void;
     onError?: (job: any) => void;
     onExtra?: (extra: any) => void;
@@ -112,12 +220,20 @@ export async function runJob(
   $('#jobText')!.textContent = label;
   $('#jobFill')!.style.width = '0%';
 
-  const away = () => S.path !== path;
+  const away = () => !samePath(S.path, path);
   let since = 0;
+  let remoteTotal = 0;
+  let wasAway = false;
+  let forceReplay = false;
   let ok = false;
   let last: any = null;
   let wakeup: (() => void) | null = null;
   const triggerWake = () => { if (wakeup) { const fn = wakeup; wakeup = null; fn(); } };
+
+  jobReattachHooks.set(id, () => {
+    forceReplay = true;
+    triggerWake();
+  });
 
   jobPushHooks.set(id, {
     onProgress: d => {
@@ -133,8 +249,35 @@ export async function runJob(
 
   try {
     for (;;) {
-      const { job } = await api('job', { id, since });
-      since = job.total;
+      const isAwayNow = away();
+      let job: any;
+      if (isAwayNow) {
+        wasAway = true;
+        ({ job } = await api('job', { id, since: remoteTotal }));
+        remoteTotal = job.total;
+      } else {
+        if (wasAway || forceReplay) {
+          wasAway = false;
+          forceReplay = false;
+          if (!S.job && S.detached.has(id)) {
+            S.detached.delete(id);
+            S.job = id;
+            S.jobInfo = { id, path, title, label, detachable };
+            bridge?.updateButtons();
+          }
+          onReattach?.();
+          since = 0;
+        }
+        ({ job } = await api('job', { id, since }));
+        since = job.total;
+        remoteTotal = job.total;
+        if (away()) {
+          wasAway = true;
+        } else {
+          if (job.items.length && onItems) onItems(job.items);
+          if (job.extra && onExtra) onExtra(job.extra);
+        }
+      }
       last = job;
       const rec = S.activeJobs.get(id);
       if (rec) {
@@ -142,14 +285,6 @@ export async function runJob(
         rec.message = job.message;
         rec.status = job.status;
       }
-      if (!away() && !S.job && S.detached.has(id)) {
-        S.detached.delete(id);
-        S.job = id;
-        S.jobInfo = { id, path, title, label, detachable };
-        bridge?.updateButtons();
-      }
-      if (job.items.length && onItems && !away()) onItems(job.items);
-      if (job.extra && onExtra && !away()) onExtra(job.extra);
       if (S.job === id || (!S.job && [...S.detached.keys()][0] === id)) {
         $('#jobFill')!.style.width = Math.round(job.progress * 100) + '%';
         $('#jobText')!.textContent = (away() ? `《${title}》` : '') + (job.message || label)
@@ -182,6 +317,7 @@ export async function runJob(
   } catch (e) {
     fail(e);
   } finally {
+    jobReattachHooks.delete(id);
     jobPushHooks.delete(id);
     S.activeJobs.delete(id);
     if (S.job === id) S.job = null;
@@ -211,7 +347,7 @@ export const stageOf = (task: any, name: string) => ((task && task.stages) || []
 export async function runSteps(
   steps: string[],
   label: string,
-  { opts = {}, redo, onItems, onStart }: { opts?: Record<string, any>; redo?: string[]; onItems?: (items: any[]) => void; onStart?: (jobId: string) => void } = {}
+  { opts = {}, redo, onItems, onReattach, onStart }: { opts?: Record<string, any>; redo?: string[]; onItems?: (items: any[]) => void; onReattach?: () => void; onStart?: (jobId: string) => void } = {}
 ): Promise<{ task: any; status: string; error: string }> {
   await (window as any).flushSave();
   const path = S.path;
@@ -220,11 +356,12 @@ export async function runSteps(
   const res = { task: null as any, status: 'error', error: '' };
   await runJob(r.job, label, {
     onItems,
+    onReattach,
     detachable: true,
     onDone: job => { res.task = job.result.task; res.status = 'done'; },
     onError: job => { res.status = job.status; res.error = job.error || ''; },
   });
-  if (S.path !== path) {
+  if (!samePath(S.path, path)) {
     res.status = 'detached';
     return res;
   }

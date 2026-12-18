@@ -366,6 +366,7 @@ select { height: 30px; border-radius: var(--radius); border: 1px solid var(--lin
    空白也是 72（用户：按钮平时隐藏，只要不遮字，文字尽量往右）；2×2：2×22 + 间距 2 + 内边距 4 + 边框 2 + 离右边 2 = 54，
    空白也是 54；第三个（删除）放在第二行正中。 */
 :root { --cue-pr: 72px; }
+:root[data-tr-tool="1"] { --cue-pr: 94px; }
 :root[data-cue-tools="grid"] { --cue-pr: 54px; }
 .cue-tools { position: absolute; right: 1px; top: 50%; transform: translateY(-50%); display: none; grid-auto-flow: column; grid-auto-columns: 20px; gap: 2px; padding: 2px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 :root[data-cue-tools="grid"] .cue-tools { right: 1px; grid-auto-flow: row; grid-template-columns: repeat(2, 22px); }
@@ -375,6 +376,8 @@ select { height: 30px; border-radius: var(--radius); border: 1px solid var(--lin
 .cues-inner:hover .cue:focus-within:not(:hover) .cue-tools { display: none; } /* 正在编辑的句子，鼠标移到别的句子时先收起它的按钮 */
 .cue-tools button { width: 20px; height: 20px; display: grid; place-items: center; background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; cursor: pointer; color: var(--muted); padding: 0; }
 .cue-tools button:hover { color: var(--accent); border-color: var(--accent-line); }
+.cue-tools button.busy { opacity: .5; pointer-events: none; color: var(--accent); }
+:root:not([data-tr-tool="1"]) .cue-tools [data-act="translate"] { display: none; }
 .cue-tools svg { width: 12px; height: 12px; }
 :root[data-cue-tools="grid"] .cue-tools button { width: 22px; height: 22px; }
 :root[data-cue-tools="grid"] .cue-tools button:last-child:nth-child(odd) { grid-column: 1 / -1; justify-self: center; }
@@ -456,6 +459,8 @@ select { height: 30px; border-radius: var(--radius); border: 1px solid var(--lin
 .tos { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px 2px; margin-bottom: 14px; }
 .account-box { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; display: flex; align-items: center; gap: 12px; }
 .account-box .who { flex: 1; }
+.local-asr-list { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+.local-asr-list .account-box { margin-bottom: 0; }
 /* 设置 → 每项 AI 工作：一行一项（工作 / 服务 / 模型 / 思考强度） */
 .ai-tasks { display: grid; gap: 6px; margin: 10px 0 14px; }
 .ai-task { display: grid; grid-template-columns: 170px 190px minmax(0, 1fr) 92px; gap: 8px; align-items: center; }

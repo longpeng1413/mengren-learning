@@ -116,3 +116,44 @@ def translate_many(settings, texts, source='auto', target='zh-CHS'):
         _check(body, batch=False)
         out[i] = '\n'.join(str(x) for x in body.get('translation') or []).strip()
     return out
+
+
+def translate_all(settings, items, cancel=None, progress=lambda f, m=None: None, on_part=lambda d: None):
+    """整节字幕分批调用有道翻译。items 为 [(idx, text), ...]。"""
+    if not items:
+        return
+    batches, cur, cur_chars = [], [], 0
+    for idx, text in items:
+        t = str(text or '').strip()
+        if not t:
+            continue
+        if cur and (len(cur) >= 15 or cur_chars + len(t) > 2500):
+            batches.append(cur)
+            cur, cur_chars = [], 0
+        cur.append((idx, t))
+        cur_chars += len(t)
+    if cur:
+        batches.append(cur)
+    total = sum(len(b) for b in batches)
+    done = 0
+    for batch in batches:
+        if cancel is not None and cancel.is_set():
+            return
+        texts = [t for _, t in batch]
+        for attempt in range(3):
+            if cancel is not None and cancel.is_set():
+                return
+            try:
+                res = translate_many(settings, texts)
+                break
+            except YoudaoError as e:
+                if attempt < 2 and ('411' in str(e) or '频繁' in str(e)):
+                    if cancel is not None and cancel.wait(1.2 * (attempt + 1)):
+                        return
+                    continue
+                raise
+        part = {idx: tr for (idx, _), tr in zip(batch, res) if tr}
+        if part:
+            on_part(part)
+        done += len(batch)
+        progress(min(1.0, done / max(total, 1)), f'有道翻译中… {done}/{total} 句')

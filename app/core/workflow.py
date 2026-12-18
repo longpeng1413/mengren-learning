@@ -276,6 +276,8 @@ def doubt_of(d, seg):
 
 def model_of(s, name):
     """「服务 · 模型 · 思考强度」。s 要用 llm.for_task 给的副本，才是这项工作选的模型。"""
+    if name == 'youdao':
+        return '有道翻译'
     return llm.model_label(s, name)
 
 
@@ -528,6 +530,9 @@ class Ctx:
             raise WorkError('cancelled', '已取消')
 
 
+VALID_ASR_PROVIDERS = ('local', 'doubao', 'gemini', 'openai', 'siliconflow')
+
+
 def transcribe_provider(path, lang, s, opts=None):
     """这节课用哪个识别服务：这次手动选的（provider）→ 命令行 --model local → 所在文件夹设的识别方式（只管中文课，
     2026-11-10 用户：默认本机识别，峰级这种术语多的文件夹设成豆包）→ 设置里的默认（asr_zh / asr_en）。"""
@@ -544,7 +549,7 @@ def transcribe_provider(path, lang, s, opts=None):
             folder = library.folder_asr(path)
         except Exception:  # noqa: BLE001  媒体库读不出时按默认
             folder = ''
-        if folder in ('local', 'doubao'):
+        if folder in VALID_ASR_PROVIDERS:
             return folder
     return s['asr_en'] if lang == 'en' else s['asr_zh']
 
@@ -555,8 +560,28 @@ def st_transcribe(ctx):
     s = ctx.settings
     lang = f.lang(d)
     provider = transcribe_provider(ctx.path, lang, s, ctx.opts)
-    if provider not in ('openai', 'siliconflow', 'doubao', 'local'):
+    if provider not in VALID_ASR_PROVIDERS:
         raise WorkError('config', '未知的识别服务：' + str(provider))
+    chosen_model = str(ctx.opts.get('asr_model') or '').strip()
+    if not chosen_model and not ctx.opts.get('provider') and ctx.opts.get('model') not in ('local', 'cloud'):
+        if lang != 'en':
+            try:
+                if library.folder_asr(ctx.path) == provider:
+                    chosen_model = str(library.folder_asr_model(ctx.path) or '').strip()
+            except Exception:  # noqa: BLE001
+                pass
+        if not chosen_model:
+            default_prov = s['asr_en'] if lang == 'en' else s['asr_zh']
+            if provider == default_prov:
+                chosen_model = str(s.get('asr_en_model' if lang == 'en' else 'asr_zh_model') or '').strip()
+    if chosen_model and provider == 'local':
+        from . import local_asr
+        norm_cm = local_asr.norm_model_id(chosen_model)
+        if norm_cm != 'auto' and norm_cm not in local_asr.MODELS:
+            raise WorkError('not_supported', f'不认识的本机识别模型：{chosen_model}。可用：auto、qwen3_asr、sensevoice、parakeet_en')
+        s = dict(s, local_asr_model='' if norm_cm == 'auto' else norm_cm)
+    elif chosen_model and provider in ('gemini', 'openai', 'siliconflow'):
+        s = dict(s, providers=dict(s['providers'], **{provider: dict(s['providers'][provider], asr_model=chosen_model)}))
     pick = ctx.opts.get('doubao_model')  # 这次用哪种豆包模型（'auto' = 自动换）；没给就按设置
     if provider == 'doubao' and pick:
         pick = '' if pick == 'auto' else pick
@@ -574,7 +599,11 @@ def st_transcribe(ctx):
     info = media.probe(ctx.path)
     teacher = ctx.teacher(d)
     # 豆包：按账号 × 模型自动换（选定了一种模型时只用这一种）（asr.doubao_plan），用的是哪个识别完才知道
-    model = '' if provider == 'doubao' else 'SenseVoice' if provider == 'local' else s['providers'][provider].get('asr_model')
+    if provider == 'local':
+        from . import local_asr
+        model = local_asr.MODELS[local_asr.default_model_for(lang, s.get('local_asr_model', ''))]['short']
+    else:
+        model = '' if provider == 'doubao' else s['providers'][provider].get('asr_model')
     ctx.task.stage('transcribe').update(model=f'{provider} · {model or "自动"}', params={'lang': lang, 'provider': provider})
     cues, used = [], {}
 
@@ -591,8 +620,10 @@ def st_transcribe(ctx):
         cues.extend(part)
         ctx.emit([{'kind': 'cue', 'start': c['start'], 'end': c['end'], 'text': c['text']} for c in part])
 
+    ctx.emit([{'kind': 'reset'}])
+    kw = {'local_priority': ctx.opts.get('local_priority', 1)} if provider == 'local' else {}
     asr.recognise(ctx.path, info['duration'], provider, lang, s, ctx.cancel, on_progress, on_cues,
-                  teacher=teacher, title=d.get('title') or Path(ctx.path).stem)
+                  teacher=teacher, title=d.get('title') or Path(ctx.path).stem, **kw)
     ctx.check_cancel()
     if used.get('used'):
         model = used['used']
@@ -611,6 +642,7 @@ def st_transcribe(ctx):
         doc.pop('pending_task', None)  # 以前豆包闲时版留下的「还在处理」记录（闲时版已经不用了）
         doc['steps'] = {'transcribe': tasks.now()}  # 字幕换了，后面的步骤都要重做
     _apply(ctx.path, apply)
+    ctx.emit([{'kind': 'stage_saved', 'stage': 'transcribe'}])
     out = {'segments': len(cues), 'lang': lang}
     if used.get('used'):
         out['used'] = used['used']
@@ -679,11 +711,19 @@ def st_translate(ctx):
     every = ctx.force or ctx.opts.get('translate_all')  # 全部重新翻译；否则只翻还没有译文的
     todo = [(i, x['text']) for i, x in enumerate(segs) if x['text'].strip() and (every or not str(x.get('tr') or '').strip())]
     s, name = llm.for_task(ctx.settings, 'translate')
-    llm.check(s, name)
-    ctx.task.stage('translate').update(model=_model_of(s, name))
-    sent = {i: (segs[i]['start'], segs[i]['text']) for i, _ in todo}
     got = {}
-    llm.translate_all(s, name, todo, d.get('title') or '', ctx.teacher(d), ctx.cancel, ctx.progress, got.update)
+    if name == 'youdao':
+        from . import youdao
+        if not youdao.configured(s):
+            raise WorkError('config', '还没有填写有道翻译的应用ID 和应用密钥，请到「设置 → 有道翻译」里填写')
+        ctx.task.stage('translate').update(model='有道翻译')
+        sent = {i: (segs[i]['start'], segs[i]['text']) for i, _ in todo}
+        youdao.translate_all(s, todo, ctx.cancel, ctx.progress, got.update)
+    else:
+        llm.check(s, name)
+        ctx.task.stage('translate').update(model=_model_of(s, name))
+        sent = {i: (segs[i]['start'], segs[i]['text']) for i, _ in todo}
+        llm.translate_all(s, name, todo, d.get('title') or '', ctx.teacher(d), ctx.cancel, ctx.progress, got.update)
     ctx.check_cancel()
     if len(got) < len(todo) * 0.8:
         raise WorkError('bad_output', f'只翻译出 {len(got)}/{len(todo)} 句', True)
@@ -736,6 +776,7 @@ def st_summary(ctx):
         _steps(doc).pop('review', None)
         _steps(doc)['summary'] = tasks.now()
     _apply(ctx.path, apply)
+    ctx.emit([{'kind': 'stage_saved', 'stage': 'summary'}])
     return {'chars': len(text)}
 
 
@@ -979,11 +1020,11 @@ def stages_for(path, steps=None, skip=None):
     return wanted
 
 
-GUI_OPTIONS = ('allow_no_teacher', 'any_lang', 'translate_all', 'chapters', 'allow_partial', 'doubao_model', 'doubao_account', 'new_glossary')
+GUI_OPTIONS = ('allow_no_teacher', 'any_lang', 'translate_all', 'chapters', 'allow_partial', 'doubao_model', 'doubao_account', 'asr_model', 'new_glossary')
 
 
 def process(target, steps=None, skip=None, redo=(), lang=None, provider=None, model='auto',
-            on_progress=None, cancel=None, caller='cli', on_items=None, check_library=True, **more):
+            on_progress=None, cancel=None, caller='cli', on_items=None, check_library=True, local_priority=1, **more):
     """整理一节课（或一本书）。返回任务记录（dict）。不抛出异常：失败写在记录里。
     redo：这几步已经做过也重做（其余做过的照样跳过）。
     界面调用时（caller='gui'）：check_library=False，on_items 收边做边显示的内容；
@@ -1003,7 +1044,8 @@ def process(target, steps=None, skip=None, redo=(), lang=None, provider=None, mo
         return _failed_lookup(target, e)
     forced = tuple(x for x in (redo or ()) if x in stages)
     opts = {'steps': stages, 'redo': list(forced), 'lang': lang, 'provider': provider,
-            'model': model or 'auto', 'caller': caller, **{k: v for k, v in more.items() if v}}
+            'model': model or 'auto', 'caller': caller, 'local_priority': int(local_priority),
+            **{k: v for k, v in more.items() if v}}
     task = tasks.Task(kind, path, video_id(path), Path(path).stem, dict(opts), stages, LABELS)
     if cancel is not None:
         task.cancel = cancel

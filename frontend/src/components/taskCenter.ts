@@ -129,6 +129,7 @@ export function renderTaskCenter(): void {
           <div class="td-msg">${esc(j.message || '处理中…')}</div>
           <div class="td-prog"><i style="width:${pct}%"></i></div>
           <div class="td-actions">
+            ${j.path ? `<button type="button" class="btn small" data-td-open="${esc(j.path)}">打开</button>` : ''}
             <button type="button" class="btn small danger" data-td-cancel-job="${esc(j.id)}">取消</button>
           </div>
         </div>

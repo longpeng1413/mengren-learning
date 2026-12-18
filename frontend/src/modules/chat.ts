@@ -151,7 +151,7 @@ export function reviewToast(out: any): void {
   toast(n ? `查漏补缺：新添了 ${n} 条课程重点（已标上出处时间，可以直接修改）` : '查漏补缺：没有发现明显漏掉的要点');
 }
 
-export function liveView(): { onItems: (items: any[]) => void; finish: () => void; destroy: () => void } {
+export function liveView(opts: { mode?: 'transcribe' | 'summary' } = {}): { onItems: (items: any[]) => void; reset: () => void; finish: () => void; destroy: () => void } {
   const box = $('#summaryBox');
   let sumR: StreamMdRenderer | null = null;
   let sumText = '';
@@ -159,11 +159,12 @@ export function liveView(): { onItems: (items: any[]) => void; finish: () => voi
     onItems(items: any[]) {
       let cuesDirty = false;
       for (const x of items) {
-        if (typeof x === 'string') {
+        const chunk = typeof x === 'string' ? x : (x && x.kind === 'text' && typeof x.text === 'string' ? x.text : null);
+        if (chunk !== null) {
           if (!sumR && box) {
             sumR = new StreamMdRenderer(box, { scrollBox: box });
           }
-          sumText += x;
+          sumText += chunk;
           sumR?.update(sumText);
         } else if (x && x.kind === 'reset') {
           S.doc.segments = [];
@@ -175,6 +176,17 @@ export function liveView(): { onItems: (items: any[]) => void; finish: () => voi
       }
       if (cuesDirty) renderCues();
     },
+    reset() {
+      sumR?.destroy();
+      sumR = null;
+      sumText = '';
+      if (opts.mode === 'transcribe' && S.doc) {
+        S.doc.segments = [];
+        renderCues();
+      } else if (opts.mode === 'summary' && box) {
+        box.innerHTML = '<div class="typing muted">AI 正在阅读字幕…</div>';
+      }
+    },
     finish() {
       sumR?.flush();
     },
@@ -185,27 +197,23 @@ export function liveView(): { onItems: (items: any[]) => void; finish: () => voi
   };
 }
 
-export async function startTranscribe(lang: string, provider: string, dbModel?: string, dbAcct?: string): Promise<boolean> {
-  const had = S.doc.segments.length > 0;
-  if (had) {
-    S.doc.versions = S.doc.versions || [];
-    S.doc.versions.unshift({ at: new Date().toLocaleString('zh-CN', { hour12: false }), count: S.doc.segments.length, segments: S.doc.segments });
-    S.doc.versions = S.doc.versions.slice(0, 5);
+export async function startTranscribe(lang: string, provider: string, dbModel?: string, dbAcct?: string, asrModel?: string): Promise<boolean> {
+  await flushSave();
+  if (S.doc) {
     S.doc.segments = [];
     S.doc.doubts = [];
-    S.doc.reviewed = false;
     S.undo = [];
     S.redo = [];
     renderCues();
-    await flushSave();
   }
-  const live = liveView();
+  const live = liveView({ mode: 'transcribe' });
   let res: any;
   try {
     res = await runSteps(['transcribe'], '正在识别语音…', {
       redo: ['transcribe'],
-      opts: { lang, provider, allow_no_teacher: true, doubao_model: dbModel || '', doubao_account: dbAcct || '' },
+      opts: { lang, provider, allow_no_teacher: true, doubao_model: dbModel || '', doubao_account: dbAcct || '', asr_model: asrModel || '' },
       onItems: live.onItems,
+      onReattach: live.reset,
     });
     live.finish();
   } catch (e) { fail(e); return false; } finally {
@@ -278,12 +286,13 @@ export async function doSummary(): Promise<boolean> {
   $('#btnSummary')!.textContent = '停止';
   $('#summaryBox')!.innerHTML = '<div class="typing muted">AI 正在阅读字幕…</div>';
   const steps = S.settings.auto_review ? ['summary', 'review'] : ['summary'];
-  const live = liveView();
+  const live = liveView({ mode: 'summary' });
   let res: any;
   let abort: any = null;
   try {
     res = await runSteps(steps, 'AI 正在整理课程重点…', {
       onItems: live.onItems,
+      onReattach: live.reset,
       onStart: (id: string) => { abort = { abort() { api('cancel', { id }).catch(() => {}); } }; S.chatAbort = abort; },
     });
     live.finish();
@@ -354,18 +363,90 @@ function termRow(kind: string, x: any, i: number): string {
     <span class="tm-meta">${x.time ? `<span class="tslink">[${esc(x.time)}]</span> ` : ''}${esc(x.quote || '')}</span></div>`;
 }
 
-function providerHint(p: string): string {
-  if (p === 'local') return '在这台电脑上识别，不联网、不花钱（第一次用会下载约 230 MB 的模型）。不认识专用术语，识别完建议让 AI 按术语表校对。';
+function asrModelComboboxProvider(p: string): string {
+  return ({ gemini: 'gemini_asr', openai: 'openai_asr', siliconflow: 'siliconflow_asr' } as Record<string, string>)[p] || '';
+}
+
+function defaultAsrModelFor(p: string, lang: string): string {
+  if (p === 'local') {
+    const def = lang === 'en' ? S.settings?.asr_en_model : S.settings?.asr_zh_model;
+    const defProv = lang === 'en' ? S.settings?.asr_en : (S.folderAsr || S.settings?.asr_zh);
+    if (lang !== 'en' && S.folderAsr === 'local' && S.folderAsrModel) return S.folderAsrModel;
+    return defProv === 'local' && def ? def : 'auto';
+  }
+  if (lang !== 'en' && S.folderAsr === p && S.folderAsrModel) return S.folderAsrModel;
+  const defProv = lang === 'en' ? S.settings?.asr_en : S.settings?.asr_zh;
+  const defModel = lang === 'en' ? S.settings?.asr_en_model : S.settings?.asr_zh_model;
+  if (p === defProv && defModel) return defModel;
   const s = (S.settings?.providers || {})[p] || {};
-  const model = p === 'doubao'
+  return s.asr_model || (p === 'gemini' ? 'gemini-4-hydrogen' : (p === 'openai' ? 'whisper-1' : ''));
+}
+
+function syncAsrModelField(
+  p: string,
+  lang: string,
+  fieldEl: HTMLElement | null,
+  localSel: HTMLSelectElement | null,
+  modelInput: HTMLInputElement | null,
+  hintEl: HTMLElement | null,
+  resetValue: boolean,
+): void {
+  if (!fieldEl || !localSel || !modelInput) return;
+  const isLocal = p === 'local';
+  const cbProv = asrModelComboboxProvider(p);
+  const show = isLocal || !!cbProv;
+  fieldEl.hidden = !show;
+  localSel.hidden = !isLocal;
+  modelInput.hidden = !cbProv;
+  const cbWrap = modelInput.closest('.cb-wrap') as HTMLElement | null;
+  if (cbWrap) cbWrap.hidden = !cbProv;
+  if (resetValue) {
+    const def = defaultAsrModelFor(p, lang);
+    if (isLocal) localSel.value = ['auto', 'qwen3_asr', 'sensevoice', 'parakeet_en'].includes(def) ? def : 'auto';
+    else if (cbProv) modelInput.value = def;
+  }
+  if (hintEl) {
+    if (isLocal) {
+      hintEl.textContent = lang === 'en'
+        ? '自动模式下英文课默认使用 Parakeet TDT 0.6B v2（约 650 MB，英文精度高）。'
+        : '自动模式下中文课默认使用 Qwen3-ASR 0.6B（支持把老师术语表当热词传进去；也可切换轻量的 SenseVoice）。';
+    } else if (p === 'gemini') {
+      hintEl.textContent = '通用模型（如 gemini-4-hydrogen）会参考术语表并输出带时间字幕；gemini-3.5-transcribe 为专用转写模型。';
+    } else if (p === 'openai') {
+      const m = modelInput.value.trim() || 'whisper-1';
+      hintEl.textContent = m === 'whisper-1'
+        ? 'whisper-1 自带逐句时间戳。'
+        : '非 whisper-1 模型会自动按静音切成短段来保证时间准确。';
+    } else if (p === 'siliconflow') {
+      hintEl.textContent = '支持填入或选择硅基流动语音识别模型 ID。';
+    } else {
+      hintEl.textContent = '';
+    }
+  }
+}
+
+function providerHint(p: string, model?: string, lang?: string): string {
+  if (p === 'local') {
+    const eff = model && model !== 'auto' ? model : (lang === 'en' ? 'parakeet_en' : 'qwen3_asr');
+    if (eff === 'parakeet_en') {
+      return '在这台电脑上用 Parakeet TDT 0.6B v2 识别英文，不联网、不花钱（首次使用自动下载约 650 MB）。不认识专用术语时建议识别后 AI 校对。';
+    }
+    if (eff === 'sensevoice') {
+      return '在这台电脑上用 SenseVoice 识别，不联网、不花钱（约 230 MB，有猛人快传或猛人输入法下好的直接共用）。不支持热词，识别完建议让 AI 按术语表校对。';
+    }
+    return '在这台电脑上用 Qwen3-ASR 0.6B 识别，不联网、不花钱（有猛人输入法下好的直接共用，否则首次自动下载约 838 MB）。支持把老师的术语表作为热词传给模型，识别完再让 AI 校对更稳。';
+  }
+  const s = (S.settings?.providers || {})[p] || {};
+  const m = p === 'doubao'
     ? ((S.doubaoOrder || []).map((k: string) => S.doubaoModels?.[k]?.short || k).join(' → ') + '（自动，用完换下一个）')
-    : s.asr_model;
+    : (model || s.asr_model || '');
   const terms: Record<string, string> = {
     doubao: '术语会作为热词传给豆包。',
-    openai: '术语会作为提示词传给 Whisper。',
+    gemini: '术语会作为参考词表传给 Gemini（通用模型效果最好）。',
+    openai: '术语会作为提示词传给 OpenAI。',
     siliconflow: '硅基流动读不了术语表，建议识别后用 AI 校对。',
   };
-  return `模型：${model || ''}${s.has_key ? '' : '　⚠ 还没有填写 API Key'}　${terms[p] || ''}`;
+  return `模型：${m}${s.has_key ? '' : '　⚠ 还没有填写 API Key'}　${terms[p] || ''}`;
 }
 
 function teacherHint(id: string): string {
@@ -523,16 +604,25 @@ export function openTranscribe(): void {
   const trDbAcct = $<HTMLSelectElement>('#trDbAcct')!;
   bridge?.fillDbPickers(trDbModel, trDbAcct);
   const trProv = $<HTMLSelectElement>('#trProvider')!;
-  const syncDb = () => {
+  const trModelField = $('#trModelField');
+  const trLocalModel = $<HTMLSelectElement>('#trLocalModel')!;
+  const trAsrModel = $<HTMLInputElement>('#trAsrModel')!;
+  const trModelHint = $('#trModelHint');
+  const curLang = () => $<HTMLInputElement>('input[name=lang]:checked', dlg)!.value;
+  const curModelVal = () => (trProv.value === 'local' ? trLocalModel.value : trAsrModel.value.trim());
+  const refreshHint = () => {
+    const hint = $('#trProviderHint');
+    if (hint) hint.textContent = providerHint(trProv.value, curModelVal(), curLang());
+  };
+  const syncDb = (resetModel = true) => {
     const p = trProv.value;
     $('#trDbField')!.hidden = p !== 'doubao';
-    const hint = $('#trProviderHint');
-    if (hint) hint.textContent = providerHint(p);
+    syncAsrModelField(p, curLang(), trModelField, trLocalModel, trAsrModel, trModelHint, resetModel);
+    refreshHint();
   };
   const syncProv = () => {
-    const l = $<HTMLInputElement>('input[name=lang]:checked', dlg)!.value;
-    trProv.value = asrDefault(l);
-    syncDb();
+    trProv.value = asrDefault(curLang());
+    syncDb(true);
   };
   const syncTeacher = () => {
     const tId = $<HTMLSelectElement>('#trTeacher')!.value;
@@ -541,12 +631,21 @@ export function openTranscribe(): void {
     const ac = $<HTMLInputElement>('#trCorrect');
     if (ac) ac.checked = !!tId && !!S.settings.auto_correct;
   };
+  import('../components/combobox').then(({ attachCombobox }) => {
+    attachCombobox(trAsrModel, {
+      provider: () => asrModelComboboxProvider(trProv.value),
+      onChange: () => { syncAsrModelField(trProv.value, curLang(), trModelField, trLocalModel, trAsrModel, trModelHint, false); refreshHint(); },
+    });
+    syncProv();
+  });
   syncProv();
   syncTeacher();
   const trWarn = $('#trWarn');
   if (trWarn) trWarn.hidden = !S.doc.segments.length;
   $$<HTMLInputElement>('input[name=lang]', dlg).forEach(r => { r.onchange = syncProv; });
-  trProv.onchange = syncDb;
+  trProv.onchange = () => syncDb(true);
+  trLocalModel.onchange = refreshHint;
+  trAsrModel.oninput = () => { syncAsrModelField(trProv.value, curLang(), trModelField, trLocalModel, trAsrModel, trModelHint, false); refreshHint(); };
   $<HTMLSelectElement>('#trTeacher')!.onchange = () => {
     const t = bridge?.teacherById($<HTMLSelectElement>('#trTeacher')!.value);
     if (t && !S.doc.lang && t.lang) {
@@ -562,9 +661,10 @@ export function openTranscribe(): void {
     S.doc.teacher = $<HTMLSelectElement>('#trTeacher')!.value;
     bridge?.renderTeacherSelect();
     markDirty();
-    const l = $<HTMLInputElement>('input[name=lang]:checked', dlg)!.value;
+    const l = curLang();
     const p = trProv.value;
-    const ok = await startTranscribe(l, p, p === 'doubao' ? trDbModel.value : '', p === 'doubao' ? trDbAcct.value : '');
+    const m = p === 'doubao' ? '' : curModelVal();
+    const ok = await startTranscribe(l, p, p === 'doubao' ? trDbModel.value : '', p === 'doubao' ? trDbAcct.value : '', m);
     if (ok && $<HTMLInputElement>('#trCorrect')?.checked && S.doc.teacher) await startCorrect(true);
   };
 }
@@ -580,6 +680,12 @@ export function openPipeline(): void {
   const plDbAcct = $<HTMLSelectElement>('#plDbAcct')!;
   bridge?.fillDbPickers(plDbModel, plDbAcct);
   const plProv = $<HTMLSelectElement>('#plProvider')!;
+  const plModelField = $('#plModelField');
+  const plLocalModel = $<HTMLSelectElement>('#plLocalModel')!;
+  const plAsrModel = $<HTMLInputElement>('#plAsrModel')!;
+  const plModelHint = $('#plModelHint');
+  const curLang = () => $<HTMLInputElement>('input[name=plLang]:checked', dlg)!.value;
+  const curModelVal = () => (plProv.value === 'local' ? plLocalModel.value : plAsrModel.value.trim());
   plProv.value = asrDefault(lang);
   const plAsrLabel = $('#plAsrLabel');
   if (plAsrLabel) plAsrLabel.textContent = has ? '重新生成字幕（会替换现有字幕）' : '生成字幕';
@@ -591,22 +697,27 @@ export function openPipeline(): void {
         : '找出这节课的专用术语，最后弹出来让你勾选、填老师名字，建立这位老师的术语表（以后的课接着积累）';
     }
   };
-  const syncDb = () => {
+  const syncDb = (resetModel = true) => {
     const asrOn = $<HTMLInputElement>('#plAsr')!.checked;
     const plProvField = $('#plProvField');
     if (plProvField) plProvField.hidden = !asrOn;
+    if (asrOn) {
+      syncAsrModelField(plProv.value, curLang(), plModelField, plLocalModel, plAsrModel, plModelHint, resetModel);
+    } else if (plModelField) {
+      plModelField.hidden = true;
+    }
     const plHint = $('#plProviderHint');
-    if (plHint) plHint.textContent = providerHint(plProv.value);
+    if (plHint) plHint.textContent = providerHint(plProv.value, curModelVal(), curLang());
     const plDbField = $('#plDbField');
     if (plDbField) plDbField.hidden = !asrOn || plProv.value !== 'doubao';
   };
-  const sync = () => {
-    const l = $<HTMLInputElement>('input[name=plLang]:checked', dlg)!.value;
+  const sync = (resetModel = true) => {
+    const l = curLang();
     const tl = $<HTMLInputElement>('#plTranslate')!;
     tl.disabled = l !== 'en';
     tl.checked = l === 'en';
     $<HTMLInputElement>('#plCorrect')!.checked = !!$<HTMLSelectElement>('#plTeacher')!.value && !S.doc.corrected;
-    syncDb();
+    syncDb(resetModel);
   };
   $<HTMLInputElement>('#plAsr')!.checked = !has;
   $<HTMLInputElement>('#plSummary')!.checked = !S.noSummary;
@@ -614,16 +725,25 @@ export function openPipeline(): void {
   if (sumTextEl) sumTextEl.textContent = S.noSummary ? '生成课程重点（这个文件夹设了不写，需要再勾）' : '生成课程重点';
   $<HTMLInputElement>('#plTerms')!.checked = true;
   $<HTMLInputElement>('#plClip')!.checked = !!(S.settings.obsidian && S.settings.obsidian.vault);
-  sync();
+  import('../components/combobox').then(({ attachCombobox }) => {
+    attachCombobox(plAsrModel, {
+      provider: () => asrModelComboboxProvider(plProv.value),
+      onChange: () => syncDb(false),
+    });
+    sync(true);
+  });
+  sync(true);
   termsLabel();
   $$<HTMLInputElement>('input[name=plLang]', dlg).forEach(r => {
     r.onchange = () => {
-      plProv.value = asrDefault($<HTMLInputElement>('input[name=plLang]:checked', dlg)!.value);
-      sync();
+      plProv.value = asrDefault(curLang());
+      sync(true);
     };
   });
-  $<HTMLInputElement>('#plAsr')!.onchange = syncDb;
-  plProv.onchange = syncDb;
+  $<HTMLInputElement>('#plAsr')!.onchange = () => syncDb(false);
+  plProv.onchange = () => syncDb(true);
+  plLocalModel.onchange = () => syncDb(false);
+  plAsrModel.oninput = () => syncDb(false);
   $<HTMLSelectElement>('#plTeacher')!.onchange = () => {
     const t = bridge?.teacherById($<HTMLSelectElement>('#plTeacher')!.value);
     if (t && !S.doc.lang && t.lang) {
@@ -631,7 +751,7 @@ export function openPipeline(): void {
       plProv.value = asrDefault(t.lang);
     }
     termsLabel();
-    sync();
+    sync(true);
   };
   dlg.returnValue = '';
   dlg.showModal();
@@ -654,6 +774,9 @@ async function runPipeline(): Promise<void> {
   if (!steps.includes('transcribe') && !S.doc.segments.length) { toast('没有字幕，一键整理已停止', { error: true }); return; }
   if (steps.length) {
     const provider = steps.includes('transcribe') ? $<HTMLSelectElement>('#plProvider')!.value : '';
+    const asrModel = steps.includes('transcribe') && provider && provider !== 'doubao'
+      ? (provider === 'local' ? $<HTMLSelectElement>('#plLocalModel')!.value : $<HTMLInputElement>('#plAsrModel')!.value.trim())
+      : '';
     try {
       await flushSave();
       await bgAdd({
@@ -661,6 +784,7 @@ async function runPipeline(): Promise<void> {
         steps,
         lang,
         provider,
+        asr_model: asrModel,
         allow_no_teacher: true,
         new_glossary: !S.doc.teacher,
         doubao_model: provider === 'doubao' ? $<HTMLSelectElement>('#plDbModel')!.value : '',
@@ -696,10 +820,13 @@ export function bindChatAndActions(b: ChatBridge): void {
     }
     const dlg = $<HTMLDialogElement>('#dlgTranslate')!;
     const trAi = taskAi('translate');
+    const trLabel = trAi.provider === 'youdao'
+      ? '有道翻译'
+      : `${S.providerNames[trAi.provider] || trAi.provider}${trAi.model ? ' · ' + trAi.model : ''}`;
     safeSetHtml(
       $('#tlInfo'),
       (S.doc.lang === 'zh' ? '这是中文字幕，一般不需要翻译。<br>' : '')
-      + `共 ${segs.length} 句，其中 ${miss} 句还没有译文。将使用 <b>${esc(S.providerNames[trAi.provider] || trAi.provider)} · ${esc(trAi.model || '')}</b> 翻译。`
+      + `共 ${segs.length} 句，其中 ${miss} 句还没有译文。将使用 <b>${esc(trLabel)}</b> 翻译。`
     );
     const tlMissBtn = $<HTMLButtonElement>('#tlMissing')!;
     tlMissBtn.textContent = miss ? `翻译缺少的 ${miss} 句` : '没有缺少的';

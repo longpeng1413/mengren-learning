@@ -174,29 +174,40 @@ def _claude_sse_error(d):
     return LlmError('service', f'Claude 出错：{msg}'[:200])
 
 
-_http_local = threading.local()
+_sessions_lock = threading.Lock()
+_sessions: dict[str, requests.Session] = {}
 
 
-def _session() -> requests.Session:
-    """线程局部 Session（拒绝保存 Cookie，避免多线程 CookieJar 竞态与跨账号/服务商 Cookie 残留）。"""
-    sess = getattr(_http_local, 'sess', None)
-    if sess is None:
-        import http.cookiejar
-        sess = requests.Session()
-        sess.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
-        _http_local.sess = sess
+def _session(proxy: str = '') -> requests.Session:
+    """按代理区分的共享长连接池（禁用 Cookie 避免多线程 CookieJar 竞态与跨账号/服务商 Cookie 残留）。"""
+    key = proxy or ''
+    sess = _sessions.get(key)
+    if sess is not None:
+        return sess
+    with _sessions_lock:
+        sess = _sessions.get(key)
+        if sess is None:
+            import http.cookiejar
+            from requests.adapters import HTTPAdapter
+            sess = requests.Session()
+            sess.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            sess.mount('https://', adapter)
+            sess.mount('http://', adapter)
+            _sessions[key] = sess
     return sess
 
 
 def _post_stream(url, name, settings, cancel=None, **kw):
-    """带重试的流式请求：只在还没收到内容时重试；使用线程局部无 Cookie Session 并在异常分支关闭响应。"""
+    """带重试的流式请求：只在还没收到内容时重试；使用共享无 Cookie 长连接池并在异常分支关闭响应。"""
     last = None
-    sess = _session()
+    px = _proxies(settings, name)
+    sess = _session(px.get('https', '') if px else '')
     for attempt in range(3):
         if cancel is not None and cancel.is_set():
             raise LlmError('cancelled', '已取消')
         try:
-            r = sess.post(url, stream=True, timeout=(20, 300), proxies=_proxies(settings, name), **kw)
+            r = sess.post(url, stream=True, timeout=(20, 300), proxies=px, **kw)
         except requests.RequestException as e:
             last = str(e)[:200]
             if cancel is not None and cancel.wait(2 ** attempt):
@@ -353,6 +364,7 @@ def _gemini_thinking_level(model: str, effort: str) -> str:
     """将通用思考强度映射为 Gemini generationConfig.thinkingConfig.thinkingLevel。
 
     - effort 为空或 'none' 时返回 ''（不发送 thinkingConfig，避免 Gemini 4 报 400）。
+    - 'minimal'：支持 minimal 的模型返回 'minimal'，其他支持 thinkingLevel 的模型降级为 'low'。
     - 仅对支持 thinkingLevel 的模型（gemini-4-*、gemini-4.*、gemini-3.* / gemini-3-*、*-latest）发送，
       旧版 gemini-2.5 / gemini-2.0 / gemini-1.5 / gemma 及非对话专用模型不发。
     - gemini-4-neon / gemini-4-hydrogen 支持 low/medium/high/xhigh（max -> xhigh）；
@@ -363,7 +375,7 @@ def _gemini_thinking_level(model: str, effort: str) -> str:
         return ''
     if eff == 'max':
         eff = 'xhigh'
-    if eff not in ('low', 'medium', 'high', 'xhigh'):
+    if eff not in ('minimal', 'low', 'medium', 'high', 'xhigh'):
         return ''
     m = (model or '').strip().lower()
     if m.startswith('models/'):
@@ -379,6 +391,12 @@ def _gemini_thinking_level(model: str, effort: str) -> str:
     )
     if not supported:
         return ''
+    if eff == 'minimal':
+        supports_minimal = (
+            m.startswith(('gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3-flash-preview'))
+            or m == 'gemini-flash-lite-latest'
+        )
+        return 'minimal' if supports_minimal else 'low'
     if eff == 'xhigh' and not ('gemini-4-neon' in m or 'gemini-4-hydrogen' in m):
         return 'high'
     return eff
@@ -1190,10 +1208,11 @@ def _batch_prefix(title, teacher) -> str:
     return f'课程标题：{title}\n' + (tb + '\n' if tb else '')
 
 
-def translate_batch(settings, name, items, title, teacher, context_before='', cancel=None, _prefix=None):
+def translate_batch(settings, name, items, title, teacher, context_before='', cancel=None, _prefix=None, context_after=''):
     payload = {str(i): t for i, t in items}
     prefix = _prefix if _prefix is not None else _batch_prefix(title, teacher)
     dynamic = ((f'前文（仅供参考，不要翻译）：{context_before}\n' if context_before else '') +
+               (f'后文（仅供参考，不要翻译）：{context_after}\n' if context_after else '') +
                '请翻译下面的字幕（JSON，键是编号）：\n' + json.dumps(payload, ensure_ascii=False))
     user = prefix + '---\n' + dynamic
     msgs = [{'role': 'system', 'content': TRANSLATE_SYSTEM}, {'role': 'user', 'content': user, '_cache_split': len(prefix) + 4}]
@@ -1212,6 +1231,106 @@ def translate_batch(settings, name, items, title, teacher, context_before='', ca
         except (ValueError, AttributeError):
             pass
     raise LlmError('bad_output', '翻译结果格式不对，请重试或换一个 AI 服务', retryable=True)
+
+
+TRANSLATE_CUE_SYSTEM = (
+    '你是英文字幕翻译。结合前后文把目标句翻译成自然准确的中文，'
+    '只输出中文译文，不要解释，不要加序号或引号。'
+)
+
+
+def _cues_terms_hint(teacher, sample_text: str, limit: int = 600) -> str:
+    """只提取精简专用术语表（剔除冗长 notes 和语音纠错表），控制单句翻译输入长度。"""
+    if not teacher:
+        return ''
+    words, _hints, _forced = parse_terms(teacher.get('terms'))
+    if not words:
+        return ''
+    joined = '、'.join(words)
+    if len(joined) <= limit:
+        return '专用术语写法：' + joined
+    low = (sample_text or '').lower()
+    matched = [w for w in words if w.lower() in low]
+    rest = [w for w in words if w.lower() not in low]
+    picked = []
+    cur = 0
+    for w in matched + rest:
+        add = len(w) + (1 if picked else 0)
+        if cur + add > limit:
+            continue
+        picked.append(w)
+        cur += add
+    return ('专用术语写法：' + '、'.join(picked)) if picked else ''
+
+
+def _fast_cue_settings(settings, name: str, force_fast_effort: bool = True):
+    """单句极速翻译专用的设置副本：压低思考强度，不改写原设置。"""
+    s = dict(settings)
+    providers = dict(settings.get('providers') or {})
+    if name in providers:
+        p = dict(providers[name])
+        eff = (p.get('effort') or '').strip().lower()
+        if force_fast_effort:
+            if name == 'gemini':
+                p['effort'] = 'minimal'
+            elif name in ('chatgpt', 'codex', 'openai') and eff not in ('none', 'low'):
+                p['effort'] = 'low'
+        elif name == 'gemini' and eff in ('', 'none'):
+            p['effort'] = 'minimal'
+        providers[name] = p
+    s['providers'] = providers
+    return s
+
+
+def _clean_single_translation(raw: str, source_text: str) -> str:
+    text = (raw or '').strip()
+    if not text:
+        return ''
+    if text.startswith('```') and text.endswith('```'):
+        lines = text.splitlines()
+        if len(lines) >= 3:
+            text = '\n'.join(lines[1:-1]).strip()
+    text = re.sub(r'^(?:译文|翻译)\s*[:：]\s*', '', text)
+    if '\n' not in text and len(text) >= 2:
+        for left, right in (('"', '"'), ("'", "'"), ('“', '”'), ('「', '」')):
+            if text.startswith(left) and text.endswith(right) and left not in source_text:
+                text = text[1:-1].strip()
+                break
+    return text
+
+
+def translate_cues(settings, name, items, title, teacher, context_before='', context_after='', cancel=None, force_fast_effort: bool = True):
+    """单句/少句极速翻译通道：去除了冗长术语文档和多余 JSON 包装，并按需压低思考强度。"""
+    if not items:
+        return {}
+    fast_s = _fast_cue_settings(settings, name, force_fast_effort=force_fast_effort)
+    sample_text = ' '.join([context_before, context_after] + [t for _, t in items])
+    terms_hint = _cues_terms_hint(teacher, sample_text)
+
+    if len(items) == 1:
+        idx, text = items[0]
+        sys_msg = TRANSLATE_CUE_SYSTEM + ('\n' + terms_hint if terms_hint else '')
+        parts = []
+        if title:
+            parts.append(f'主题：{str(title).strip()[:60]}')
+        if context_before:
+            parts.append(f'前文（仅参考）：{context_before}')
+        if context_after:
+            parts.append(f'后文（仅参考）：{context_after}')
+        parts.append('翻译这一句：\n' + text)
+        msgs = [{'role': 'system', 'content': sys_msg}, {'role': 'user', 'content': '\n'.join(parts)}]
+        raw = _call_complete(fast_s, name, msgs, json_mode=False, cancel=cancel)
+        if cancel is not None and cancel.is_set():
+            return {}
+        cleaned = _clean_single_translation(raw, text)
+        if cleaned:
+            return {int(idx): cleaned}
+
+    light_prefix = (f'课程标题：{str(title).strip()[:80]}\n' if title else '') + (terms_hint + '\n' if terms_hint else '')
+    return translate_batch(
+        fast_s, name, items, title, teacher,
+        context_before=context_before, cancel=cancel, _prefix=light_prefix, context_after=context_after,
+    )
 
 
 def translate_all(settings, name, segments, title, teacher, cancel, progress, on_part):

@@ -12,8 +12,8 @@ def _step_args(b, need_steps=True):
 
 def _rule_job(rule):
     opts = {'allow_no_teacher': True}
-    opts.update({k: rule[k] for k in ('doubao_model', 'doubao_account') if rule.get(k)})
-    return None, opts
+    opts.update({k: rule[k] for k in ('doubao_model', 'doubao_account', 'asr_model') if rule.get(k)})
+    return (rule.get('provider') or None), opts
 
 
 def _bg_state(extra=None):
@@ -54,12 +54,15 @@ def do_bg_add_folder(api, b):
     if bad or not steps:
         raise ValueError('不认识的步骤：' + '、'.join(bad) if bad else '没有勾选要做的步骤')
     rule = {'steps': steps, 'lang': 'en' if b.get('lang') == 'en' else 'zh',
+            'provider': str(b.get('provider') or ''), 'asr_model': str(b.get('asr_model') or ''),
             'doubao_model': str(b.get('doubao_model') or ''), 'doubao_account': str(b.get('doubao_account') or '')}
     changes = {'rule': rule, 'no_summary': 'summary' not in steps}
     if 'teacher' in b and (b.get('teacher') or '') != library.folder_settings(folder)['teacher']:
         changes['teacher'] = b.get('teacher') or ''
-    if 'asr' in b and b.get('asr') in ('', 'local', 'doubao'):
+    if 'asr' in b and b.get('asr') in ('', 'local', 'doubao', 'gemini', 'openai', 'siliconflow'):
         changes['asr'] = b.get('asr') or ''
+    if 'asr_model' in b:
+        changes['asr_model'] = str(b.get('asr_model') or '')
     library.set_folder(folder, **changes)
     provider, opts = _rule_job(rule)
     facts_opts = dict(opts, lang=rule['lang'])
@@ -129,3 +132,9 @@ def do_bg_resume(api, b):
     from core import bgqueue
     bgqueue.resume()
     return _bg_state()
+
+
+def do_bg_live(api, b):
+    from core import bgqueue
+    p = str(b.get('path') or '').strip()
+    return {'live': bgqueue.live_snapshot(p) if p else None}

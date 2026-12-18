@@ -70,12 +70,14 @@ def resource_dir() -> Path:
 # 能做翻译、校对、总结和对话的 AI 服务（顺序即界面里的顺序）
 # chatgpt = 官方「用 ChatGPT 登录」（Sign in with ChatGPT，2026-11-10 起推荐）；codex = 旧方式（借 Codex 命令行的登录，留作备用）
 CHAT_PROVIDERS = ['chatgpt', 'codex', 'claude', 'gemini', 'deepseek', 'ark', 'siliconflow', 'openai']
+ASR_PROVIDERS = ['local', 'doubao', 'gemini', 'openai', 'siliconflow']
 
 # 每一项 AI 工作单独选服务、模型、思考强度（2026-11-10 用户要求「所有 AI 工作都能自由选模型和推理强度」）。
 # (工作, 界面上的名字, 没单独设服务时沿用的旧设置项)。设置存在 ai_tasks[工作] = {provider, model, effort}，空 = 沿用。
 AI_TASKS = [
     ('correct', 'AI 校对', 'correct'),
     ('translate', '翻译（英文课）', 'translate'),
+    ('cue_translate', '字幕单句重译', 'translate'),
     ('summary', '课程重点', 'chat'),
     ('review', '查漏补缺', 'chat'),
     ('terms', '找新术语', 'chat'),
@@ -94,6 +96,7 @@ EFFORT_PROVIDERS = ('chatgpt', 'codex', 'openai', 'gemini')
 GEMINI_PLAN_A = {
     'correct': {'provider': 'gemini', 'model': 'gemini-4-hydrogen', 'effort': 'low'},
     'translate': {'provider': 'gemini', 'model': 'gemini-3.8-flash', 'effort': 'low'},
+    'cue_translate': {'provider': 'gemini', 'model': 'gemini-3.5-flash-lite', 'effort': 'low'},
     'summary': {'provider': 'gemini', 'model': 'gemini-4-carbon', 'effort': 'high'},
     'review': {'provider': 'gemini', 'model': 'gemini-4-carbon', 'effort': 'high'},
     'terms': {'provider': 'gemini', 'model': 'gemini-4-hydrogen', 'effort': 'medium'},
@@ -110,7 +113,7 @@ DEFAULTS = {
         'chatgpt': {'oauth': {}, 'chat_model': '', 'use_proxy': True, 'host_id': ''},
         'codex': {'oauth': {}, 'chat_model': '', 'use_proxy': True},
         'claude': {'key': '', 'chat_model': 'claude-opus-5-5', 'use_proxy': True},
-        'gemini': {'key': '', 'chat_model': 'gemini-flash-latest', 'use_proxy': True},
+        'gemini': {'key': '', 'chat_model': 'gemini-flash-latest', 'asr_model': 'gemini-4-hydrogen', 'use_proxy': True},
         'deepseek': {'key': '', 'base_url': 'https://api.deepseek.com/v1', 'chat_model': 'deepseek-flash', 'use_proxy': False},
         'ark': {'key': '', 'base_url': 'https://ark.cn-beijing.volces.com/api/v3', 'chat_model': '', 'use_proxy': False},
         'siliconflow': {'key': '', 'base_url': 'https://api.siliconflow.cn/v1', 'asr_model': 'Qwen/Qwen3-ASR-1.7B',
@@ -126,9 +129,12 @@ DEFAULTS = {
         'youdao': {'app_id': '', 'key': '', 'use_proxy': False},
     },
     'shot_translate': 'auto',  # 截图翻译用哪个：auto 填了有道就先用有道、出错再用 AI / youdao 只用有道 / ai 只用「翻译」那一项的 AI
+    'cue_translate': 'auto',   # 字幕单句重译用哪个：auto 填了有道就先用有道、出错再用 AI / youdao 只用有道 / ai 跟随「翻译（英文课）」设置
     'proxy': '',
     'asr_en': 'openai',
+    'asr_en_model': '',
     'asr_zh': 'local',  # 2026-11-10 用户定：默认本机识别（免费，不丢句首的字、断句好），术语多的文件夹（峰级）在媒体库里设成豆包
+    'asr_zh_model': '',
     'translate': 'deepseek',
     'correct': 'deepseek',
     'chat': 'deepseek',
@@ -347,8 +353,11 @@ def public(settings: dict) -> dict:
             p['has_key'] = bool(o.get('refresh'))
             p['account'] = {'email': o.get('email', ''), 'plan': o.get('plan', '')} if o.get('refresh') else None
             continue
-        p['has_key'] = bool(p.get('key') or (p.get('app_id') and p.get('access_token'))
-                            or any(isinstance(a, dict) and a.get('key') for a in p.get('more_keys') or []))
+        if name == 'youdao':
+            p['has_key'] = bool(p.get('app_id') and p.get('key'))
+        else:
+            p['has_key'] = bool(p.get('key') or (p.get('app_id') and p.get('access_token'))
+                                or any(isinstance(a, dict) and a.get('key') for a in p.get('more_keys') or []))
         for k in SECRETS:
             if k in p:
                 p[k] = mask(p.get(k, ''))
@@ -445,6 +454,8 @@ def task_ai(settings: dict, task: str):
     没单独设服务时沿用旧的几项设置（对话 / 校对 / 翻译）；没单独设模型时用那个服务自己选的模型；
     思考强度只对 EFFORT_PROVIDERS 有效，其他服务一律空（用默认）。"""
     t = (settings.get('ai_tasks') or {}).get(task) or {}
+    if task == 'cue_translate' and not t.get('provider'):
+        return task_ai(settings, 'translate')
     name = t.get('provider') or settings.get(TASK_SLOT.get(task, 'chat')) or ''
     p = (settings.get('providers') or {}).get(name) or {}
     model = t.get('model') or p.get('chat_model') or ''
@@ -462,10 +473,12 @@ TERRA_PROVIDERS = ('chatgpt', 'codex', 'openai')
 
 
 def has_login(s: dict, name: str) -> bool:
-    """这个 AI 服务能不能用：两种 ChatGPT 登录看有没有续期令牌，其他看有没有填 API Key。"""
+    """这个 AI 服务能不能用：两种 ChatGPT 登录看有没有续期令牌，有道看应用ID和密钥，其他看有没有填 API Key。"""
     p = (s.get('providers') or {}).get(name) or {}
     if name in ('codex', 'chatgpt'):
         return bool((p.get('oauth') or {}).get('refresh'))
+    if name == 'youdao':
+        return bool(p.get('app_id') and p.get('key'))
     return bool(p.get('key'))
 
 
@@ -476,7 +489,7 @@ def recommended_tasks(s: dict) -> tuple:
     did = []
     for task in TERRA_TASKS:
         t = dict(tasks.get(task) or {'provider': '', 'model': '', 'effort': ''})
-        if t.get('model'):
+        if t.get('model') or t.get('provider') == 'youdao':
             continue
         name = t.get('provider') or s.get(TASK_SLOT[task]) or ''
         if task == 'translate' and has_login(s, 'openai') and (name in ('chatgpt', 'codex') or not has_login(s, name)):

@@ -89,6 +89,27 @@ export function libAsr(path: string): string {
   return found;
 }
 
+export const ASR_SHORT_NAMES: Record<string, string> = {
+  local: '本机识别',
+  doubao: '豆包',
+  gemini: 'Gemini',
+  openai: 'OpenAI',
+  siliconflow: '硅基流动',
+};
+
+export function libAsrModel(path: string): string {
+  let found = '';
+  const walk = (nodes: any[]) => {
+    for (const n of nodes || []) {
+      if (n.type !== 'folder' || !insideDir(path, n.path)) continue;
+      if (n.asr) found = n.asr_model || '';
+      walk(n.children);
+    }
+  };
+  walk(S.lib);
+  return found;
+}
+
 export function asrDefault(lang: string): string {
   return lang === 'en' ? S.settings.asr_en : (S.folderAsr || S.settings.asr_zh);
 }
@@ -190,7 +211,7 @@ function folderHTML(n: any, depth: number, parent: string, q: string, chain: str
       ${t ? `<span class="lib-gteacher" title="这个文件夹的课用这位老师的术语表">${esc(t.name)}</span>` : ''}
       ${n.summary === 'off' ? '<span class="lib-gteacher" title="这个文件夹的课不写课程重点">不写重点</span>'
         : n.summary === 'on' ? '<span class="lib-gteacher" title="上层设了不写课程重点，这个文件夹单独设成要写">写重点</span>' : ''}
-      ${n.asr ? `<span class="lib-gteacher" title="这个文件夹的中文课用${n.asr === 'doubao' ? '豆包语音' : '本机识别'}生成字幕">${n.asr === 'doubao' ? '豆包' : '本机识别'}</span>` : ''}
+      ${n.asr ? `<span class="lib-gteacher" title="这个文件夹的中文课用${esc(ASR_SHORT_NAMES[n.asr] || n.asr)}${n.asr_model ? '（' + esc(n.asr_model) + '）' : ''}生成字幕">${esc(ASR_SHORT_NAMES[n.asr] || n.asr)}</span>` : ''}
       <span class="lib-gcount">${kindCount(n)}</span>
       <button class="lib-more" data-more="${esc(n.path)}" title="更多">⋯</button>
     </div>
@@ -355,11 +376,46 @@ export async function loadLibrary(groups?: any[]): Promise<void> {
 export function folderMenu(path: string, x: number, y: number): void {
   const n = libNode(path);
   if (!n || !bridge) return;
+  const folderAsr = n.asr || '';
+  const folderModel = n.asr_model || '';
+  const modelChoices = (): Array<[string, string]> => {
+    if (folderAsr === 'local') {
+      return [['', '自动（按语言选）'], ['qwen3_asr', 'Qwen3-ASR 0.6B（支持热词）'], ['sensevoice', 'SenseVoice Small（轻量）'], ['parakeet_en', 'Parakeet TDT 0.6B v2（英文）']];
+    }
+    if (folderAsr === 'gemini') {
+      return [['', '默认识别模型'], ['gemini-4-hydrogen', 'gemini-4-hydrogen'], ['gemini-3.8-flash', 'gemini-3.8-flash'],
+        ['gemini-4-neon', 'gemini-4-neon'], ['gemini-4-carbon', 'gemini-4-carbon'], ['gemini-3.5-transcribe', 'gemini-3.5-transcribe']];
+    }
+    if (folderAsr === 'openai') {
+      return [['', '默认识别模型'], ['whisper-1', 'whisper-1'], ['gpt-transcribe', 'gpt-transcribe'],
+        ['gpt-4o-transcribe', 'gpt-4o-transcribe'], ['gpt-4o-mini-transcribe', 'gpt-4o-mini-transcribe']];
+    }
+    if (folderAsr === 'siliconflow') {
+      return [['', '默认识别模型'], ['Qwen/Qwen3-ASR-1.7B', 'Qwen3-ASR-1.7B'],
+        ['FunAudioLLM/SenseVoiceSmall', 'SenseVoiceSmall'], ['XingChenAGI/XingChenASR-V3.2', 'XingChenASR-V3.2']];
+    }
+    return [];
+  };
+  const mChoices = modelChoices();
+  const hasCustom = folderModel && !mChoices.some(([v]) => v === folderModel);
+  const modelRow = mChoices.length ? `<div class="menu-label">指定识别模型</div>
+    <select data-a="asr_model">
+      ${mChoices.map(([v, t]) => `<option value="${esc(v)}" ${v === folderModel ? 'selected' : ''}>${esc(t)}</option>`).join('')}
+      ${hasCustom ? `<option value="${esc(folderModel)}" selected>${esc(folderModel)}（自定义）</option>` : ''}
+      ${folderAsr !== 'local' ? '<option value="__custom">自定义模型 ID…</option>' : ''}
+    </select>` : '';
   showCtx(x, y, `<div class="menu-label">这个文件夹的老师 / 术语表</div>
     <select data-a="teacher">${bridge.teacherOptions(n.teacher, n.top ? '不指定' : '不指定（沿用上一层）')}</select>
     <div class="menu-label">生成字幕用（这里的中文课）</div>
-    <select data-a="asr">${[['', n.top ? '按设置里的默认' : '沿用上一层'], ['local', '本机识别（免费）'], ['doubao', '豆包语音（术语多的课）']]
-      .map(([v, t]) => `<option value="${v}" ${v === (n.asr || '') ? 'selected' : ''}>${t}</option>`).join('')}</select>
+    <select data-a="asr">${[
+      ['', n.top ? '按设置里的默认' : '沿用上一层'],
+      ['local', '本机识别（免费）'],
+      ['doubao', '豆包语音（术语多的课）'],
+      ['gemini', 'Google Gemini'],
+      ['openai', 'OpenAI（API Key）'],
+      ['siliconflow', '硅基流动'],
+    ].map(([v, t]) => `<option value="${v}" ${v === (n.asr || '') ? 'selected' : ''}>${t}</option>`).join('')}</select>
+    ${modelRow}
     <button class="menu-item" data-a="bgall" title="定好整理规则，把这个文件夹里没整理完的课排进后台整理">整个文件夹排进后台整理…</button>
     <button class="menu-item" data-a="nosum">${n.no_summary ? '✓ ' : ''}这里的课不写课程重点</button>
     <button class="menu-item" data-a="rename">重命名…</button>
@@ -378,10 +434,25 @@ export function folderMenu(path: string, x: number, y: number): void {
     $<HTMLSelectElement>('[data-a=asr]', m)!.onchange = async e => {
       const v = (e.target as HTMLSelectElement).value;
       hideCtx();
-      try { await loadLibrary((await api('library_set', { path: n.path, asr: v, refresh: true })).groups); } catch (err) { fail(err); return; }
-      if (S.path && insideDir(S.path, n.path)) S.folderAsr = libAsr(S.path);
-      toast(v ? `「${n.name}」里的中文课以后用${v === 'doubao' ? '豆包语音' : '本机识别'}生成字幕` : `「${n.name}」恢复成默认识别方式`, { ms: 6000 });
+      try { await loadLibrary((await api('library_set', { path: n.path, asr: v, asr_model: '', refresh: true })).groups); } catch (err) { fail(err); return; }
+      if (S.path && insideDir(S.path, n.path)) { S.folderAsr = libAsr(S.path); S.folderAsrModel = libAsrModel(S.path); }
+      toast(v ? `「${n.name}」里的中文课以后用${ASR_SHORT_NAMES[v] || v}生成字幕` : `「${n.name}」恢复成默认识别方式`, { ms: 6000 });
     };
+    const modelSel = $<HTMLSelectElement>('[data-a=asr_model]', m);
+    if (modelSel) {
+      modelSel.onchange = async () => {
+        let mv = modelSel.value;
+        hideCtx();
+        if (mv === '__custom') {
+          const raw = await showPrompt('输入要使用的识别模型 ID：', folderModel, { title: '指定识别模型' });
+          if (raw == null) return;
+          mv = raw.trim();
+        }
+        try { await loadLibrary((await api('library_set', { path: n.path, asr_model: mv, refresh: true })).groups); } catch (err) { fail(err); return; }
+        if (S.path && insideDir(S.path, n.path)) S.folderAsrModel = libAsrModel(S.path);
+        toast(mv ? `「${n.name}」的识别模型已设为 ${mv}` : `「${n.name}」恢复成默认识别模型`, { ms: 5000 });
+      };
+    }
     $('[data-a=bgall]', m)!.onclick = () => { hideCtx(); openFolderBg(n); };
     $('[data-a=nosum]', m)!.onclick = async () => {
       hideCtx();
@@ -463,17 +534,40 @@ export async function openFolderBg(n: any): Promise<void> {
     if (v && [...el.options].some(o => o.value === v)) el.value = v;
   }
   const fbProv = $<HTMLSelectElement>('#fbProvider')!;
+  const fbModelField = $('#fbModelField');
+  const fbLocalModel = $<HTMLSelectElement>('#fbLocalModel')!;
+  const fbAsrModel = $<HTMLInputElement>('#fbAsrModel')!;
+  const cbProvFor = (p: string) => ({ gemini: 'gemini_asr', openai: 'openai_asr', siliconflow: 'siliconflow_asr' } as Record<string, string>)[p] || '';
   fbProv.value = info.asr || '';
   fbProv.dataset.was = info.asr || '';
-  const syncDb = () => {
+  const initModel = rule.asr_model || info.asr_model || '';
+  fbLocalModel.value = ['auto', 'qwen3_asr', 'sensevoice', 'parakeet_en'].includes(initModel) ? initModel : 'auto';
+  fbAsrModel.value = initModel;
+  const syncDb = (resetModel = false) => {
+    const asrOn = $<HTMLInputElement>('#fbAsr')!.checked;
     const l = $<HTMLInputElement>('input[name=fbLang]:checked')!.value;
-    const prov = l === 'en' ? S.settings.asr_en : (fbProv.value || S.settings.asr_zh);
-    $('#fbDbField')!.hidden = !$<HTMLInputElement>('#fbAsr')!.checked || prov !== 'doubao';
+    const prov = fbProv.value || (l === 'en' ? S.settings.asr_en : S.settings.asr_zh);
+    $('#fbDbField')!.hidden = !asrOn || prov !== 'doubao';
+    const cbProv = cbProvFor(fbProv.value);
+    const isLocal = fbProv.value === 'local';
+    if (fbModelField) fbModelField.hidden = !asrOn || (!isLocal && !cbProv);
+    fbLocalModel.hidden = !isLocal;
+    fbAsrModel.hidden = !cbProv;
+    const cbWrap = fbAsrModel.closest('.cb-wrap') as HTMLElement | null;
+    if (cbWrap) cbWrap.hidden = !cbProv;
+    if (resetModel) {
+      fbLocalModel.value = 'auto';
+      fbAsrModel.value = '';
+    }
   };
-  fbProv.onchange = syncDb;
-  $<HTMLInputElement>('#fbAsr')!.onchange = syncDb;
-  $$<HTMLInputElement>('input[name=fbLang]').forEach(r => { r.onchange = syncDb; });
-  syncDb();
+  import('../components/combobox').then(({ attachCombobox }) => {
+    attachCombobox(fbAsrModel, { provider: () => cbProvFor(fbProv.value) });
+    syncDb(false);
+  });
+  fbProv.onchange = () => syncDb(true);
+  $<HTMLInputElement>('#fbAsr')!.onchange = () => syncDb(false);
+  $$<HTMLInputElement>('input[name=fbLang]').forEach(r => { r.onchange = () => syncDb(false); });
+  syncDb(false);
   dlg.returnValue = '';
   dlg.showModal();
   dlg.onclose = () => { if (dlg.returnValue === 'ok') startFolderBg(n); };
@@ -493,11 +587,16 @@ export async function startFolderBg(n: any): Promise<void> {
     const fbProv = $<HTMLSelectElement>('#fbProvider')!;
     const asrNow = fbProv.value;
     const asrWas = fbProv.dataset.was || '';
+    const asrModel = asrNow && asrNow !== 'doubao'
+      ? (asrNow === 'local' ? $<HTMLSelectElement>('#fbLocalModel')!.value : $<HTMLInputElement>('#fbAsrModel')!.value.trim())
+      : '';
     const r = await api('bg_add_folder', Object.assign({
       path: n.path,
       steps,
       lang: $<HTMLInputElement>('input[name=fbLang]:checked')!.value,
       teacher: $<HTMLSelectElement>('#fbTeacher')!.value,
+      provider: asrNow,
+      asr_model: asrModel,
       doubao_model: $<HTMLSelectElement>('#fbDbModel')!.value,
       doubao_account: $<HTMLSelectElement>('#fbDbAcct')!.value,
     }, asrNow !== asrWas ? { asr: asrNow } : {}));

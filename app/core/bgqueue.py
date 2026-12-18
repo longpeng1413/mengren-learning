@@ -289,18 +289,59 @@ def _loop():
         _run(it)
 
 
+def _new_live() -> dict:
+    return {'seq': 0, 'cues': [], 'cues_active': False, 'summary': '', 'summary_active': False}
+
+
 def _run(it):
     def report(d):
         with _cond:
             it['progress'] = float(d.get('progress') or 0)
             it['message'] = d.get('message') or it['message']
         _emit_changed(immediate=False)
+
+    def on_items(items):
+        raw_items = list(items or ())
+        if not raw_items:
+            return
+        wrapped = []
+        with _cond:
+            live = it.setdefault('_live', _new_live())
+            for x in raw_items:
+                live['seq'] += 1
+                wrapped.append({'seq': live['seq'], 'item': x})
+                if isinstance(x, str):
+                    live['summary_active'] = True
+                    live['summary'] += x
+                elif isinstance(x, dict):
+                    kind = x.get('kind')
+                    if kind == 'text' and isinstance(x.get('text'), str):
+                        live['summary_active'] = True
+                        live['summary'] += x['text']
+                    elif kind == 'reset':
+                        live['cues'].clear()
+                        live['cues_active'] = True
+                    elif kind == 'cue':
+                        live['cues'].append({'start': x['start'], 'end': x['end'], 'text': x['text'], 'tr': ''})
+                        live['cues_active'] = True
+                    elif kind == 'stage_saved':
+                        if x.get('stage') == 'transcribe':
+                            live['cues'].clear()
+                            live['cues_active'] = False
+                        elif x.get('stage') == 'summary':
+                            live['summary'] = ''
+                            live['summary_active'] = False
+            item_id, item_path = it['id'], it['path']
+        events.emit('bg.items', {'id': item_id, 'path': item_path, 'items': wrapped}, key=item_id)
+
     try:
         with _cond:
             path, steps, redo = it['path'], list(it['steps']) if it['steps'] else None, list(it['redo'])
             lang, provider, options, cancel_ev = it['lang'], it['provider'], dict(it['options']), it['cancel']
+            it['_live'] = _new_live()
         t = workflow.process(path, steps=steps, redo=redo, lang=lang, provider=provider,
-                             caller='gui', check_library=False, cancel=cancel_ev, on_progress=report, **options)
+                             caller='gui', check_library=False, cancel=cancel_ev,
+                             on_progress=report, on_items=on_items, local_priority=0, **options)
         b = workflow.brief(t)
         status = {'completed': 'done', 'cancelled': 'cancelled'}.get(t.get('status'), 'failed')
         err = ''
@@ -318,6 +359,7 @@ def _run(it):
         with _cond:
             it['status'], it['error'] = 'failed', str(e)
     with _cond:
+        it.pop('_live', None)
         it['progress'], it['finished'] = 1.0, time.time()
         it['message'] = {'done': '整理完了', 'cancelled': '已停止'}.get(it['status'], '没有完成')
         _trim()
@@ -341,7 +383,31 @@ def _stop_batch(batch):
 
 
 def _public(it):
-    return {k: v for k, v in it.items() if k != 'cancel'}
+    return {k: v for k, v in it.items() if k != 'cancel' and not k.startswith('_')}
+
+
+def live_snapshot(path):
+    """返回指定课程在后台队列中的实时识别/重点流快照；没有在跑或未产生实时流时返回 None。"""
+    if not path:
+        return None
+    want = _key(path)
+    with _cond:
+        _ensure_loaded()
+        for x in _items:
+            if x['status'] == 'running' and _key(x['path']) == want:
+                live = x.get('_live')
+                if not live or (not live.get('cues_active') and not live.get('summary_active')):
+                    return None
+                return {
+                    'id': x['id'],
+                    'path': x['path'],
+                    'seq': int(live.get('seq') or 0),
+                    'cues_active': bool(live.get('cues_active')),
+                    'cues': list(live.get('cues') or ()),
+                    'summary_active': bool(live.get('summary_active')),
+                    'summary': str(live.get('summary') or ''),
+                }
+    return None
 
 
 def items():
